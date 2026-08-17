@@ -62,8 +62,9 @@ $token
 Put the printed value after `MAS_LOCAL_INGRESS_TOKEN=` in `.env`. To exercise the real semantic
 simulator, also put your key after `MAS_OPENAI_API_KEY=`. Keep it empty when you only need Mongo,
 ingress, users, or the deterministic test suite; the simulator then returns a safe `503` and no
-external model call is attempted. `MAS_OPENAI_MODEL` defaults to the exact pinned `gpt-5.6`
-profile and can be changed without editing code.
+external model call is attempted. `MAS_OPENAI_MODEL` defaults to the exact pinned `gpt-5.6-luna`
+profile and can be changed without editing code. The model name feeds the scenario fingerprint, so
+changing it pins a different dependency lock rather than silently reusing the previous one.
 
 Start and verify the dedicated MongoDB 8 replica set. The host port is `27018` so this sandbox cannot accidentally connect to an unrelated MongoDB on the default port.
 

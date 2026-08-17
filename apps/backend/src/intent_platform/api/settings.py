@@ -40,7 +40,7 @@ class AppSettings(BaseSettings):
     openai_model: Annotated[
         str,
         StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$"),
-    ] = "gpt-5.6"
+    ] = "gpt-5.6-luna"
     openai_timeout_seconds: Annotated[float, Field(ge=0.1, le=120.0)] = 30.0
     openai_max_output_tokens: Annotated[int, Field(ge=128, le=8_192)] = 2_048
     local_ingress_token: SecretStr | None = Field(default=None, repr=False)

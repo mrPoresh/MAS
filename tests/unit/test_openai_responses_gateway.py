@@ -25,7 +25,7 @@ from pydantic import ValidationError
 from tests.unit.test_model_gateway import request
 
 INSTRUCTIONS = "Classify intent and return only the requested structured output."
-MODEL_NAME = "gpt-5.6"
+MODEL_NAME = "gpt-5.6-luna"
 MODEL_REF = VersionedRef(
     kind="model",
     definition_id="understanding-quality",

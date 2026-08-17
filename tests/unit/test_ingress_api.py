@@ -365,7 +365,7 @@ class IngressApiTests(unittest.TestCase):
         self.assertEqual("test", config.json()["environment"])
         self.assertEqual("intent_platform_test", config.json()["mongo_database"])
         self.assertTrue(config.json()["openai_configured"])
-        self.assertEqual("gpt-5.6", config.json()["openai_model"])
+        self.assertEqual("gpt-5.6-luna", config.json()["openai_model"])
         self.assertEqual(196_608, config.json()["ingress_max_request_bytes"])
         self.assertEqual(393_216, config.json()["simulator_max_request_bytes"])
 
@@ -424,7 +424,7 @@ class IngressApiTests(unittest.TestCase):
                         "MAS_INGRESS_SOURCE=dotenv-local",
                         "MAS_INGRESS_MAX_REQUEST_BYTES=196608",
                         "MAS_SIMULATOR_MAX_REQUEST_BYTES=393216",
-                        "MAS_OPENAI_MODEL=gpt-5.6",
+                        "MAS_OPENAI_MODEL=gpt-5.6-luna",
                         "MAS_OPENAI_TIMEOUT_SECONDS=45",
                         "MAS_OPENAI_MAX_OUTPUT_TOKENS=3072",
                     )
@@ -449,7 +449,7 @@ class IngressApiTests(unittest.TestCase):
         self.assertEqual("dotenv-local", settings.ingress_source)
         self.assertEqual(196_608, settings.ingress_max_request_bytes)
         self.assertEqual(393_216, settings.simulator_max_request_bytes)
-        self.assertEqual("gpt-5.6", settings.openai_model)
+        self.assertEqual("gpt-5.6-luna", settings.openai_model)
         self.assertEqual(45.0, settings.openai_timeout_seconds)
         self.assertEqual(3_072, settings.openai_max_output_tokens)
 
