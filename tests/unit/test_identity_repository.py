@@ -42,6 +42,7 @@ class FakeCollection:
         self.documents: list[dict[str, object]] = []
         self.indexes: list[tuple[list[tuple[str, int]], dict[str, object]]] = []
         self.find_calls = 0
+        self.find_queries: list[dict[str, object]] = []
 
     def create_index(self, keys: list[tuple[str, int]], **kwargs: object) -> str:
         self.indexes.append((keys, kwargs))
@@ -68,13 +69,26 @@ class FakeCollection:
         **kwargs: object,
     ) -> list[dict[str, object]]:
         self.find_calls += 1
-        limit = int(kwargs.get("limit", 0))
+        self.find_queries.append(deepcopy(query))
+        raw_limit = kwargs.get("limit", 0)
+        limit = raw_limit if isinstance(raw_limit, int) else 0
         matches = [
             deepcopy(document)
             for document in self.documents
-            if all(document.get(key) == value for key, value in query.items())
+            if all(_matches_query_value(document.get(key), value) for key, value in query.items())
         ]
+        sort = kwargs.get("sort")
+        if sort is not None:
+            if sort != [("user_id", 1)]:
+                raise AssertionError(f"unexpected sort contract: {sort!r}")
+            matches.sort(key=lambda document: str(document["user_id"]))
         return matches[:limit] if limit else matches
+
+
+def _matches_query_value(actual: object, expected: object) -> bool:
+    if isinstance(expected, dict):
+        return set(expected) == {"$gt"} and isinstance(actual, str) and actual > expected["$gt"]
+    return actual == expected
 
 
 def user(
@@ -264,6 +278,70 @@ class MongoUserIdentityRepositoryTests(unittest.TestCase):
 
         with self.assertRaises(RepositoryContractError):
             self.repository.get_active_by_id("user-1")
+
+    def test_lists_stable_tenant_scoped_pages_including_inactive_users(self) -> None:
+        self.repository.create(user(user_id="user-2", email="two@example.com"))
+        self.repository.create(
+            user(user_id="user-1", email="one@example.com", is_active=False)
+        )
+        tenant_b = MongoUserIdentityRepository(self.collection, tenant_id="tenant-b")
+        tenant_b.create(
+            user(
+                tenant_id="tenant-b",
+                user_id="user-0",
+                email="zero@example.com",
+            )
+        )
+
+        first = self.repository.list_page(after_user_id=None, limit=1)
+        second = self.repository.list_page(
+            after_user_id=first.next_after_user_id,
+            limit=1,
+        )
+
+        self.assertEqual(["user-1"], [item.user_id for item in first.items])
+        self.assertFalse(first.items[0].is_active)
+        self.assertEqual("user-1", first.next_after_user_id)
+        self.assertEqual(["user-2"], [item.user_id for item in second.items])
+        self.assertIsNone(second.next_after_user_id)
+        self.assertEqual(
+            {"tenant_id": "tenant-a", "user_id": {"$gt": "user-1"}},
+            self.collection.find_queries[-1],
+        )
+
+    def test_list_rejects_unbounded_or_operator_pagination_before_query(self) -> None:
+        invalid_cases = (
+            {"after_user_id": None, "limit": 0},
+            {"after_user_id": None, "limit": 101},
+            {"after_user_id": None, "limit": True},
+            {"after_user_id": {"$gt": ""}, "limit": 50},
+        )
+        for values in invalid_cases:
+            with self.subTest(values=values), self.assertRaises(InvalidLookupKey):
+                self.repository.list_page(**values)
+        self.assertEqual(0, self.collection.find_calls)
+
+    def test_list_fails_closed_when_provider_leaks_cross_tenant_document(self) -> None:
+        class LeakyCollection(FakeCollection):
+            def find(
+                self,
+                query: dict[str, object],
+                **kwargs: object,
+            ) -> list[dict[str, object]]:
+                del query, kwargs
+                return [
+                    user_document_payload(
+                        user(
+                            tenant_id="tenant-b",
+                            user_id="user-leaked",
+                            email="leaked@example.com",
+                        )
+                    )
+                ]
+
+        repository = MongoUserIdentityRepository(LeakyCollection(), tenant_id="tenant-a")
+        with self.assertRaises(TenantScopeMismatch):
+            repository.list_page(after_user_id=None, limit=50)
 
     def test_from_uri_fails_clearly_without_optional_driver(self) -> None:
         with (

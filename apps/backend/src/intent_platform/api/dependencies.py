@@ -9,9 +9,11 @@ from fastapi import Depends, Header, HTTPException, Request, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError, field_validator
 
+from intent_platform.application.admin_users import AdminUsersService
 from intent_platform.application.ingress import IngressService
+from intent_platform.application.simulator import SimulatorServicePort
 
-from .settings import AppSettings
+from .settings import AppSettings, RuntimeEnvironment
 
 Clock = Callable[[], datetime]
 TenantHeader = Annotated[
@@ -61,12 +63,28 @@ class AuthenticatedIngressContext(BaseModel):
         return value
 
 
+class AuthenticatedAdminContext(BaseModel):
+    """Tenant scope attached by the authenticated local admin boundary."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    tenant_id: TenantHeader
+
+
 def get_settings(request: Request) -> AppSettings:
     return cast(AppSettings, request.app.state.settings)
 
 
 def get_ingress_service(request: Request) -> IngressService:
     return cast(IngressService, request.app.state.ingress_service)
+
+
+def get_simulator_service(request: Request) -> SimulatorServicePort:
+    return cast(SimulatorServicePort, request.app.state.simulator_service)
+
+
+def get_admin_users_service(request: Request) -> AdminUsersService:
+    return cast(AdminUsersService, request.app.state.admin_users_service)
 
 
 def get_clock(request: Request) -> Clock:
@@ -124,4 +142,24 @@ def require_local_ingress_context(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="authenticated ingress context is invalid",
+        ) from exc
+
+
+def require_local_admin_context(
+    request: Request,
+    authenticated: Annotated[None, Depends(verify_local_ingress_bearer)],
+    tenant_id: Annotated[str, Header(alias="X-MAS-Tenant-ID")],
+) -> AuthenticatedAdminContext:
+    del authenticated
+    if get_settings(request).env == RuntimeEnvironment.PRODUCTION:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="local admin API is disabled",
+        )
+    try:
+        return AuthenticatedAdminContext.model_validate({"tenant_id": tenant_id})
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="authenticated admin context is invalid",
         ) from exc

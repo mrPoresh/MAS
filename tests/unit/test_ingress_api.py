@@ -365,6 +365,9 @@ class IngressApiTests(unittest.TestCase):
         self.assertEqual("test", config.json()["environment"])
         self.assertEqual("intent_platform_test", config.json()["mongo_database"])
         self.assertTrue(config.json()["openai_configured"])
+        self.assertEqual("gpt-5.6", config.json()["openai_model"])
+        self.assertEqual(196_608, config.json()["ingress_max_request_bytes"])
+        self.assertEqual(393_216, config.json()["simulator_max_request_bytes"])
 
         public_text = json.dumps([config.json(), openapi.json()], sort_keys=True)
         for secret in (TOKEN, MONGO_SECRET, GPT_SECRET, "mongo-password"):
@@ -390,16 +393,21 @@ class IngressApiTests(unittest.TestCase):
             "env": RuntimeEnvironment.LOCAL,
             "mongo_uri": SecretStr(MONGO_SECRET),
         }
-        with self.assertRaises(ValidationError):
-            AppSettings.model_validate(base)
-        with self.assertRaises(ValidationError):
-            AppSettings.model_validate(
-                {**base, "local_ingress_token": SecretStr("replace-with-a-token")}
-            )
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ValidationError):
+                AppSettings(_env_file=None, **base)
+            with self.assertRaises(ValidationError):
+                AppSettings(
+                    _env_file=None,
+                    **base,
+                    local_ingress_token=SecretStr("replace-with-a-token"),
+                )
 
     def test_byte_ceiling_cannot_undercut_unicode_character_contract(self) -> None:
         with self.assertRaises(ValidationError):
             _settings(ingress_max_request_bytes=196_607)
+        with self.assertRaises(ValidationError):
+            _settings(simulator_max_request_bytes=393_215)
 
     def test_settings_load_mas_values_from_dotenv(self) -> None:
         dotenv_token = "local-ingress-token-with-more-than-32-characters"
@@ -412,8 +420,13 @@ class IngressApiTests(unittest.TestCase):
                         f"MAS_LOCAL_INGRESS_TOKEN={dotenv_token}",
                         "MAS_MONGO_URI=mongodb://dotenv-host:27018/",
                         "MAS_MONGO_DATABASE=dotenv_database",
+                        "MAS_MONGO_TIMEOUT_MS=7000",
                         "MAS_INGRESS_SOURCE=dotenv-local",
                         "MAS_INGRESS_MAX_REQUEST_BYTES=196608",
+                        "MAS_SIMULATOR_MAX_REQUEST_BYTES=393216",
+                        "MAS_OPENAI_MODEL=gpt-5.6",
+                        "MAS_OPENAI_TIMEOUT_SECONDS=45",
+                        "MAS_OPENAI_MAX_OUTPUT_TOKENS=3072",
                     )
                 ),
                 encoding="utf-8",
@@ -432,8 +445,13 @@ class IngressApiTests(unittest.TestCase):
             settings.mongo_uri.get_secret_value(),
         )
         self.assertEqual("dotenv_database", settings.mongo_database)
+        self.assertEqual(7_000, settings.mongo_timeout_ms)
         self.assertEqual("dotenv-local", settings.ingress_source)
         self.assertEqual(196_608, settings.ingress_max_request_bytes)
+        self.assertEqual(393_216, settings.simulator_max_request_bytes)
+        self.assertEqual("gpt-5.6", settings.openai_model)
+        self.assertEqual(45.0, settings.openai_timeout_seconds)
+        self.assertEqual(3_072, settings.openai_max_output_tokens)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from itertools import islice
 from typing import Any, Protocol, cast
 
 from pydantic import ValidationError
@@ -16,6 +17,7 @@ from .errors import (
 )
 from .identity import (
     UserRecord,
+    UserRecordPage,
     normalize_email,
     user_document_payload,
     user_from_document,
@@ -148,16 +150,61 @@ class MongoUserIdentityRepository:
             raise DuplicateUserEmail(scoped_tenant_id, normalized_email)
         return self._active_record(scoped_tenant_id, matches[0])
 
+    def list_page(
+        self,
+        *,
+        after_user_id: str | None,
+        limit: int,
+    ) -> UserRecordPage:
+        """List active and inactive users using a bounded, stable keyset."""
+
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise InvalidLookupKey("limit")
+        query = tenant_filter(self._tenant_id)
+        if after_user_id is not None:
+            safe_cursor = require_opaque_lookup_id(
+                after_user_id,
+                field_name="after_user_id",
+            )
+            # The caller supplies only a validated scalar. The adapter owns the
+            # Mongo operator and retains the mandatory tenant fence.
+            query["user_id"] = {"$gt": safe_cursor}
+
+        cursor = self._collection.find(
+            query,
+            sort=[("user_id", 1)],
+            limit=limit + 1,
+        )
+        documents = list(islice(cursor, limit + 1))
+        try:
+            records = tuple(
+                self._record(self._tenant_id, document) for document in documents
+            )
+            has_more = len(records) > limit
+            items = records[:limit]
+            return UserRecordPage(
+                tenant_id=self._tenant_id,
+                items=items,
+                next_after_user_id=items[-1].user_id if has_more else None,
+            )
+        except (TypeError, ValueError, ValidationError) as exc:
+            raise RepositoryContractError("stored user page is invalid") from exc
+
     def _find_at_most_two(self, query: dict[str, object]) -> list[dict[str, object]]:
         return list(self._collection.find(query, limit=2))
 
     @staticmethod
-    def _active_record(tenant_id: str, document: dict[str, object]) -> UserRecord:
+    def _record(tenant_id: str, document: dict[str, object]) -> UserRecord:
         try:
             record = user_from_document(_decode_document(document))
         except (TypeError, ValueError, ValidationError) as exc:
             raise RepositoryContractError("stored user document is invalid") from exc
         assert_tenant_scope(tenant_id, record.tenant_id)
+        return record
+
+    @classmethod
+    def _active_record(cls, tenant_id: str, document: dict[str, object]) -> UserRecord:
+        record = cls._record(tenant_id, document)
         if not record.is_active:
             raise InactiveUser(tenant_id, record.user_id)
         return record

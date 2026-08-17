@@ -2,17 +2,76 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from datetime import datetime
+from functools import partial
 from typing import Any, Protocol, cast
+from uuid import uuid4
 
 from fastapi import FastAPI
 
+from intent_platform.application.admin_users import AdminUsersApplicationService
+from intent_platform.application.default_read_only_scenario import (
+    ACCOUNT_PROFILE_TOOL_REF,
+    DEFAULT_POLICY_REF,
+    DEFAULT_PROMPT_REF,
+    DEFAULT_UNDERSTANDING_INSTRUCTIONS,
+    DEFAULT_VERIFIER_REF,
+    DOCUMENTS_TOOL_REF,
+    HISTORY_TOOL_REF,
+    PAYOUT_TOOL_REF,
+    PROMOTIONS_TOOL_REF,
+    DefaultScenarioRepository,
+    default_dependency_lock,
+    default_tool_definitions,
+    model_profile_ref,
+)
+from intent_platform.application.evidence_tool_handlers import (
+    EvidenceReadToolHandler,
+    EvidenceToolOperation,
+)
+from intent_platform.application.model_gateway import ModelGateway
 from intent_platform.application.mongo_ingress_service import (
     ActiveUserLookup,
     IngressPersistence,
     MongoIngressApplicationService,
 )
+from intent_platform.application.openai_responses_gateway import (
+    OpenAIResponsesConfiguration,
+    create_openai_responses_gateway,
+)
+from intent_platform.application.read_executor import (
+    ReadExecutor,
+    ReadToolRegistry,
+    RegisteredReadTool,
+)
+from intent_platform.application.read_only_runtime import ReadOnlyIntentRuntime
+from intent_platform.application.read_only_verifier import DeterministicReadOnlyVerifier
+from intent_platform.application.read_planner import ReadPlanner, ScenarioResolver
+from intent_platform.application.simulator import (
+    InMemorySimulationRunClaims,
+    ReadOnlySimulatorService,
+    SimulatorConflictError,
+    SimulatorServicePort,
+    SimulatorSubject,
+    SimulatorSubjectNotFound,
+    SimulatorUnavailableError,
+)
+from intent_platform.application.understanding_runtime import UnderstandingRuntime
+from intent_platform.domain.context import RunContext
+from intent_platform.storage.errors import (
+    IdentityRepositoryError,
+    InactiveUser,
+    UserNotFound,
+)
+from intent_platform.storage.evidence_readers import ScopedEvidenceReader
+from intent_platform.storage.mongo_business_reads import MongoBusinessReadRepository
 from intent_platform.storage.mongo_identity import MongoUserIdentityRepository
 from intent_platform.storage.mongo_ingress import MongoIngressRepository
+from intent_platform.storage.mongo_run_budget import (
+    MongoRunBudget,
+    RunBudgetError,
+    RunBudgetScopeMismatch,
+)
 
 from .app import create_app
 from .settings import AppSettings
@@ -31,6 +90,150 @@ class _SharedMongoClient(Protocol):
 MongoClientFactory = Callable[..., _SharedMongoClient]
 
 
+class _MongoSimulatorIdentity:
+    def __init__(self, database: _SharedMongoDatabase) -> None:
+        self._database = database
+
+    def resolve_active(
+        self,
+        *,
+        tenant_id: str,
+        trusted_email: str,
+    ) -> SimulatorSubject:
+        try:
+            repository = MongoUserIdentityRepository(
+                cast(Any, self._database["users"]),
+                tenant_id=tenant_id,
+            )
+            user = repository.get_active_by_email(trusted_email)
+        except (UserNotFound, InactiveUser):
+            raise SimulatorSubjectNotFound("simulation subject was not found") from None
+        except IdentityRepositoryError:
+            raise SimulatorUnavailableError("simulation identity is unavailable") from None
+        except Exception:
+            raise SimulatorUnavailableError("simulation identity is unavailable") from None
+        if user.tenant_id != tenant_id:
+            raise SimulatorUnavailableError("simulation identity crossed tenant scope")
+        return SimulatorSubject(
+            tenant_id=user.tenant_id,
+            subject_id=user.user_id,
+            revision=user.revision,
+        )
+
+
+class _SimulatorBudgetInitializer:
+    def __init__(self, budget: MongoRunBudget) -> None:
+        self._budget = budget
+
+    def initialize_run(self, context: RunContext, created_at: datetime) -> None:
+        try:
+            self._budget.initialize_run(context, created_at)
+        except RunBudgetScopeMismatch:
+            raise SimulatorConflictError(
+                "simulation id conflicts with an existing run"
+            ) from None
+        except RunBudgetError:
+            raise SimulatorUnavailableError("simulation budget is unavailable") from None
+
+
+class _MongoRunBudgetFactory:
+    def __init__(self, database: _SharedMongoDatabase) -> None:
+        self._database = database
+
+    def for_tenant(self, tenant_id: str) -> _SimulatorBudgetInitializer:
+        return _SimulatorBudgetInitializer(self.create(tenant_id))
+
+    def create(self, tenant_id: str) -> MongoRunBudget:
+        return MongoRunBudget(
+            cast(Any, self._database["runs"]),
+            tenant_id=tenant_id,
+        )
+
+
+class _MongoReadOnlyRuntimeFactory:
+    def __init__(
+        self,
+        *,
+        database: _SharedMongoDatabase,
+        shared_client: _SharedMongoClient,
+        gateway: ModelGateway,
+        model_name: str,
+        max_output_tokens: int = 2_048,
+    ) -> None:
+        self._database = database
+        self._shared_client = shared_client
+        self._gateway = gateway
+        self._model_name = model_name
+        self._max_output_tokens = max_output_tokens
+
+    def create(self, *, tenant_id: str, language: str) -> ReadOnlyIntentRuntime:
+        identity = MongoUserIdentityRepository(
+            cast(Any, self._database["users"]),
+            tenant_id=tenant_id,
+        )
+        business_reads = MongoBusinessReadRepository(
+            cast(Any, self._database),
+            tenant_id=tenant_id,
+            client=self._shared_client,
+        )
+        operations = (
+            (ACCOUNT_PROFILE_TOOL_REF, EvidenceToolOperation.ACCOUNT_PROFILE),
+            (PROMOTIONS_TOOL_REF, EvidenceToolOperation.PROMOTIONS),
+            (PAYOUT_TOOL_REF, EvidenceToolOperation.LATEST_PAYOUT),
+            (DOCUMENTS_TOOL_REF, EvidenceToolOperation.DOCUMENT_STATUSES),
+            (HISTORY_TOOL_REF, EvidenceToolOperation.RECENT_HISTORY),
+        )
+        definitions = {
+            definition.tool_ref: definition
+            for definition in default_tool_definitions(
+                tenant_id,
+                self._model_name,
+                self._max_output_tokens,
+            )
+        }
+        registrations = []
+        for tool_ref, operation in operations:
+            reader = ScopedEvidenceReader(
+                identity,
+                business_reads,
+                source_ref=tool_ref,
+            )
+            registrations.append(
+                RegisteredReadTool(
+                    definition=definitions[tool_ref],
+                    handler=EvidenceReadToolHandler(
+                        reader,
+                        operation=operation,
+                        language=language,
+                    ),
+                )
+            )
+        registry = ReadToolRegistry(registrations)
+        budget = MongoRunBudget(
+            cast(Any, self._database["runs"]),
+            tenant_id=tenant_id,
+        )
+        return ReadOnlyIntentRuntime(
+            understanding=UnderstandingRuntime(
+                gateway=self._gateway,
+                reservations=budget,
+            ),
+            resolver=ScenarioResolver(
+                DefaultScenarioRepository(
+                    model_name=self._model_name,
+                    max_output_tokens=self._max_output_tokens,
+                )
+            ),
+            planner=ReadPlanner(registry),
+            executor=ReadExecutor(registry, budget),
+            verifier=DeterministicReadOnlyVerifier(
+                verifier_ref=DEFAULT_VERIFIER_REF,
+                policy_refs=(DEFAULT_POLICY_REF,),
+            ),
+            expected_language=language,
+        )
+
+
 def create_runtime_app(
     *,
     settings: AppSettings | None = None,
@@ -42,7 +245,15 @@ def create_runtime_app(
     factory = mongo_client_factory or _load_mongo_client_factory()
     client: _SharedMongoClient | None = None
     try:
-        client = factory(active_settings.mongo_uri.get_secret_value(), tz_aware=True)
+        mongo_timeout_ms = active_settings.mongo_timeout_ms
+        client = factory(
+            active_settings.mongo_uri.get_secret_value(),
+            tz_aware=True,
+            connectTimeoutMS=mongo_timeout_ms,
+            serverSelectionTimeoutMS=mongo_timeout_ms,
+            socketTimeoutMS=mongo_timeout_ms,
+            timeoutMS=mongo_timeout_ms,
+        )
         database = client[active_settings.mongo_database]
     except Exception:
         if client is not None:
@@ -67,9 +278,16 @@ def create_runtime_app(
         )
         return cast(IngressPersistence, repository)
 
-    service = MongoIngressApplicationService(
+    ingress_service = MongoIngressApplicationService(
         identity_repository_factory=identity_repository_factory,
         ingress_repository_factory=ingress_repository_factory,
+    )
+    admin_users_service = AdminUsersApplicationService(
+        repository_factory=lambda tenant_id: MongoUserIdentityRepository(
+            cast(Any, database["users"]),
+            tenant_id=tenant_id,
+        ),
+        user_id_factory=lambda: f"user-{uuid4().hex}",
     )
 
     @asynccontextmanager
@@ -81,14 +299,64 @@ def create_runtime_app(
             shared_client.close()
 
     try:
+        simulator_service = _compose_simulator_service(
+            settings=active_settings,
+            database=database,
+            shared_client=shared_client,
+        )
         return create_app(
             settings=active_settings,
-            ingress_service=service,
+            ingress_service=ingress_service,
+            simulator_service=simulator_service,
+            admin_users_service=admin_users_service,
             lifespan=lifespan,
         )
     except Exception:
         shared_client.close()
         raise
+
+
+def _compose_simulator_service(
+    *,
+    settings: AppSettings,
+    database: _SharedMongoDatabase,
+    shared_client: _SharedMongoClient,
+) -> SimulatorServicePort | None:
+    if settings.openai_api_key is None:
+        return None
+    model_name = settings.openai_model
+    max_output_tokens = settings.openai_max_output_tokens
+    configuration = OpenAIResponsesConfiguration(
+        model_profile_ref=model_profile_ref(model_name, max_output_tokens),
+        prompt_ref=DEFAULT_PROMPT_REF,
+        model=model_name,
+        instructions=DEFAULT_UNDERSTANDING_INSTRUCTIONS,
+        max_output_tokens=max_output_tokens,
+        request_timeout_seconds=settings.openai_timeout_seconds,
+    )
+    gateway = create_openai_responses_gateway(
+        api_key=settings.openai_api_key.get_secret_value(),
+        configuration=configuration,
+    )
+    budget_factory = _MongoRunBudgetFactory(database)
+    runtime_factory = _MongoReadOnlyRuntimeFactory(
+        database=database,
+        shared_client=shared_client,
+        gateway=gateway,
+        model_name=model_name,
+        max_output_tokens=max_output_tokens,
+    )
+    return ReadOnlySimulatorService(
+        identity=_MongoSimulatorIdentity(database),
+        budgets=budget_factory,
+        claims=InMemorySimulationRunClaims(),
+        runtimes=runtime_factory,
+        dependency_lock_factory=partial(
+            default_dependency_lock,
+            model_name,
+            max_output_tokens,
+        ),
+    )
 
 
 def _load_mongo_client_factory() -> MongoClientFactory:

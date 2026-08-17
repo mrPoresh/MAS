@@ -97,6 +97,29 @@ class UserRecord(ContractModel):
         return self
 
 
+class UserRecordPage(ContractModel):
+    """One stable, tenant-scoped keyset page of users for administration."""
+
+    tenant_id: OpaqueId
+    items: tuple[UserRecord, ...]
+    next_after_user_id: OpaqueId | None = None
+
+    @model_validator(mode="after")
+    def validate_page_scope_and_order(self) -> UserRecordPage:
+        user_ids = tuple(item.user_id for item in self.items)
+        if any(item.tenant_id != self.tenant_id for item in self.items):
+            raise ValueError("user page contains a cross-tenant record")
+        if len(user_ids) != len(set(user_ids)):
+            raise ValueError("user page contains duplicate user ids")
+        if user_ids != tuple(sorted(user_ids)):
+            raise ValueError("user page must be ordered by user_id")
+        if self.next_after_user_id is not None and (
+            not self.items or self.next_after_user_id != self.items[-1].user_id
+        ):
+            raise ValueError("next cursor must identify the last returned user")
+        return self
+
+
 @runtime_checkable
 class UserIdentityRepository(Protocol):
     """Provider-neutral active-user lookup boundary."""
@@ -109,6 +132,13 @@ class UserIdentityRepository(Protocol):
     def get_active_by_id(self, user_id: str) -> UserRecord: ...
 
     def get_active_by_email(self, email: str) -> UserRecord: ...
+
+    def list_page(
+        self,
+        *,
+        after_user_id: str | None,
+        limit: int,
+    ) -> UserRecordPage: ...
 
 
 class TrustedEmailIdentityResolver:

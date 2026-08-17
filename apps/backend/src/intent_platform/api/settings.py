@@ -35,7 +35,14 @@ class AppSettings(BaseSettings):
         str,
         StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,62}$"),
     ] = "intent_platform"
+    mongo_timeout_ms: Annotated[int, Field(ge=100, le=30_000)] = 5_000
     openai_api_key: SecretStr | None = Field(default=None, repr=False)
+    openai_model: Annotated[
+        str,
+        StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$"),
+    ] = "gpt-5.6"
+    openai_timeout_seconds: Annotated[float, Field(ge=0.1, le=120.0)] = 30.0
+    openai_max_output_tokens: Annotated[int, Field(ge=128, le=8_192)] = 2_048
     local_ingress_token: SecretStr | None = Field(default=None, repr=False)
     ingress_source: Annotated[
         str,
@@ -49,6 +56,12 @@ class AppSettings(BaseSettings):
         int,
         Field(ge=196_608, le=1_048_576),
     ] = 196_608
+    # History and current turn are each capped at 12k characters. A client may
+    # legally encode non-BMP characters as 12-byte JSON surrogate pairs.
+    simulator_max_request_bytes: Annotated[
+        int,
+        Field(ge=393_216, le=1_048_576),
+    ] = 393_216
 
     @field_validator("openai_api_key", "local_ingress_token", mode="before")
     @classmethod

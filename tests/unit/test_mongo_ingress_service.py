@@ -446,13 +446,13 @@ class _RuntimeClient:
 class RuntimeCompositionTests(unittest.TestCase):
     def test_runtime_uses_one_shared_client_and_lifespan_closes_it(self) -> None:
         runtime_client = _RuntimeClient()
-        client_calls: list[tuple[str, bool]] = []
+        client_calls: list[tuple[str, dict[str, object]]] = []
         identity_constructions: list[tuple[object, str]] = []
         ingress_constructions: list[tuple[object, object, str, bool]] = []
         persist_requests: list[InboundPersistRequest] = []
 
-        def client_factory(uri: str, *, tz_aware: bool) -> _RuntimeClient:
-            client_calls.append((uri, tz_aware))
+        def client_factory(uri: str, **kwargs: object) -> _RuntimeClient:
+            client_calls.append((uri, kwargs))
             return runtime_client
 
         def identity_constructor(
@@ -519,7 +519,18 @@ class RuntimeCompositionTests(unittest.TestCase):
         self.assertEqual(202, response.status_code)
         self.assertEqual("accepted", response.json()["disposition"])
         self.assertEqual(
-            [("mongodb://runtime-host:27018/", True)],
+            [
+                (
+                    "mongodb://runtime-host:27018/",
+                    {
+                        "tz_aware": True,
+                        "connectTimeoutMS": 5_000,
+                        "serverSelectionTimeoutMS": 5_000,
+                        "socketTimeoutMS": 5_000,
+                        "timeoutMS": 5_000,
+                    },
+                )
+            ],
             client_calls,
         )
         self.assertEqual(["runtime_database"], runtime_client.database_names)
@@ -539,9 +550,10 @@ class RuntimeCompositionTests(unittest.TestCase):
         secret_token = "runtime-local-token-with-at-least-32-characters"
         secret_uri = "mongodb://runtime-user:runtime-password@runtime-host:27018/"
 
-        def client_factory(uri: str, *, tz_aware: bool) -> _RuntimeClient:
+        def client_factory(uri: str, **kwargs: object) -> _RuntimeClient:
             self.assertEqual(secret_uri, uri)
-            self.assertTrue(tz_aware)
+            self.assertTrue(kwargs["tz_aware"])
+            self.assertEqual(5_000, kwargs["timeoutMS"])
             return runtime_client
 
         output = StringIO()
@@ -580,8 +592,8 @@ class RuntimeCompositionTests(unittest.TestCase):
             }
         )
 
-        def failing_factory(uri: str, *, tz_aware: bool) -> _RuntimeClient:
-            raise OSError(f"failed to connect with {uri}; tz_aware={tz_aware}")
+        def failing_factory(uri: str, **kwargs: object) -> _RuntimeClient:
+            raise OSError(f"failed to connect with {uri}; options={kwargs}")
 
         with self.assertRaisesRegex(
             RuntimeError,
