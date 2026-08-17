@@ -1,0 +1,58 @@
+import { HttpClient, HttpHeaders, HttpParams } from '@angular/common/http';
+import { inject, Injectable } from '@angular/core';
+import { Observable } from 'rxjs';
+
+import {
+  AdminUser,
+  AdminUserPage,
+  CreateAdminUserRequest,
+  CreateSimulatorRunRequest,
+  HealthResponse,
+  PublicConfigResponse,
+  SimulatorRunResponse,
+} from './api.models';
+import { RUNTIME_CONFIG } from './runtime-config';
+
+@Injectable({ providedIn: 'root' })
+export class AdminApiService {
+  private readonly http = inject(HttpClient);
+  private readonly baseUrl = inject(RUNTIME_CONFIG).apiBaseUrl;
+
+  getLiveness(): Observable<HealthResponse> {
+    return this.http.get<HealthResponse>(`${this.baseUrl}/health/live`);
+  }
+
+  getPublicConfig(): Observable<PublicConfigResponse> {
+    return this.http.get<PublicConfigResponse>(`${this.baseUrl}/health/config`);
+  }
+
+  listUsers(afterUserId: string | null, limit = 25): Observable<AdminUserPage> {
+    let params = new HttpParams().set('limit', limit);
+    if (afterUserId) {
+      params = params.set('after_user_id', afterUserId);
+    }
+    return this.http.get<AdminUserPage>(`${this.baseUrl}/v1/admin/users`, {
+      params,
+    });
+  }
+
+  createUser(payload: CreateAdminUserRequest): Observable<AdminUser> {
+    return this.http.post<AdminUser>(`${this.baseUrl}/v1/admin/users`, payload);
+  }
+
+  createSimulatorRun(
+    payload: CreateSimulatorRunRequest,
+    trustedEmail: string,
+    sourceLanguage: string,
+  ): Observable<SimulatorRunResponse> {
+    const headers = new HttpHeaders({
+      'X-MAS-Trusted-Email': trustedEmail,
+      'X-MAS-Source-Language': sourceLanguage,
+    });
+    return this.http.post<SimulatorRunResponse>(
+      `${this.baseUrl}/v1/admin/simulator/runs`,
+      payload,
+      { headers },
+    );
+  }
+}

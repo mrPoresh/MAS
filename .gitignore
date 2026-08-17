@@ -13,6 +13,7 @@ build/
 
 # Node / Angular
 node_modules/
+.pnpm-store/
 .angular/
 coverage/
 

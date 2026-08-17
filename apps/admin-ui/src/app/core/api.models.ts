@@ -1,0 +1,133 @@
+export interface HealthResponse {
+  readonly status: string;
+}
+
+export interface PublicConfigResponse {
+  readonly environment: string;
+  readonly ingress_source: string;
+  readonly ingress_max_request_bytes: number;
+  readonly simulator_max_request_bytes: number;
+  readonly mongo_database: string;
+  readonly openai_configured: boolean;
+  readonly openai_model: string;
+}
+
+export interface ApiErrorResponse {
+  readonly code: string;
+  readonly detail: string;
+}
+
+export interface AdminUser {
+  readonly tenant_id: string;
+  readonly user_id: string;
+  readonly email: string;
+  readonly country: string;
+  readonly roles: readonly string[];
+  readonly turnover: string;
+  readonly total_deposit: string;
+  readonly is_active: boolean;
+  readonly revision: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface AdminUserPage {
+  readonly tenant_id: string;
+  readonly items: readonly AdminUser[];
+  readonly next_after_user_id: string | null;
+}
+
+export interface CreateAdminUserRequest {
+  readonly email: string;
+  readonly country: string;
+  readonly roles: readonly string[];
+  readonly turnover: string;
+  readonly total_deposit: string;
+  readonly is_active: boolean;
+}
+
+export type SimulatorMessageRole = 'user' | 'assistant';
+
+export interface SimulatorHistoryMessage {
+  readonly role: SimulatorMessageRole;
+  readonly text: string;
+}
+
+export interface SimulatorTurnMessage {
+  readonly message_id: string;
+  readonly text: string;
+}
+
+export interface CreateSimulatorRunRequest {
+  readonly simulation_id: string;
+  readonly conversation_key: string;
+  readonly history: readonly SimulatorHistoryMessage[];
+  readonly turn_messages: readonly SimulatorTurnMessage[];
+}
+
+export interface VersionedReference {
+  readonly kind: string;
+  readonly definition_id: string;
+  readonly version: string;
+  readonly fingerprint: string;
+}
+
+export interface SimulatorUnderstandingIntent {
+  readonly intent_id: string;
+  readonly confidence: number;
+  readonly explicit_action_requested: boolean;
+  readonly missing_fields: readonly string[];
+}
+
+export interface SimulatorModelUsage {
+  readonly input_tokens: number;
+  readonly output_tokens: number;
+  readonly cached_input_tokens: number;
+  readonly total_tokens: number;
+  readonly latency_ms: number;
+  readonly cost_microunits: number;
+}
+
+export interface SimulatorUnderstandingTrace {
+  readonly outcome: 'succeeded' | 'failed_closed';
+  readonly language: string | null;
+  readonly semantic_status: string | null;
+  readonly intents: readonly SimulatorUnderstandingIntent[];
+  readonly attempt_statuses: readonly string[];
+  readonly usage: SimulatorModelUsage;
+  readonly failure_reason: string | null;
+}
+
+export interface SimulatorReadTrace {
+  readonly call_id: string;
+  readonly intent_id: string;
+  readonly tool_ref: VersionedReference;
+  readonly status: string;
+  readonly error_code: string | null;
+  readonly evidence_ids: readonly string[];
+}
+
+export interface SimulatorIntentResult {
+  readonly intent_id: string;
+  readonly decision: string;
+  readonly reason_codes: readonly string[];
+  readonly evidence_ids: readonly string[];
+  readonly text: string;
+  readonly action_executed: false;
+}
+
+export interface SimulatorRunResponse {
+  readonly tenant_id: string;
+  readonly simulation_id: string;
+  readonly run_id: string;
+  readonly status: 'completed' | 'failed_closed';
+  readonly scenario_ref: VersionedReference;
+  readonly understanding: SimulatorUnderstandingTrace;
+  readonly reads: readonly SimulatorReadTrace[];
+  readonly aggregate_decision: string | null;
+  readonly partial: boolean;
+  readonly clarification_required: boolean;
+  readonly handoff_required: boolean;
+  readonly response_text: string | null;
+  readonly intent_results: readonly SimulatorIntentResult[];
+}

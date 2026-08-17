@@ -1,0 +1,58 @@
+import { HttpClient, provideHttpClient, withInterceptors } from '@angular/common/http';
+import {
+  HttpTestingController,
+  provideHttpClientTesting,
+} from '@angular/common/http/testing';
+import { TestBed } from '@angular/core/testing';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { MemoryStorage } from '../testing/memory-storage';
+import { adminContextInterceptor } from './admin-context.interceptor';
+import { AdminSessionService, SESSION_STORAGE } from './admin-session.service';
+import { RUNTIME_CONFIG } from './runtime-config';
+
+describe('adminContextInterceptor', () => {
+  let http: HttpTestingController;
+  let client: HttpClient;
+  let session: AdminSessionService;
+
+  beforeEach(() => {
+    TestBed.configureTestingModule({
+      providers: [
+        provideHttpClient(withInterceptors([adminContextInterceptor])),
+        provideHttpClientTesting(),
+        { provide: RUNTIME_CONFIG, useValue: { apiBaseUrl: '/api' } },
+        { provide: SESSION_STORAGE, useValue: new MemoryStorage() },
+      ],
+    });
+    http = TestBed.inject(HttpTestingController);
+    client = TestBed.inject(HttpClient);
+    session = TestBed.inject(AdminSessionService);
+  });
+
+  afterEach(() => http.verify());
+
+  it('adds bearer and tenant headers to API requests', () => {
+    session.setBearerToken('token-value');
+    session.setTenant('tenant-a');
+
+    client.get('/api/health/live').subscribe();
+
+    const request = http.expectOne('/api/health/live');
+    expect(request.request.headers.get('Authorization')).toBe('Bearer token-value');
+    expect(request.request.headers.get('X-MAS-Tenant-ID')).toBe('tenant-a');
+    request.flush({ status: 'ok' });
+  });
+
+  it('does not leak session headers outside the configured API base', () => {
+    session.setBearerToken('token-value');
+    session.setTenant('tenant-a');
+
+    client.get('/runtime-config.json').subscribe();
+
+    const request = http.expectOne('/runtime-config.json');
+    expect(request.request.headers.has('Authorization')).toBe(false);
+    expect(request.request.headers.has('X-MAS-Tenant-ID')).toBe(false);
+    request.flush({ apiBaseUrl: '/api' });
+  });
+});

@@ -7,10 +7,11 @@ assemble -> understand -> resolve -> retrieve -> verify
          -> propose -> authorize -> execute -> compose/store
 ```
 
-The current milestone is **Phase 2: persist-first ingress and turn assembly**. A trusted local
-FastAPI boundary resolves a tenant-scoped user, atomically stores every inbound message, and emits
-durable work for a separate restart-safe worker. The worker assembles short message bursts into an
-immutable `TurnSnapshot` using the pinned quiet, hard, message, and character limits.
+The current milestone is **Phase 3: read-only intent runtime and experiment UI**. Persist-first
+ingress and restart-safe turn assembly remain intact, while a second bounded path now performs
+structured GPT understanding, resolves an exact published scenario, reads tenant-scoped MongoDB
+Evidence in parallel, verifies it deterministically, and composes a safe response. Phase 3 never
+changes user roles or claims that an action ran.
 
 ## Technology direction
 
@@ -28,7 +29,7 @@ apps/backend/src/intent_platform/application provider-neutral ingress and worker
 apps/backend/src/intent_platform/api     FastAPI transport and runtime composition
 apps/backend/src/intent_platform/storage tenant-scoped records, repositories, fixtures
 apps/backend/src/intent_platform/worker  standalone turn-assembly process
-apps/admin-ui                            Angular application placeholder
+apps/admin-ui                            Angular 21 experiment control room
 infra                                   local MongoDB replica set and index manifest
 tests/unit                               executable invariant tests
 docs/adr                                 architecture decisions
@@ -41,7 +42,7 @@ Create a Python 3.12+ environment and install the local development extras:
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e ".[api,mongo,dev]"
+.\.venv\Scripts\python.exe -m pip install -e ".[api,mongo,gpt,dev]"
 ```
 
 Create the local configuration file and replace the ingress token with a random value. Keep
@@ -57,8 +58,11 @@ $tokenGenerator.Dispose()
 $token
 ```
 
-Put the printed value after `MAS_LOCAL_INGRESS_TOKEN=` in `.env`. Phase 2 does not call GPT, so
-`MAS_OPENAI_API_KEY` stays empty.
+Put the printed value after `MAS_LOCAL_INGRESS_TOKEN=` in `.env`. To exercise the real semantic
+simulator, also put your key after `MAS_OPENAI_API_KEY=`. Keep it empty when you only need Mongo,
+ingress, users, or the deterministic test suite; the simulator then returns a safe `503` and no
+external model call is attempted. `MAS_OPENAI_MODEL` defaults to the exact pinned `gpt-5.6`
+profile and can be changed without editing code.
 
 Start and verify the dedicated MongoDB 8 replica set. The host port is `27018` so this sandbox cannot accidentally connect to an unrelated MongoDB on the default port.
 
@@ -81,7 +85,7 @@ mongodb://localhost:27018/?replicaSet=rs0&directConnection=true
 The database is `intent_platform`. It is a single local MongoDB member configured as replica set
 `rs0`, which is enough for the transactions used by the prototype.
 
-## Run Phase 2
+## Run Phase 3
 
 Start the API and worker in two separate terminals:
 
@@ -93,8 +97,9 @@ powershell -ExecutionPolicy Bypass -File scripts\run-api.ps1
 powershell -ExecutionPolicy Bypass -File scripts\run-worker.ps1
 ```
 
-The API is available at `http://127.0.0.1:8000`; its interactive OpenAPI page is `/docs`. The
-worker processes only the explicit comma-separated tenant allowlist in `MAS_WORKER_TENANTS`.
+The API is available at `http://127.0.0.1:8000`; its interactive OpenAPI page is `/docs`. Admin
+users and the simulator use the API process. The worker is still required for persist-first ingress
+and processes only the explicit comma-separated tenant allowlist in `MAS_WORKER_TENANTS`.
 The local HTTP contract linearizes overlapping requests by their committed conversation sequence,
 not by client wall-clock timestamps. Send the next fragment after the previous `202` response;
 production channel adapters that need a stronger guarantee will supply trusted source ordering.
@@ -129,6 +134,28 @@ After the quiet window, one document in `turn_snapshots` contains both message I
 text. Repeating an identical event and idempotency key returns the same identifiers without a
 second message, revision, event, or snapshot.
 
+### Run the Angular admin panel
+
+In a third terminal, install the local frontend dependencies and start Angular:
+
+```powershell
+cd C:\Work\mas\apps\admin-ui
+pnpm install --frozen-lockfile=false
+pnpm start
+```
+
+Open `http://localhost:4200`. On **Environment**, enter `tenant-a` and the same local bearer token
+from `.env`. **Test users** exposes tenant-scoped keyset list/create. **Simulator** accepts optional
+history plus 1–10 current-turn fragments and renders only the allowlisted understanding/read/
+verification trace. For the seeded combined example, use `shared@example.test`, language `ru`, and
+two fragments: `Когда моя выплата?` and `И могу ли я получить бонус?`. Generate a new
+`simulation_id` for each experiment; reuse is rejected with `409` until durable result replay is
+implemented.
+
+The development UI reads `apps/admin-ui/public/runtime-config.json`. Its `/api` base is proxied to
+`http://127.0.0.1:8000`; no backend CORS relaxation is required. The bearer is stored only in the
+current tab's `sessionStorage`.
+
 ## Verify
 
 The default suite does not require an OpenAI API key.
@@ -143,6 +170,14 @@ To choose an explicit interpreter:
 powershell -ExecutionPolicy Bypass -File scripts\verify.ps1 -PythonPath C:\\path\\to\\python.exe
 ```
 
+Optional live Mongo integration tests use the seeded local replica set and a deterministic fake
+model, so they also make no external GPT call:
+
+```powershell
+$env:MAS_RUN_LIVE_MONGO_TESTS = "1"
+.\.venv\Scripts\python.exe -m pytest -q tests\integration
+```
+
 ## Current limits
 
 | Limit | Platform ceiling |
@@ -155,6 +190,7 @@ powershell -ExecutionPolicy Bypass -File scripts\verify.ps1 -PythonPath C:\\path
 | Quiet / hard turn window | 2s / 8s |
 | Messages / characters per turn | 10 / 12000 |
 
-The Angular admin panel begins in Phase 3 with shell, tenant selection, environment health, and
-test-user management. The normative specification, implementation plan, and task statuses are
-maintained in Notion.
+The Phase 3 admin slice includes shell, tenant selection, environment health, test-user management,
+and the read-only simulator. Conversation/run persistence views, approvals, action receipts, and
+the bounded Scenario Editor remain later phases. The normative specification, implementation plan,
+and task statuses are maintained in Notion.
