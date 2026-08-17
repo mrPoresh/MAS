@@ -28,6 +28,7 @@ from .enums import (
 from .evidence import EvidenceItem
 from .execution import ActionCommand, ExecutionReceipt
 from .inference import UnderstandingResult
+from .policies import RISK_RANK
 from .retrieval import ReadPlan
 from .run import RunCheckpoint, RunUsage
 from .state_machine import assert_run_transition
@@ -352,14 +353,8 @@ def assert_authorization_allows(
         "authorization does not allow",
     )
     _require(proposal.risk_level != RiskLevel.PROHIBITED, "prohibited action cannot be allowed")
-    risk_rank = {
-        RiskLevel.LOW: 0,
-        RiskLevel.MEDIUM: 1,
-        RiskLevel.HIGH: 2,
-        RiskLevel.PROHIBITED: 3,
-    }
     _require(
-        risk_rank[authorization.risk_level] >= risk_rank[proposal.risk_level],
+        RISK_RANK[authorization.risk_level] >= RISK_RANK[proposal.risk_level],
         "authorization downgraded proposal risk",
     )
     for policy_ref in authorization.policy_refs:

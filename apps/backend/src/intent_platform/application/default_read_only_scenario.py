@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 from intent_platform.application.model_gateway import model_profile_material
 from intent_platform.application.read_planner import ScenarioRepository
@@ -104,7 +104,7 @@ HISTORY_OUTPUT_REF = _ref(
     "tool-output-schema", "recent-history-evidence", "history-evidence:v1"
 )
 
-_TOOLS = (
+READ_TOOL_REFS = (
     ACCOUNT_PROFILE_TOOL_REF,
     PROMOTIONS_TOOL_REF,
     PAYOUT_TOOL_REF,
@@ -122,7 +122,7 @@ def default_dependency_lock(
         prompt_bundle=DEFAULT_PROMPT_REF,
         model_profile=model_profile_ref(model_name, max_output_tokens),
         policies=(DEFAULT_POLICY_REF,),
-        tools=_TOOLS,
+        tools=READ_TOOL_REFS,
         verifiers=(DEFAULT_VERIFIER_REF,),
     )
 
@@ -221,7 +221,7 @@ def default_tool_definitions(
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
 ) -> tuple[ReadToolDefinition, ...]:
     scenario = default_scenario(tenant_id, model_name, max_output_tokens)
-    purposes_by_tool: dict[VersionedRef, list[str]] = {tool: [] for tool in _TOOLS}
+    purposes_by_tool: dict[VersionedRef, list[str]] = {tool: [] for tool in READ_TOOL_REFS}
     for binding in scenario.read_bindings:
         purposes_by_tool[binding.tool_ref].append(binding.purpose)
     purposes_by_tool[HISTORY_TOOL_REF].extend(
@@ -248,7 +248,7 @@ def default_tool_definitions(
                 ),
             ),
         )
-        for tool_ref in _TOOLS
+        for tool_ref in READ_TOOL_REFS
     )
 
 

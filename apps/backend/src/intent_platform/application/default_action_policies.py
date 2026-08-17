@@ -1,0 +1,147 @@
+from __future__ import annotations
+
+from intent_platform.application.default_read_only_scenario import (
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_MODEL_NAME,
+    DEFAULT_POLICY_REF,
+    DEFAULT_PROMPT_REF,
+    DEFAULT_VERIFIER_REF,
+    READ_TOOL_REFS,
+    model_profile_ref,
+)
+from intent_platform.domain.base import VersionedRef, fingerprint_text
+from intent_platform.domain.context import ActionBindingLock, DependencyLock
+from intent_platform.domain.enums import ActionName, IntentId, RiskLevel
+from intent_platform.domain.policies import ActionGrant, ActionPolicy, ActionPolicyCatalog
+
+
+def _ref(kind: str, definition_id: str, material: str) -> VersionedRef:
+    return VersionedRef(
+        kind=kind,
+        definition_id=definition_id,
+        version="1.0.0",
+        fingerprint=fingerprint_text(material),
+    )
+
+
+DENY_BY_DEFAULT_POLICY_REF = _ref("policy", "deny-by-default-actions", "deny-by-default:v1")
+
+REQUEST_BONUS_POLICY_REF = _ref("policy", "request-bonus", "request-bonus-policy:v1")
+MARK_OPERATOR_REQUIRED_POLICY_REF = _ref(
+    "policy", "mark-operator-required", "mark-operator-required-policy:v1"
+)
+STORE_REPLY_POLICY_REF = _ref("policy", "store-reply", "store-reply-policy:v1")
+
+REQUEST_BONUS_ACTION_REF = _ref("action", "request-bonus", "request-bonus-action:v1")
+MARK_OPERATOR_REQUIRED_ACTION_REF = _ref(
+    "action", "mark-operator-required", "mark-operator-required-action:v1"
+)
+STORE_REPLY_ACTION_REF = _ref("action", "store-reply", "store-reply-action:v1")
+
+OPERATOR_AUTHENTICATOR_REF = _ref(
+    "authenticator", "operator-console", "operator-console-session:v1"
+)
+
+PAYOUT_OWNER_ROLE = "payout_owner"
+
+_ACTION_REFS = {
+    ActionName.REQUEST_BONUS: REQUEST_BONUS_ACTION_REF,
+    ActionName.MARK_OPERATOR_REQUIRED: MARK_OPERATOR_REQUIRED_ACTION_REF,
+    ActionName.STORE_REPLY: STORE_REPLY_ACTION_REF,
+}
+
+ACTIONABLE_INTENTS = tuple(intent for intent in IntentId if intent is not IntentId.UNKNOWN)
+
+
+def action_scenario_ref(
+    model_name: str = DEFAULT_MODEL_NAME,
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+) -> VersionedRef:
+    """Pin the acting scenario separately, so the read-only scenario stays read-only."""
+
+    profile = model_profile_ref(model_name, max_output_tokens)
+    return _ref(
+        "scenario",
+        "default-acting-support",
+        f"scenario:v1:acting:model-profile:{profile.fingerprint}",
+    )
+
+
+def default_action_policy_catalog(tenant_id: str) -> ActionPolicyCatalog:
+    """Grant the narrowest tenant-intent pairs each published action can serve."""
+
+    return ActionPolicyCatalog(
+        policies=(
+            ActionPolicy(
+                policy_ref=REQUEST_BONUS_POLICY_REF,
+                action=ActionName.REQUEST_BONUS,
+                action_ref=REQUEST_BONUS_ACTION_REF,
+                risk_level=RiskLevel.HIGH,
+                grants=(
+                    ActionGrant(
+                        tenant_id=tenant_id,
+                        intent_ids=(IntentId.BONUS_REQUEST,),
+                    ),
+                ),
+                approval_roles=(PAYOUT_OWNER_ROLE,),
+                authorization_ttl_seconds=120,
+            ),
+            ActionPolicy(
+                policy_ref=MARK_OPERATOR_REQUIRED_POLICY_REF,
+                action=ActionName.MARK_OPERATOR_REQUIRED,
+                action_ref=MARK_OPERATOR_REQUIRED_ACTION_REF,
+                risk_level=RiskLevel.MEDIUM,
+                grants=(
+                    ActionGrant(
+                        tenant_id=tenant_id,
+                        intent_ids=(IntentId.TECHNICAL_ISSUE, IntentId.HUMAN_OPERATOR),
+                    ),
+                ),
+            ),
+            ActionPolicy(
+                policy_ref=STORE_REPLY_POLICY_REF,
+                action=ActionName.STORE_REPLY,
+                action_ref=STORE_REPLY_ACTION_REF,
+                risk_level=RiskLevel.LOW,
+                grants=(
+                    ActionGrant(tenant_id=tenant_id, intent_ids=ACTIONABLE_INTENTS),
+                ),
+            ),
+        )
+    )
+
+
+def _binding(action: ActionName) -> ActionBindingLock:
+    slug = action.value.replace("_", "-")
+    return ActionBindingLock(
+        action=action,
+        action_ref=_ACTION_REFS[action],
+        binding_ref=_ref("action-binding", slug, f"{slug}-binding:v1"),
+        executor_ref=_ref("executor", slug, f"{slug}-executor:v1"),
+    )
+
+
+def default_action_dependency_lock(
+    model_name: str = DEFAULT_MODEL_NAME,
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+) -> DependencyLock:
+    """The read-only lock plus the pinned actions, policies, and approval authority."""
+
+    return DependencyLock(
+        scenario=action_scenario_ref(model_name, max_output_tokens),
+        prompt_bundle=DEFAULT_PROMPT_REF,
+        model_profile=model_profile_ref(model_name, max_output_tokens),
+        policies=(
+            DEFAULT_POLICY_REF,
+            DENY_BY_DEFAULT_POLICY_REF,
+            REQUEST_BONUS_POLICY_REF,
+            MARK_OPERATOR_REQUIRED_POLICY_REF,
+            STORE_REPLY_POLICY_REF,
+        ),
+        tools=READ_TOOL_REFS,
+        verifiers=(DEFAULT_VERIFIER_REF,),
+        authenticators=(OPERATOR_AUTHENTICATOR_REF,),
+        approval_roles=(PAYOUT_OWNER_ROLE,),
+        actions=tuple(_ACTION_REFS[action] for action in ActionName),
+        action_bindings=tuple(_binding(action) for action in ActionName),
+    )
