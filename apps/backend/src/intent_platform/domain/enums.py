@@ -44,6 +44,12 @@ class LateFragmentDisposition(StrEnum):
     AUDIT_ONLY = "audit_only"
 
 
+class RunContinuationDisposition(StrEnum):
+    CONTINUE = "continue"
+    SUPERSEDE_ACTIVE_RUN = "supersede_active_run"
+    AUDIT_ONLY = "audit_only"
+
+
 class ClarificationOutcome(StrEnum):
     CLARIFY = "clarify"
     HANDOFF = "handoff"

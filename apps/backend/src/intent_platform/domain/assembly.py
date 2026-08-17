@@ -11,6 +11,7 @@ from .enums import (
     ClarificationOutcome,
     LateFragmentDisposition,
     MessageAssemblyDisposition,
+    RunContinuationDisposition,
     RunStatus,
     TurnAssemblyStatus,
     TurnCloseReason,
@@ -634,6 +635,81 @@ def resolve_late_fragment(
         fragment_sequence=message.sequence,
         turn_high_watermark=active_run.turn_high_watermark,
         disposition=LateFragmentDisposition.AUDIT_ONLY,
+        reason_code="late_fragment_after_action_commit",
+        action_commit_id=active_run.action_commit.action_commit_id,
+    )
+
+
+class RunContinuation(ContractModel):
+    tenant_id: OpaqueId
+    conversation_id: OpaqueId
+    run_id: OpaqueId
+    turn_high_watermark: Annotated[int, Field(ge=1)]
+    observed_conversation_revision: Annotated[int, Field(ge=1)]
+    disposition: RunContinuationDisposition
+    reason_code: ReasonCode
+    action_commit_id: OpaqueId | None = None
+
+    @model_validator(mode="after")
+    def validate_continuation(self) -> RunContinuation:
+        moved = self.observed_conversation_revision > self.turn_high_watermark
+        if self.disposition == RunContinuationDisposition.CONTINUE:
+            if moved:
+                raise ValueError("a moved conversation cannot continue its earlier run")
+            if self.action_commit_id is not None:
+                raise ValueError("an intact fence cannot carry an action commit id")
+        elif not moved:
+            raise ValueError("an intact revision fence cannot end its own run")
+        elif (self.disposition == RunContinuationDisposition.AUDIT_ONLY) != (
+            self.action_commit_id is not None
+        ):
+            raise ValueError("audit-only continuation requires an action commit id")
+        return self
+
+
+def resolve_run_continuation(
+    active_run: ActiveRunFence,
+    *,
+    observed_conversation_revision: int,
+) -> RunContinuation:
+    """Decide an in-flight run's fate from the currently persisted conversation revision."""
+
+    if isinstance(observed_conversation_revision, bool) or not isinstance(
+        observed_conversation_revision, int
+    ):
+        raise TypeError("observed conversation revision must be an integer")
+    if observed_conversation_revision < active_run.turn_high_watermark:
+        raise AssemblyRevisionConflict(
+            "conversation revision moved below the active turn watermark"
+        )
+
+    if observed_conversation_revision == active_run.turn_high_watermark:
+        return RunContinuation(
+            tenant_id=active_run.tenant_id,
+            conversation_id=active_run.conversation_id,
+            run_id=active_run.run_id,
+            turn_high_watermark=active_run.turn_high_watermark,
+            observed_conversation_revision=observed_conversation_revision,
+            disposition=RunContinuationDisposition.CONTINUE,
+            reason_code="revision_fence_intact",
+        )
+    if active_run.action_commit is None:
+        return RunContinuation(
+            tenant_id=active_run.tenant_id,
+            conversation_id=active_run.conversation_id,
+            run_id=active_run.run_id,
+            turn_high_watermark=active_run.turn_high_watermark,
+            observed_conversation_revision=observed_conversation_revision,
+            disposition=RunContinuationDisposition.SUPERSEDE_ACTIVE_RUN,
+            reason_code="late_fragment_before_action_commit",
+        )
+    return RunContinuation(
+        tenant_id=active_run.tenant_id,
+        conversation_id=active_run.conversation_id,
+        run_id=active_run.run_id,
+        turn_high_watermark=active_run.turn_high_watermark,
+        observed_conversation_revision=observed_conversation_revision,
+        disposition=RunContinuationDisposition.AUDIT_ONLY,
         reason_code="late_fragment_after_action_commit",
         action_commit_id=active_run.action_commit.action_commit_id,
     )

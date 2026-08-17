@@ -12,12 +12,14 @@ from intent_platform.domain.assembly import (
     CandidateNotClosed,
     DuplicateMessageConflict,
     LateFragmentViolation,
+    RunContinuation,
     TurnCandidate,
     append_message,
     close_candidate_manually,
     evaluate_candidate,
     next_clarification,
     resolve_late_fragment,
+    resolve_run_continuation,
     snapshot_candidate,
     start_candidate,
 )
@@ -26,6 +28,7 @@ from intent_platform.domain.enums import (
     ClarificationOutcome,
     LateFragmentDisposition,
     MessageAssemblyDisposition,
+    RunContinuationDisposition,
     RunStatus,
     TurnAssemblyStatus,
     TurnCloseReason,
@@ -550,6 +553,135 @@ class LateFragmentTests(unittest.TestCase):
             resolve_late_fragment(active, message(5, tenant_id="tenant-b"))
         with self.assertRaises(AssemblyScopeViolation):
             resolve_late_fragment(active, message(5, conversation_id="conversation-2"))
+
+
+class RunContinuationTests(unittest.TestCase):
+    def active_run(
+        self,
+        *,
+        status: RunStatus = RunStatus.RETRIEVING,
+        action_commit: ActionCommitBoundary | None = None,
+        run_revision: int = 3,
+    ) -> ActiveRunFence:
+        return ActiveRunFence(
+            tenant_id="tenant-a",
+            conversation_id="conversation-1",
+            turn_id="turn-1",
+            run_id="run-1",
+            run_revision=run_revision,
+            conversation_revision=4,
+            turn_high_watermark=4,
+            status=status,
+            action_commit=action_commit,
+        )
+
+    def commit(self) -> ActionCommitBoundary:
+        return ActionCommitBoundary(
+            tenant_id="tenant-a",
+            conversation_id="conversation-1",
+            turn_id="turn-1",
+            run_id="run-1",
+            action_commit_id="commit-1",
+            command_id="command-1",
+            run_revision=4,
+            conversation_revision=4,
+            turn_high_watermark=4,
+            committed_at=BASE + timedelta(seconds=3),
+        )
+
+    def test_intact_revision_fence_continues_its_own_run(self) -> None:
+        continuation = resolve_run_continuation(
+            self.active_run(),
+            observed_conversation_revision=4,
+        )
+
+        self.assertEqual(RunContinuationDisposition.CONTINUE, continuation.disposition)
+        self.assertEqual("revision_fence_intact", continuation.reason_code)
+        self.assertIsNone(continuation.action_commit_id)
+        self.assertEqual("run-1", continuation.run_id)
+
+    def test_moved_revision_before_action_commit_supersedes_the_run(self) -> None:
+        continuation = resolve_run_continuation(
+            self.active_run(),
+            observed_conversation_revision=5,
+        )
+
+        self.assertEqual(
+            RunContinuationDisposition.SUPERSEDE_ACTIVE_RUN, continuation.disposition
+        )
+        self.assertEqual("late_fragment_before_action_commit", continuation.reason_code)
+        self.assertIsNone(continuation.action_commit_id)
+
+    def test_moved_revision_after_action_commit_is_audit_only(self) -> None:
+        active = self.active_run(
+            status=RunStatus.EXECUTING,
+            action_commit=self.commit(),
+            run_revision=5,
+        )
+
+        continuation = resolve_run_continuation(
+            active,
+            observed_conversation_revision=9,
+        )
+
+        self.assertEqual(RunContinuationDisposition.AUDIT_ONLY, continuation.disposition)
+        self.assertEqual("late_fragment_after_action_commit", continuation.reason_code)
+        self.assertEqual("commit-1", continuation.action_commit_id)
+
+    def test_revision_below_the_turn_watermark_fails_closed(self) -> None:
+        with self.assertRaises(AssemblyRevisionConflict):
+            resolve_run_continuation(
+                self.active_run(),
+                observed_conversation_revision=3,
+            )
+
+    def test_non_integer_observed_revision_is_rejected(self) -> None:
+        for observed in (True, 4.0, "4"):
+            with self.subTest(observed=observed), self.assertRaises(TypeError):
+                resolve_run_continuation(
+                    self.active_run(),
+                    observed_conversation_revision=observed,  # type: ignore[arg-type]
+                )
+
+    def test_continuation_contract_rejects_inconsistent_dispositions(self) -> None:
+        base = dict(
+            tenant_id="tenant-a",
+            conversation_id="conversation-1",
+            run_id="run-1",
+            turn_high_watermark=4,
+        )
+        # A moved conversation cannot keep running its earlier run.
+        with self.assertRaises(ValidationError):
+            RunContinuation(
+                **base,
+                observed_conversation_revision=5,
+                disposition=RunContinuationDisposition.CONTINUE,
+                reason_code="revision_fence_intact",
+            )
+        # An intact fence cannot end its own run.
+        with self.assertRaises(ValidationError):
+            RunContinuation(
+                **base,
+                observed_conversation_revision=4,
+                disposition=RunContinuationDisposition.SUPERSEDE_ACTIVE_RUN,
+                reason_code="late_fragment_before_action_commit",
+            )
+        # Audit-only is exactly the committed case, and supersession is exactly not.
+        with self.assertRaises(ValidationError):
+            RunContinuation(
+                **base,
+                observed_conversation_revision=5,
+                disposition=RunContinuationDisposition.AUDIT_ONLY,
+                reason_code="late_fragment_after_action_commit",
+            )
+        with self.assertRaises(ValidationError):
+            RunContinuation(
+                **base,
+                observed_conversation_revision=5,
+                disposition=RunContinuationDisposition.SUPERSEDE_ACTIVE_RUN,
+                reason_code="late_fragment_before_action_commit",
+                action_commit_id="commit-1",
+            )
 
 
 class ClarificationPolicyTests(unittest.TestCase):
