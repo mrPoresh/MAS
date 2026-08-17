@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import unittest
 
+from intent_platform.domain.invariants import InvariantViolation, assert_read_plan_budget
+from intent_platform.domain.retrieval import ReadCallSpec, ReadPlan
 from pydantic import ValidationError
 
-from intent_platform.domain.retrieval import ReadCallSpec, ReadPlan
-from intent_platform.domain.invariants import InvariantViolation, assert_read_plan_budget
 from tests.unit.factories import TOOL, context, meta, ref
 
 

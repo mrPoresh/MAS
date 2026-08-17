@@ -110,6 +110,7 @@ def envelope(
         source_event_id="event-1",
         conversation_key="conversation-1",
         trusted_lookup_email=trusted_lookup_email,
+        source_language="en",
         message_text=message_text,
         received_at=NOW,
         idempotency_key="event-1",

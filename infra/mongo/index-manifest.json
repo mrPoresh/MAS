@@ -75,6 +75,92 @@
       "options": { "name": "ix_messages_tenant_conversation_created" }
     }
   ],
+  "conversation_bindings": [
+    {
+      "key": { "tenant_id": 1, "source": 1, "conversation_key": 1 },
+      "options": { "name": "uq_bindings_tenant_source_key", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "conversation_id": 1 },
+      "options": { "name": "uq_bindings_tenant_conversation", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "identity.user_id": 1, "created_at": -1 },
+      "options": { "name": "ix_bindings_tenant_user_created" }
+    }
+  ],
+  "ingress_receipts": [
+    {
+      "key": { "tenant_id": 1, "receipt_id": 1 },
+      "options": { "name": "uq_ingress_tenant_receipt", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "source": 1, "source_event_id": 1 },
+      "options": { "name": "uq_ingress_tenant_source_event", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "idempotency_key": 1 },
+      "options": { "name": "uq_ingress_tenant_idempotency", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "message_id": 1 },
+      "options": { "name": "uq_ingress_tenant_message", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "assembly_event_id": 1 },
+      "options": { "name": "uq_ingress_tenant_assembly_event", "unique": true }
+    }
+  ],
+  "assembly_events": [
+    {
+      "key": { "tenant_id": 1, "event_id": 1 },
+      "options": { "name": "uq_assembly_events_tenant_event", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "trigger_message_id": 1 },
+      "options": { "name": "uq_assembly_events_tenant_message", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "status": 1, "due_at": 1, "lease_until": 1 },
+      "options": { "name": "ix_assembly_events_tenant_due_lease" }
+    },
+    {
+      "key": { "tenant_id": 1, "conversation_id": 1, "high_watermark": 1, "status": 1 },
+      "options": { "name": "ix_assembly_events_tenant_conversation_order" }
+    }
+  ],
+  "turn_candidates": [
+    {
+      "key": { "tenant_id": 1, "turn_id": 1 },
+      "options": { "name": "uq_turn_candidates_tenant_turn", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "conversation_id": 1 },
+      "options": {
+        "name": "uq_turn_candidates_tenant_open_conversation",
+        "unique": true,
+        "partialFilterExpression": { "candidate.status": "open", "snapshot_id": null }
+      }
+    },
+    {
+      "key": { "tenant_id": 1, "snapshot_id": 1, "available_at": 1, "lease_until": 1 },
+      "options": { "name": "ix_turn_candidates_tenant_due_lease" }
+    }
+  ],
+  "turn_snapshots": [
+    {
+      "key": { "tenant_id": 1, "turn_id": 1 },
+      "options": { "name": "uq_turn_snapshots_tenant_turn", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "conversation_id": 1, "high_watermark": 1 },
+      "options": { "name": "uq_turn_snapshots_tenant_high_watermark", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "conversation_id": 1, "closed_at": -1 },
+      "options": { "name": "ix_turn_snapshots_tenant_conversation_closed" }
+    }
+  ],
   "payouts": [
     {
       "key": { "tenant_id": 1, "payout_id": 1 },

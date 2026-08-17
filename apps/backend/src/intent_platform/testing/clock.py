@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 
 class FakeClock:
@@ -9,7 +9,7 @@ class FakeClock:
     def __init__(self, initial: datetime) -> None:
         if initial.tzinfo is None or initial.utcoffset() is None:
             raise ValueError("fake clock requires a timezone-aware initial value")
-        self._current = initial.astimezone(timezone.utc)
+        self._current = initial.astimezone(UTC)
 
     def now(self) -> datetime:
         return self._current

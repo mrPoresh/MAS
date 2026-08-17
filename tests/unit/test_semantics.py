@@ -3,8 +3,6 @@ from __future__ import annotations
 import unittest
 from datetime import timedelta
 
-from pydantic import ValidationError
-
 from intent_platform.domain.base import fingerprint_text
 from intent_platform.domain.enums import (
     EvidenceAuthority,
@@ -20,6 +18,8 @@ from intent_platform.domain.invariants import (
     assert_evidence_scope,
     assert_understanding_budget,
 )
+from pydantic import ValidationError
+
 from tests.unit.factories import MODEL, NOW, PROMPT, TOOL, context, meta, ref
 
 

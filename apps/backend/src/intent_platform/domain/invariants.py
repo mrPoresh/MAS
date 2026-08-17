@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from typing import cast
 
 from .base import fingerprint_artifact_refs, fingerprint_text
 from .context import RunContext
@@ -41,6 +42,12 @@ def _require(condition: bool, message: str) -> None:
         raise InvariantViolation(message)
 
 
+def _required[ValueT](value: ValueT | None, message: str) -> ValueT:
+    if value is None:
+        raise InvariantViolation(message)
+    return value
+
+
 def expected_idempotency_key(
     context: RunContext,
     proposal: ActionProposal,
@@ -73,7 +80,7 @@ def expected_idempotency_scope(
 def assert_artifact_scope(context: RunContext, *artifacts: object) -> None:
     for artifact in artifacts:
         meta = getattr(artifact, "meta", None)
-        _require(meta is not None, "artifact is missing metadata")
+        meta = _required(meta, "artifact is missing metadata")
         _require(meta.tenant_id == context.tenant_id, "cross-tenant artifact reference")
         _require(meta.run_id == context.run_id, "cross-run artifact reference")
 
@@ -374,7 +381,10 @@ def assert_authorization_allows(
     )
     _require(authorization.valid_until >= now, "authorization expired")
     if authorization.risk_level == RiskLevel.HIGH:
-        _require(approval is not None, "high-risk authorization requires human approval")
+        approval = _required(
+            approval,
+            "high-risk authorization requires human approval",
+        )
         _require(
             approval.authorization_ref == authorization.to_ref(),
             "approval uses another authorization",
@@ -385,8 +395,8 @@ def assert_authorization_allows(
             "approval decision time is in the future",
         )
         _require(approval.expires_at >= now, "approval expired")
-        _require(
-            approver_principal is not None,
+        approver_principal = _required(
+            approver_principal,
             "high-risk approval requires an authenticated approver principal",
         )
         _require(
@@ -406,12 +416,13 @@ def assert_authorization_allows(
             approval.approver_id == approver_principal.principal_id,
             "approval does not match the authenticated principal",
         )
+        approval_role = cast(str, approval.approver_role)
         _require(
-            approval.approver_role in approver_principal.roles,
+            approval_role in approver_principal.roles,
             "approval role is not held by the authenticated principal",
         )
         _require(
-            approval.approver_role in context.dependency_lock.approval_roles,
+            approval_role in context.dependency_lock.approval_roles,
             "approval role is not allowed by the pinned dependency lock",
         )
 
@@ -772,15 +783,21 @@ def assert_checkpoint_transition(
         previous_ref = getattr(previous, field_name)
         target_ref = getattr(target, field_name)
         if target_ref != previous_ref:
-            _require(artifact is not None, f"new {field_name} requires its artifact")
-            assert_artifact_scope(context, artifact)
+            present_artifact = _required(
+                artifact,
+                f"new {field_name} requires its artifact",
+            )
+            assert_artifact_scope(context, present_artifact)
             _require(
-                target_ref == artifact.to_ref(),
+                target_ref == present_artifact.to_ref(),
                 f"checkpoint {field_name} does not match its artifact",
             )
 
     if target.understanding_ref != previous.understanding_ref:
-        _require(understanding is not None, "new understanding ref requires its artifact")
+        understanding = _required(
+            understanding,
+            "new understanding ref requires its artifact",
+        )
         assert_understanding_budget(context, understanding)
         _require(
             target.understanding_ref == understanding.to_ref(),
@@ -797,7 +814,7 @@ def assert_checkpoint_transition(
             "checkpoint model-call usage changed without an understanding artifact",
         )
     if target.read_plan_ref != previous.read_plan_ref:
-        _require(read_plan is not None, "new read-plan ref requires its artifact")
+        read_plan = _required(read_plan, "new read-plan ref requires its artifact")
         assert_read_plan_budget(context, read_plan)
         _require(
             target.read_plan_ref == read_plan.to_ref(),
@@ -827,7 +844,7 @@ def assert_checkpoint_transition(
             "checkpoint parallel-read usage changed without a read plan",
         )
     if target.command_ref != previous.command_ref:
-        _require(command is not None, "new command ref requires its artifact")
+        command = _required(command, "new command ref requires its artifact")
         assert_artifact_scope(context, command)
         _require(target.command_ref == command.to_ref(), "checkpoint command ref mismatch")
         _require(
@@ -850,9 +867,12 @@ def assert_checkpoint_transition(
         RunStatus.EXECUTING,
     }
     if target.status in proposal_statuses:
-        _require(now is not None, "semantic checkpoint transition requires current time")
-        _require(verification is not None, "checkpoint status requires VerificationResult")
-        _require(proposal is not None, "checkpoint status requires ActionProposal")
+        now = _required(now, "semantic checkpoint transition requires current time")
+        verification = _required(
+            verification,
+            "checkpoint status requires VerificationResult",
+        )
+        proposal = _required(proposal, "checkpoint status requires ActionProposal")
         _require(
             target.verification_ref == verification.to_ref(),
             "checkpoint verification ref does not match semantic input",
@@ -869,8 +889,8 @@ def assert_checkpoint_transition(
             now,
         )
     if target.status == RunStatus.AWAITING_APPROVAL:
-        _require(
-            authorization is not None,
+        authorization = _required(
+            authorization,
             "awaiting-approval checkpoint requires AuthorizationRecord",
         )
         _require(
@@ -887,10 +907,10 @@ def assert_checkpoint_transition(
         RunStatus.EXECUTING,
     }
     if target.status in authorized_statuses:
-        _require(now is not None, "authorized checkpoint transition requires current time")
-        _require(proposal is not None, "authorized checkpoint requires ActionProposal")
-        _require(
-            authorization is not None,
+        now = _required(now, "authorized checkpoint transition requires current time")
+        proposal = _required(proposal, "authorized checkpoint requires ActionProposal")
+        authorization = _required(
+            authorization,
             "authorized checkpoint requires AuthorizationRecord",
         )
         _require(
@@ -906,7 +926,7 @@ def assert_checkpoint_transition(
             approver_principal,
         )
     if target.status in {RunStatus.COMMAND_READY, RunStatus.EXECUTING}:
-        _require(command is not None, "command checkpoint requires ActionCommand")
+        command = _required(command, "command checkpoint requires ActionCommand")
         _require(
             verification is not None
             and proposal is not None
@@ -914,6 +934,10 @@ def assert_checkpoint_transition(
             and now is not None,
             "command checkpoint requires the full validated artifact chain",
         )
+        verification = cast(VerificationResult, verification)
+        proposal = cast(ActionProposal, proposal)
+        authorization = cast(AuthorizationRecord, authorization)
+        now = cast(datetime, now)
         _require(
             target.command_ref == command.to_ref(),
             "checkpoint command ref does not match semantic input",
@@ -931,8 +955,8 @@ def assert_checkpoint_transition(
         )
     new_receipt_refs = target.receipt_refs[len(previous.receipt_refs) :]
     if new_receipt_refs:
-        _require(receipt is not None, "new receipt ref requires its artifact")
-        _require(command is not None, "new receipt ref requires its command artifact")
+        receipt = _required(receipt, "new receipt ref requires its artifact")
+        command = _required(command, "new receipt ref requires its command artifact")
         _require(
             len(new_receipt_refs) == 1,
             "checkpoint transition can append only one receipt",
@@ -950,8 +974,8 @@ def assert_checkpoint_transition(
         previous.status in {RunStatus.EXECUTING, RunStatus.RECONCILING}
         and target.status == RunStatus.COMPLETED
     ):
-        _require(receipt is not None, "executing action requires a receipt artifact")
-        _require(command is not None, "executing action requires its command artifact")
+        receipt = _required(receipt, "executing action requires a receipt artifact")
+        command = _required(command, "executing action requires its command artifact")
         _require(
             target.command_ref == command.to_ref(),
             "completed checkpoint command does not match the recorded command",

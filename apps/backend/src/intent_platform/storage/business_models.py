@@ -187,6 +187,7 @@ class ConversationRecord(ContractModel):
     preferred_language: LanguageCode
     revision: Annotated[int, Field(ge=1)]
     last_message_sequence: Annotated[int, Field(ge=0)] = 0
+    clarification_attempts: Annotated[int, Field(ge=0, le=3)] = 0
     requires_operator: bool = False
     operator_required_at: UtcDateTime | None = None
     created_at: UtcDateTime

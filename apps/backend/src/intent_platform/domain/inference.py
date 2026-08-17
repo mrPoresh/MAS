@@ -41,7 +41,7 @@ class UnderstandingResult(ArtifactModel):
     model_calls_used: Annotated[int, Field(ge=1, le=2)] = 1
 
     @model_validator(mode="after")
-    def validate_intents(self) -> "UnderstandingResult":
+    def validate_intents(self) -> UnderstandingResult:
         intent_ids = [intent.intent_id for intent in self.intents]
         if len(intent_ids) != len(set(intent_ids)):
             raise ValueError("understanding result cannot repeat an intent")

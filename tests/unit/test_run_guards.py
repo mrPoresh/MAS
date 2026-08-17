@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import unittest
 
-from pydantic import ValidationError
-
 from intent_platform.domain.base import fingerprint_text
 from intent_platform.domain.enums import IntentId, RiskLevel, RunStatus, SemanticStatus
 from intent_platform.domain.inference import IntentHypothesis, UnderstandingResult
@@ -13,6 +11,8 @@ from intent_platform.domain.invariants import (
     reserve_run_usage,
 )
 from intent_platform.domain.run import RunCheckpoint, RunUsage
+from pydantic import ValidationError
+
 from tests.unit.factories import MODEL, PROMPT, artifact_ref, context, meta
 
 

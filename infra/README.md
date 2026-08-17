@@ -35,9 +35,11 @@ same tenant-scoped fixture identities. The smoke check commits a real replica-se
 Configuration drift, including an index with the same name but different keys or options,
 fails rather than being silently rewritten.
 
-`runs`, `action_commands`, and `execution_receipts` are reserved for later phases and are
-not seeded or written by Phase 1. Their first repositories must introduce explicit storage
-envelopes and index-projection tests; writing raw domain `model_dump()` output is unsupported.
+Phase 2 actively writes `conversation_bindings`, `ingress_receipts`, `assembly_events`,
+`turn_candidates`, and immutable `turn_snapshots` in addition to conversations and messages.
+`runs`, `action_commands`, and `execution_receipts` remain reserved for later phases. Their first
+repositories must introduce explicit storage envelopes and index-projection tests; writing raw
+domain `model_dump()` output is unsupported.
 
 To stop MongoDB without losing data:
 

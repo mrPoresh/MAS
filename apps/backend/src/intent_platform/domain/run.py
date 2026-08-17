@@ -36,7 +36,7 @@ class RunCheckpoint(ArtifactModel):
     terminal_reason: ReasonCode | None = None
 
     @model_validator(mode="after")
-    def validate_checkpoint_shape(self) -> "RunCheckpoint":
+    def validate_checkpoint_shape(self) -> RunCheckpoint:
         expected_kinds = {
             "understanding_ref": "understanding_result",
             "read_plan_ref": "read_plan",

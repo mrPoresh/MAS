@@ -1,6 +1,12 @@
 {
   "schemas": {
-    "intent_platform.domain.context.InboundEnvelope": "98943f42783cbc791cac5c7430f8e16a144cc97b5975add909147e4e6a802ddb",
+    "intent_platform.domain.assembly.ActionCommitBoundary": "7fd4c373206147e9e2bdf4153800c056fa60d5871f6c5686f462064138b38b8a",
+    "intent_platform.domain.assembly.ActiveRunFence": "21b0ff5f103f090bb75d2870d70d7e5a606c42477843c86c6b650c25604521a6",
+    "intent_platform.domain.assembly.ClarificationPolicyDecision": "a4df41fa1ce9e1e395d8bf8216c085e5c094097d4effa6385f7ce8ef69705485",
+    "intent_platform.domain.assembly.LateFragmentResolution": "a921ce58a55257a70b9212a8fc0de04c148ac03b3b89c8291817290eb0884c6d",
+    "intent_platform.domain.assembly.MessageAssemblyResult": "334229576eb3eca3cdd416f4a8ca8962cd5b9f5072d1c75a680e8e98513fff0b",
+    "intent_platform.domain.assembly.TurnCandidate": "961abd233fcc2d320edf696ba4c5828b5f4745f1aeba9fe961be85151f5b2507",
+    "intent_platform.domain.context.InboundEnvelope": "339b4533455cdecc474300a82800f0b2adba02ff9a6462b5b8a582257e327140",
     "intent_platform.domain.context.MessageRecord": "c1528f5e8117a28165fda317859293fb631516926b54cd74ad1a77f22422ad29",
     "intent_platform.domain.context.RunContext": "84d5e23364168ada6c8c6bada40ca865b800837bc29172ca0c3d042f0baa69d9",
     "intent_platform.domain.context.TurnSnapshot": "489458fcbc69f4a7e86c77ff583a4c61128a350cb1ce48adabdacc6e6ebfd000",

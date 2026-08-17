@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from intent_platform.domain.base import (
     ArtifactMeta,
@@ -11,7 +11,7 @@ from intent_platform.domain.base import (
 from intent_platform.domain.context import ActionBindingLock, DependencyLock, RunContext
 from intent_platform.domain.enums import ActionName
 
-NOW = datetime(2026, 8, 17, 12, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 8, 17, 12, 0, tzinfo=UTC)
 HASH = fingerprint_text("fixture")
 
 

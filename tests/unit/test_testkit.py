@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-
-from pydantic import BaseModel
 
 from intent_platform.domain.base import fingerprint_text
 from intent_platform.domain.decisions import RequestBonusArgs, RevisionFence
@@ -31,6 +29,8 @@ from intent_platform.testing import (
     canonical_json_schema_snapshot,
 )
 from intent_platform.testing.domain_schemas import PUBLIC_DOMAIN_SCHEMA_MODELS
+from pydantic import BaseModel
+
 from tests.unit.factories import (
     ACTION,
     ACTION_BINDING,
@@ -139,10 +139,10 @@ class DeterministicPrimitiveTests(unittest.TestCase):
         initial = datetime(2026, 8, 17, 14, 0, tzinfo=timezone(timedelta(hours=2)))
         clock = FakeClock(initial)
 
-        self.assertEqual(clock.now(), datetime(2026, 8, 17, 12, 0, tzinfo=timezone.utc))
+        self.assertEqual(clock.now(), datetime(2026, 8, 17, 12, 0, tzinfo=UTC))
         self.assertEqual(
             clock.advance(timedelta(milliseconds=250)),
-            datetime(2026, 8, 17, 12, 0, 0, 250_000, tzinfo=timezone.utc),
+            datetime(2026, 8, 17, 12, 0, 0, 250_000, tzinfo=UTC),
         )
         with self.assertRaises(ValueError):
             clock.advance(timedelta(microseconds=-1))

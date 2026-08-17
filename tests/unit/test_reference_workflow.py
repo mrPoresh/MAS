@@ -43,6 +43,7 @@ from intent_platform.testing.reference_workflow import (
     ReferenceWorkflowScript,
     run_reference_workflow,
 )
+
 from tests.unit.factories import (
     ACTION,
     ACTION_BINDING,

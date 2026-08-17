@@ -36,7 +36,7 @@ class ActionCommand(ArtifactModel):
     dependency_fingerprint: Fingerprint
 
     @model_validator(mode="after")
-    def validate_arguments(self) -> "ActionCommand":
+    def validate_arguments(self) -> ActionCommand:
         expected = expected_arguments_type(self.action)
         if not isinstance(self.arguments, expected):
             raise ValueError(f"{self.action} requires {expected.__name__}")
@@ -64,7 +64,7 @@ class ExecutionReceipt(ArtifactModel):
     reconciliation_required: bool = False
 
     @model_validator(mode="after")
-    def validate_receipt(self) -> "ExecutionReceipt":
+    def validate_receipt(self) -> ExecutionReceipt:
         if self.after_subject_revision < self.before_subject_revision:
             raise ValueError("subject revision cannot move backwards")
         if self.after_conversation_revision < self.before_conversation_revision:

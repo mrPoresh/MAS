@@ -27,6 +27,28 @@ class TurnCloseReason(StrEnum):
     CHARACTER_LIMIT = "character_limit"
 
 
+class TurnAssemblyStatus(StrEnum):
+    OPEN = "open"
+    CLOSED = "closed"
+
+
+class MessageAssemblyDisposition(StrEnum):
+    ACCEPTED = "accepted"
+    DUPLICATE = "duplicate"
+    ROLLOVER_REQUIRED = "rollover_required"
+    REJECTED_OVERSIZE = "rejected_oversize"
+
+
+class LateFragmentDisposition(StrEnum):
+    SUPERSEDE_ACTIVE_RUN = "supersede_active_run"
+    AUDIT_ONLY = "audit_only"
+
+
+class ClarificationOutcome(StrEnum):
+    CLARIFY = "clarify"
+    HANDOFF = "handoff"
+
+
 class ReadCallStatus(StrEnum):
     PLANNED = "planned"
     RUNNING = "running"

@@ -1,15 +1,14 @@
 from __future__ import annotations
 
 import unittest
-from datetime import datetime, timezone
-
-from pydantic import ValidationError
+from datetime import UTC, datetime
 
 from intent_platform.domain.base import ArtifactRef, fingerprint_text
 from intent_platform.domain.context import TurnSnapshot
 from intent_platform.domain.decisions import RequestBonusArgs
 from intent_platform.domain.enums import TurnCloseReason
 from intent_platform.domain.limits import ExecutionLimits
+from pydantic import ValidationError
 
 
 class ExecutionLimitsTests(unittest.TestCase):
@@ -68,7 +67,7 @@ class StrictContractTests(unittest.TestCase):
                 high_watermark=2,
                 message_ids=("m-1", "m-1"),
                 text="hello again",
-                closed_at=datetime(2026, 8, 17, 12, 0, tzinfo=timezone.utc),
+                closed_at=datetime(2026, 8, 17, 12, 0, tzinfo=UTC),
                 close_reason=TurnCloseReason.QUIET_WINDOW,
             )
 

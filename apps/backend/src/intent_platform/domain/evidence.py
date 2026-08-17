@@ -44,7 +44,7 @@ class EvidenceItem(ArtifactModel):
     facts: Annotated[tuple[EvidenceFact, ...], Field(min_length=1)]
 
     @model_validator(mode="after")
-    def validate_freshness(self) -> "EvidenceItem":
+    def validate_freshness(self) -> EvidenceItem:
         if self.fresh_until < self.observed_at:
             raise ValueError("fresh_until cannot be before observed_at")
         return self
@@ -57,7 +57,7 @@ class EvidenceBundle(ArtifactModel):
     conflict_codes: tuple[str, ...] = ()
 
     @model_validator(mode="after")
-    def validate_completeness(self) -> "EvidenceBundle":
+    def validate_completeness(self) -> EvidenceBundle:
         if self.completeness == EvidenceCompleteness.COMPLETE and not self.evidence_refs:
             raise ValueError("complete Evidence bundle cannot be empty")
         if self.completeness == EvidenceCompleteness.CONFLICTING and not self.conflict_codes:

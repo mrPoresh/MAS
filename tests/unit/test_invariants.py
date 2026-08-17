@@ -4,13 +4,12 @@ import unittest
 from datetime import timedelta
 from typing import NamedTuple
 
-from pydantic import ValidationError
-
 from intent_platform.domain.base import (
     TenantScope,
     fingerprint_artifact_refs,
     fingerprint_text,
 )
+from intent_platform.domain.context import ActionBindingLock
 from intent_platform.domain.decisions import (
     ActionProposal,
     ApprovalRecord,
@@ -21,7 +20,6 @@ from intent_platform.domain.decisions import (
     RevisionFence,
     VerificationResult,
 )
-from intent_platform.domain.context import ActionBindingLock
 from intent_platform.domain.enums import (
     ActionName,
     ApprovalStatus,
@@ -38,17 +36,18 @@ from intent_platform.domain.evidence import EvidenceFact, EvidenceItem
 from intent_platform.domain.execution import ActionCommand, ExecutionReceipt
 from intent_platform.domain.invariants import (
     InvariantViolation,
-    assert_command_chain,
     assert_checkpoint_transition,
+    assert_command_chain,
     assert_execution_ready,
-    expected_idempotency_key,
-    expected_idempotency_scope,
     assert_proposal_supported,
     assert_receipt_chain,
     assert_success_response_allowed,
+    expected_idempotency_key,
+    expected_idempotency_scope,
 )
-from intent_platform.domain.run import RunCheckpoint
-from intent_platform.domain.run import RunUsage
+from intent_platform.domain.run import RunCheckpoint, RunUsage
+from pydantic import ValidationError
+
 from tests.unit.factories import (
     ACTION,
     ACTION_BINDING,

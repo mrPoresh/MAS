@@ -44,7 +44,7 @@ class IntentVerification(ArtifactModel):
     action_allowed: bool = False
 
     @model_validator(mode="after")
-    def validate_action_flag(self) -> "IntentVerification":
+    def validate_action_flag(self) -> IntentVerification:
         if self.action_allowed and self.decision != VerificationDecision.APPROVED:
             raise ValueError("an action can be allowed only by an approved verification")
         if self.action_allowed and not self.evidence_refs:
@@ -62,7 +62,7 @@ class VerificationResult(ArtifactModel):
     evidence_bundle_fingerprint: Fingerprint
 
     @model_validator(mode="after")
-    def validate_unique_intents(self) -> "VerificationResult":
+    def validate_unique_intents(self) -> VerificationResult:
         intents = [result.intent_id for result in self.intent_results]
         if len(intents) != len(set(intents)):
             raise ValueError("verification result cannot repeat an intent")
@@ -132,11 +132,12 @@ ActionArguments = RequestBonusArgs | MarkOperatorRequiredArgs | StoreReplyArgs
 
 
 def expected_arguments_type(action: ActionName) -> type[ContractModel]:
-    return {
+    argument_types: dict[ActionName, type[ContractModel]] = {
         ActionName.REQUEST_BONUS: RequestBonusArgs,
         ActionName.MARK_OPERATOR_REQUIRED: MarkOperatorRequiredArgs,
         ActionName.STORE_REPLY: StoreReplyArgs,
-    }[action]
+    }
+    return argument_types[action]
 
 
 def arguments_match_fence(
@@ -168,7 +169,7 @@ class ActionProposal(ArtifactModel):
     arguments_fingerprint: Fingerprint
 
     @model_validator(mode="after")
-    def validate_arguments(self) -> "ActionProposal":
+    def validate_arguments(self) -> ActionProposal:
         expected = expected_arguments_type(self.action)
         if not isinstance(self.arguments, expected):
             raise ValueError(f"{self.action} requires {expected.__name__}")
@@ -196,7 +197,7 @@ class AuthorizationRecord(ArtifactModel):
     emergency_deny_epoch: Annotated[int, Field(ge=0)]
 
     @model_validator(mode="after")
-    def prohibited_risk_is_never_allowed(self) -> "AuthorizationRecord":
+    def prohibited_risk_is_never_allowed(self) -> AuthorizationRecord:
         if (
             self.risk_level == RiskLevel.PROHIBITED
             and self.decision == AuthorizationDecision.ALLOWED
@@ -215,7 +216,7 @@ class ApproverPrincipal(ContractModel):
     authenticated_at: UtcDateTime
 
     @model_validator(mode="after")
-    def validate_principal(self) -> "ApproverPrincipal":
+    def validate_principal(self) -> ApproverPrincipal:
         if len(self.roles) != len(set(self.roles)):
             raise ValueError("approver principal cannot repeat roles")
         if self.authenticator_ref.kind != "authenticator":
@@ -233,7 +234,7 @@ class ApprovalRecord(ArtifactModel):
     rationale_code: ReasonCode | None = None
 
     @model_validator(mode="after")
-    def approved_record_requires_decision_metadata(self) -> "ApprovalRecord":
+    def approved_record_requires_decision_metadata(self) -> ApprovalRecord:
         if self.status == ApprovalStatus.APPROVED and (
             self.approver_id is None
             or self.approver_role is None

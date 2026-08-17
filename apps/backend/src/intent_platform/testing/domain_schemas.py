@@ -2,6 +2,14 @@ from __future__ import annotations
 
 from pydantic import BaseModel
 
+from intent_platform.domain.assembly import (
+    ActionCommitBoundary,
+    ActiveRunFence,
+    ClarificationPolicyDecision,
+    LateFragmentResolution,
+    MessageAssemblyResult,
+    TurnCandidate,
+)
 from intent_platform.domain.context import (
     InboundEnvelope,
     MessageRecord,
@@ -25,6 +33,12 @@ PUBLIC_DOMAIN_SCHEMA_MODELS: tuple[type[BaseModel], ...] = (
     InboundEnvelope,
     MessageRecord,
     TurnSnapshot,
+    TurnCandidate,
+    MessageAssemblyResult,
+    ActionCommitBoundary,
+    ActiveRunFence,
+    LateFragmentResolution,
+    ClarificationPolicyDecision,
     RunContext,
     UnderstandingResult,
     ReadPlan,

@@ -41,7 +41,7 @@ class ExecutionLimits(ContractModel):
     ] = 12_000
 
     @model_validator(mode="after")
-    def validate_related_limits(self) -> "ExecutionLimits":
+    def validate_related_limits(self) -> ExecutionLimits:
         if self.max_parallel_read_tools > self.max_read_tool_calls:
             raise ValueError("parallel read limit cannot exceed total read-call limit")
         if self.quiet_window_seconds >= self.hard_window_seconds:

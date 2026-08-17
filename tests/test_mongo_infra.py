@@ -20,6 +20,11 @@ class MongoInfrastructureTests(unittest.TestCase):
             "bonuses",
             "conversations",
             "messages",
+            "conversation_bindings",
+            "ingress_receipts",
+            "assembly_events",
+            "turn_candidates",
+            "turn_snapshots",
             "payouts",
             "document_statuses",
             "runs",
@@ -28,6 +33,46 @@ class MongoInfrastructureTests(unittest.TestCase):
             "idempotency_records",
         }
         self.assertEqual(set(self.manifest), expected)
+
+    def test_persist_first_ingress_indexes_enforce_tenant_scoped_deduplication(self) -> None:
+        receipts = {
+            spec["options"]["name"]: spec
+            for spec in self.manifest["ingress_receipts"]
+        }
+        self.assertEqual(
+            {"tenant_id": 1, "source": 1, "source_event_id": 1},
+            receipts["uq_ingress_tenant_source_event"]["key"],
+        )
+        self.assertEqual(
+            {"tenant_id": 1, "idempotency_key": 1},
+            receipts["uq_ingress_tenant_idempotency"]["key"],
+        )
+        self.assertTrue(receipts["uq_ingress_tenant_source_event"]["options"]["unique"])
+        self.assertTrue(receipts["uq_ingress_tenant_idempotency"]["options"]["unique"])
+        self.assertEqual(
+            {"tenant_id": 1, "receipt_id": 1},
+            receipts["uq_ingress_tenant_receipt"]["key"],
+        )
+
+        assembly_due = next(
+            spec
+            for spec in self.manifest["assembly_events"]
+            if spec["options"]["name"] == "ix_assembly_events_tenant_due_lease"
+        )
+        self.assertEqual(
+            {"tenant_id": 1, "status": 1, "due_at": 1, "lease_until": 1},
+            assembly_due["key"],
+        )
+        candidate_open = next(
+            spec
+            for spec in self.manifest["turn_candidates"]
+            if spec["options"]["name"]
+            == "uq_turn_candidates_tenant_open_conversation"
+        )
+        self.assertEqual(
+            {"candidate.status": "open", "snapshot_id": None},
+            candidate_open["options"]["partialFilterExpression"],
+        )
 
     def test_unique_indexes_are_tenant_scoped(self) -> None:
         for collection, specs in self.manifest.items():

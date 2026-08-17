@@ -18,7 +18,7 @@ class ActionBindingLock(ContractModel):
     executor_ref: VersionedRef
 
     @model_validator(mode="after")
-    def validate_reference_kinds(self) -> "ActionBindingLock":
+    def validate_reference_kinds(self) -> ActionBindingLock:
         if self.action_ref.kind != "action":
             raise ValueError("action binding must reference an action")
         if self.binding_ref.kind != "action-binding":
@@ -41,7 +41,7 @@ class DependencyLock(ContractModel):
     action_bindings: tuple[ActionBindingLock, ...] = ()
 
     @model_validator(mode="after")
-    def reject_duplicate_refs(self) -> "DependencyLock":
+    def reject_duplicate_refs(self) -> DependencyLock:
         refs = (
             (self.scenario, self.prompt_bundle, self.model_profile)
             + self.policies
@@ -86,6 +86,9 @@ class DependencyLock(ContractModel):
 class InboundEnvelope(ContractModel):
     tenant_id: OpaqueId
     source: Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_.-]{1,63}$")]
+    source_language: Annotated[
+        str, StringConstraints(pattern=r"^[a-z]{2}(?:-[A-Z]{2})?$")
+    ]
     source_event_id: OpaqueId
     conversation_key: OpaqueId
     trusted_lookup_email: Annotated[
@@ -128,7 +131,7 @@ class TurnSnapshot(ContractModel):
     close_reason: TurnCloseReason
 
     @model_validator(mode="after")
-    def validate_snapshot(self) -> "TurnSnapshot":
+    def validate_snapshot(self) -> TurnSnapshot:
         if len(self.message_ids) != len(set(self.message_ids)):
             raise ValueError("turn snapshot cannot contain duplicate message ids")
         if self.high_watermark > self.conversation_revision:
@@ -151,7 +154,7 @@ class RunContext(ContractModel):
     deadline_at: UtcDateTime
 
     @model_validator(mode="after")
-    def scenario_must_be_pinned(self) -> "RunContext":
+    def scenario_must_be_pinned(self) -> RunContext:
         if self.scenario_ref != self.dependency_lock.scenario:
             raise ValueError("run scenario must match the pinned dependency lock")
         return self

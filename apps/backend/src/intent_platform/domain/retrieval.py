@@ -28,7 +28,7 @@ class ReadPlan(ArtifactModel):
     max_parallelism: Annotated[int, Field(ge=1, le=4)] = 1
 
     @model_validator(mode="after")
-    def validate_graph(self) -> "ReadPlan":
+    def validate_graph(self) -> ReadPlan:
         call_ids = [call.call_id for call in self.calls]
         if len(call_ids) != len(set(call_ids)):
             raise ValueError("read plan call ids must be unique")

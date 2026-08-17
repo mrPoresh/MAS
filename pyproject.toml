@@ -13,10 +13,25 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-api = ["fastapi", "pydantic-settings", "uvicorn[standard]"]
+api = [
+  "fastapi>=0.116,<1",
+  "pydantic-settings>=2.10,<3",
+  "starlette>=0.46,<1",
+  "uvicorn[standard]>=0.35,<1",
+]
 mongo = ["pymongo>=4,<5"]
 gpt = ["openai"]
-dev = ["pytest", "pytest-cov", "ruff", "mypy", "pymongo>=4,<5"]
+dev = [
+  "pytest",
+  "pytest-cov",
+  "ruff",
+  "mypy",
+  "pymongo>=4,<5",
+  "fastapi>=0.116,<1",
+  "pydantic-settings>=2.10,<3",
+  "starlette>=0.46,<1",
+  "httpx>=0.28,<1",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["apps/backend/src/intent_platform"]
