@@ -20,7 +20,7 @@ api = [
   "uvicorn[standard]>=0.35,<1",
 ]
 mongo = ["pymongo>=4,<5"]
-gpt = ["openai"]
+gpt = ["openai>=2.45,<3"]
 dev = [
   "pytest",
   "pytest-cov",
