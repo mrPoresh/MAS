@@ -1,0 +1,119 @@
+from __future__ import annotations
+
+import json
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MANIFEST_PATH = ROOT / "infra" / "mongo" / "index-manifest.json"
+
+
+class MongoInfrastructureTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+
+    def test_baseline_collections_are_declared(self) -> None:
+        expected = {
+            "users",
+            "promotions",
+            "bonuses",
+            "conversations",
+            "messages",
+            "payouts",
+            "document_statuses",
+            "runs",
+            "action_commands",
+            "execution_receipts",
+            "idempotency_records",
+        }
+        self.assertEqual(set(self.manifest), expected)
+
+    def test_unique_indexes_are_tenant_scoped(self) -> None:
+        for collection, specs in self.manifest.items():
+            unique_specs = [spec for spec in specs if spec["options"].get("unique")]
+            self.assertTrue(unique_specs, collection)
+            for spec in unique_specs:
+                self.assertEqual(next(iter(spec["key"])), "tenant_id", spec["options"]["name"])
+
+    def test_index_names_are_unique_within_collection(self) -> None:
+        for collection, specs in self.manifest.items():
+            names = [spec["options"]["name"] for spec in specs]
+            self.assertEqual(len(names), len(set(names)), collection)
+
+    def test_compose_uses_mongo_8_replica_set_and_persistent_volume(self) -> None:
+        compose = (ROOT / "infra" / "compose.yaml").read_text(encoding="utf-8")
+        self.assertIn("image: mongo:8.0", compose)
+        self.assertIn("--replSet", compose)
+        self.assertIn("mongo-data:/data/db", compose)
+        self.assertIn("healthcheck:", compose)
+        self.assertIn('"127.0.0.1:${MAS_MONGO_PORT:-27018}:27017"', compose)
+
+    def test_idempotency_ttl_and_tenant_identity_indexes_exist(self) -> None:
+        specs = self.manifest["idempotency_records"]
+        by_name = {spec["options"]["name"]: spec for spec in specs}
+        identity = by_name["uq_idempotency_tenant_key"]
+        expiry = by_name["ttl_idempotency_expiry"]
+        self.assertEqual(list(identity["key"]), ["tenant_id", "idempotency_key"])
+        self.assertEqual(expiry["key"], {"expires_at": 1})
+        self.assertEqual(expiry["options"]["expireAfterSeconds"], 0)
+
+    def test_business_indexes_match_the_persisted_contracts(self) -> None:
+        promotion_indexes = {
+            spec["options"]["name"]: spec["key"]
+            for spec in self.manifest["promotions"]
+        }
+        self.assertEqual(
+            promotion_indexes["ix_promotions_tenant_enabled_language_window"],
+            {
+                "tenant_id": 1,
+                "enabled": 1,
+                "presentations.language": 1,
+                "active_from": 1,
+                "active_until": 1,
+            },
+        )
+        self.assertEqual(
+            promotion_indexes["ix_promotions_tenant_enabled_country"],
+            {"tenant_id": 1, "enabled": 1, "eligible_countries": 1},
+        )
+
+        payout_indexes = {
+            spec["options"]["name"]: spec["key"]
+            for spec in self.manifest["payouts"]
+        }
+        self.assertEqual(
+            payout_indexes["ix_payouts_tenant_user_requested"],
+            {"tenant_id": 1, "user_id": 1, "requested_at": -1},
+        )
+
+    def test_runtime_smoke_commits_a_replica_set_transaction(self) -> None:
+        smoke = (ROOT / "infra" / "mongo" / "smoke.js").read_text(encoding="utf-8")
+        self.assertIn("startSession", smoke)
+        self.assertIn("startTransaction", smoke)
+        self.assertIn("commitTransaction", smoke)
+        self.assertIn('transaction: "committed"', smoke)
+
+    def test_replica_initialization_uses_direct_admin_commands(self) -> None:
+        init_script = (ROOT / "infra" / "mongo" / "init-replica-set.js").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("replSetInitiate", init_script)
+        self.assertIn("replSetGetConfig", init_script)
+        self.assertNotIn("rs.initiate(", init_script)
+
+    def test_receipt_command_lookup_allows_reconciliation_history(self) -> None:
+        receipt_indexes = {
+            spec["options"]["name"]: spec
+            for spec in self.manifest["execution_receipts"]
+        }
+        command_lookup = receipt_indexes["ix_receipts_tenant_command_id"]
+        self.assertEqual(
+            {"tenant_id": 1, "command_id": 1},
+            command_lookup["key"],
+        )
+        self.assertNotIn("unique", command_lookup["options"])
+
+
+if __name__ == "__main__":
+    unittest.main()

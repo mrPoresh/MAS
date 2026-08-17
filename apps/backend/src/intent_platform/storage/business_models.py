@@ -1,0 +1,229 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Annotated
+
+from pydantic import Field, StringConstraints, field_validator, model_validator
+
+from intent_platform.domain.base import ContractModel, OpaqueId, UtcDateTime
+
+CountryCode = Annotated[str, StringConstraints(pattern=r"^[A-Z]{2}$")]
+LanguageCode = Annotated[
+    str,
+    StringConstraints(pattern=r"^[a-z]{2}(?:-[A-Z]{2})?$"),
+]
+CurrencyCode = Annotated[str, StringConstraints(pattern=r"^[A-Z]{3}$")]
+RawStatus = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=120),
+]
+SafeReasonCode = Annotated[
+    str,
+    StringConstraints(pattern=r"^[a-z][a-z0-9_.-]{1,119}$"),
+]
+DisplayText = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=2_000),
+]
+
+
+class PayoutStatusCategory(StrEnum):
+    PENDING = "pending"
+    PROCESSING = "processing"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    FAILED = "failed"
+    UNKNOWN = "unknown"
+
+
+class DocumentStatusCategory(StrEnum):
+    PENDING = "pending"
+    REVIEWING = "reviewing"
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
+    EXPIRED = "expired"
+    UNKNOWN = "unknown"
+
+
+class MessageDirection(StrEnum):
+    INBOUND = "inbound"
+    OUTBOUND = "outbound"
+    SYSTEM = "system"
+
+
+class SafeStatusReason(ContractModel):
+    """A deliberately curated explanation that is safe to show to a user."""
+
+    code: SafeReasonCode
+    message: DisplayText
+
+    @field_validator("message")
+    @classmethod
+    def reject_control_characters(cls, value: str) -> str:
+        if any(ord(character) < 32 for character in value):
+            raise ValueError("safe reason cannot contain control characters")
+        return value
+
+
+class PromotionPresentation(ContractModel):
+    language: LanguageCode
+    name: Annotated[
+        str,
+        StringConstraints(strip_whitespace=True, min_length=1, max_length=160),
+    ]
+    description: DisplayText
+
+
+class PromotionRecord(ContractModel):
+    tenant_id: OpaqueId
+    promotion_id: OpaqueId
+    eligible_countries: Annotated[tuple[CountryCode, ...], Field(min_length=1)]
+    presentations: Annotated[tuple[PromotionPresentation, ...], Field(min_length=1)]
+    enabled: bool = True
+    active_from: UtcDateTime
+    active_until: UtcDateTime | None = None
+    revision: Annotated[int, Field(ge=1)] = 1
+
+    @model_validator(mode="after")
+    def validate_eligibility_and_presentations(self) -> PromotionRecord:
+        if len(self.eligible_countries) != len(set(self.eligible_countries)):
+            raise ValueError("promotion contains duplicate eligible countries")
+        languages = tuple(item.language for item in self.presentations)
+        if len(languages) != len(set(languages)):
+            raise ValueError("promotion contains duplicate presentation languages")
+        if self.active_until is not None and self.active_until <= self.active_from:
+            raise ValueError("promotion active_until must be after active_from")
+        return self
+
+    def presentation_for(
+        self,
+        *,
+        country: CountryCode,
+        language: LanguageCode,
+        at: datetime,
+    ) -> PromotionPresentation | None:
+        """Return an exact-language presentation only when every eligibility fence passes."""
+
+        if at.tzinfo is None or at.utcoffset() is None:
+            raise ValueError("at must be timezone-aware")
+        observed_at = at.astimezone(UTC)
+        if not self.enabled or country not in self.eligible_countries:
+            return None
+        if observed_at < self.active_from:
+            return None
+        if self.active_until is not None and observed_at >= self.active_until:
+            return None
+        return next(
+            (item for item in self.presentations if item.language == language),
+            None,
+        )
+
+
+class PayoutRecord(ContractModel):
+    tenant_id: OpaqueId
+    payout_id: OpaqueId
+    user_id: OpaqueId
+    amount_minor: Annotated[int, Field(ge=1)]
+    currency: CurrencyCode
+    raw_status: RawStatus
+    normalized_category: PayoutStatusCategory
+    safe_reason: SafeStatusReason | None = None
+    revision: Annotated[int, Field(ge=1)]
+    requested_at: UtcDateTime
+    updated_at: UtcDateTime
+
+    @model_validator(mode="after")
+    def validate_status_and_timestamps(self) -> PayoutRecord:
+        from intent_platform.storage.status_mapping import (
+            is_allowlisted_payout_reason,
+            payout_category_for_raw,
+        )
+
+        if self.updated_at < self.requested_at:
+            raise ValueError("payout updated_at cannot precede requested_at")
+        if self.normalized_category != payout_category_for_raw(self.raw_status):
+            raise ValueError("payout normalized category contradicts raw_status")
+        if not is_allowlisted_payout_reason(self.normalized_category, self.safe_reason):
+            raise ValueError("payout safe reason is not allowlisted for its category")
+        return self
+
+
+class DocumentRecord(ContractModel):
+    tenant_id: OpaqueId
+    document_id: OpaqueId
+    user_id: OpaqueId
+    document_type: Annotated[
+        str,
+        StringConstraints(pattern=r"^[a-z][a-z0-9_.-]{1,63}$"),
+    ]
+    raw_status: RawStatus
+    normalized_category: DocumentStatusCategory
+    safe_reason: SafeStatusReason | None = None
+    revision: Annotated[int, Field(ge=1)]
+    submitted_at: UtcDateTime
+    updated_at: UtcDateTime
+
+    @model_validator(mode="after")
+    def validate_status_and_timestamps(self) -> DocumentRecord:
+        from intent_platform.storage.status_mapping import (
+            document_category_for_raw,
+            is_allowlisted_document_reason,
+        )
+
+        if self.updated_at < self.submitted_at:
+            raise ValueError("document updated_at cannot precede submitted_at")
+        if self.normalized_category != document_category_for_raw(self.raw_status):
+            raise ValueError("document normalized category contradicts raw_status")
+        if not is_allowlisted_document_reason(self.normalized_category, self.safe_reason):
+            raise ValueError("document safe reason is not allowlisted for its category")
+        return self
+
+
+class ConversationRecord(ContractModel):
+    tenant_id: OpaqueId
+    conversation_id: OpaqueId
+    user_id: OpaqueId
+    preferred_language: LanguageCode
+    revision: Annotated[int, Field(ge=1)]
+    last_message_sequence: Annotated[int, Field(ge=0)] = 0
+    requires_operator: bool = False
+    operator_required_at: UtcDateTime | None = None
+    created_at: UtcDateTime
+    updated_at: UtcDateTime
+    closed_at: UtcDateTime | None = None
+
+    @model_validator(mode="after")
+    def validate_lifecycle(self) -> ConversationRecord:
+        if self.updated_at < self.created_at:
+            raise ValueError("conversation updated_at cannot precede created_at")
+        if self.requires_operator != (self.operator_required_at is not None):
+            raise ValueError("operator_required_at must match requires_operator")
+        if self.operator_required_at is not None and not (
+            self.created_at <= self.operator_required_at <= self.updated_at
+        ):
+            raise ValueError("operator_required_at must be inside the conversation lifetime")
+        if self.closed_at is not None and not (
+            self.created_at <= self.closed_at <= self.updated_at
+        ):
+            raise ValueError("closed_at must be inside the conversation lifetime")
+        return self
+
+
+class BusinessMessageRecord(ContractModel):
+    tenant_id: OpaqueId
+    message_id: OpaqueId
+    conversation_id: OpaqueId
+    user_id: OpaqueId
+    sequence: Annotated[int, Field(ge=1)]
+    direction: MessageDirection
+    text: Annotated[str, StringConstraints(min_length=1, max_length=12_000)]
+    language: LanguageCode
+    source_event_id: OpaqueId | None = None
+    created_at: UtcDateTime
+
+    @model_validator(mode="after")
+    def validate_source_identity(self) -> BusinessMessageRecord:
+        if self.direction == MessageDirection.INBOUND and self.source_event_id is None:
+            raise ValueError("inbound message requires a source_event_id")
+        return self

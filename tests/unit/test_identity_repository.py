@@ -1,0 +1,325 @@
+from __future__ import annotations
+
+import sys
+import unittest
+from copy import deepcopy
+from datetime import UTC, datetime
+from decimal import Decimal
+from unittest.mock import patch
+
+from intent_platform.domain.context import InboundEnvelope
+from intent_platform.storage.errors import (
+    DuplicateUserEmail,
+    DuplicateUserId,
+    InactiveUser,
+    InvalidLookupKey,
+    MongoDriverUnavailable,
+    RepositoryContractError,
+    TenantScopeMismatch,
+    TenantScopeRequired,
+    TrustedLookupEmailMissing,
+    UserNotFound,
+)
+from intent_platform.storage.identity import (
+    TrustedEmailIdentityResolver,
+    UserRecord,
+    normalize_email,
+    user_document_payload,
+)
+from intent_platform.storage.mongo_identity import MongoUserIdentityRepository
+from intent_platform.storage.tenant import tenant_filter
+from pydantic import ValidationError
+
+NOW = datetime(2026, 8, 17, 12, 0, tzinfo=UTC)
+
+
+class DuplicateKeyErrorForTest(RuntimeError):
+    code = 11000
+
+
+class FakeCollection:
+    def __init__(self) -> None:
+        self.documents: list[dict[str, object]] = []
+        self.indexes: list[tuple[list[tuple[str, int]], dict[str, object]]] = []
+        self.find_calls = 0
+
+    def create_index(self, keys: list[tuple[str, int]], **kwargs: object) -> str:
+        self.indexes.append((keys, kwargs))
+        return str(kwargs.get("name"))
+
+    def insert_one(self, document: dict[str, object]) -> object:
+        for current in self.documents:
+            same_user = (
+                current["tenant_id"] == document["tenant_id"]
+                and current["user_id"] == document["user_id"]
+            )
+            same_email = (
+                current["tenant_id"] == document["tenant_id"]
+                and current["email_normalized"] == document["email_normalized"]
+            )
+            if same_user or same_email:
+                raise DuplicateKeyErrorForTest()
+        self.documents.append(deepcopy(document))
+        return object()
+
+    def find(
+        self,
+        query: dict[str, object],
+        **kwargs: object,
+    ) -> list[dict[str, object]]:
+        self.find_calls += 1
+        limit = int(kwargs.get("limit", 0))
+        matches = [
+            deepcopy(document)
+            for document in self.documents
+            if all(document.get(key) == value for key, value in query.items())
+        ]
+        return matches[:limit] if limit else matches
+
+
+def user(
+    *,
+    tenant_id: str = "tenant-a",
+    user_id: str = "user-1",
+    email: str = "Customer@Example.COM",
+    is_active: bool = True,
+) -> UserRecord:
+    return UserRecord(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        email=email,
+        country="pl",
+        roles=("vip",),
+        turnover=Decimal("1250.50"),
+        total_deposit=Decimal("300.00"),
+        is_active=is_active,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+
+
+def envelope(
+    *,
+    tenant_id: str = "tenant-a",
+    trusted_lookup_email: str | None = "customer@example.com",
+    message_text: str = "I need help",
+) -> InboundEnvelope:
+    return InboundEnvelope(
+        tenant_id=tenant_id,
+        source="web-chat",
+        source_event_id="event-1",
+        conversation_key="conversation-1",
+        trusted_lookup_email=trusted_lookup_email,
+        message_text=message_text,
+        received_at=NOW,
+        idempotency_key="event-1",
+    )
+
+
+class EmailNormalizationTests(unittest.TestCase):
+    def test_normalizes_case_whitespace_and_idna_domain(self) -> None:
+        self.assertEqual(
+            normalize_email("  Some.User@b\N{LATIN SMALL LETTER U WITH DIAERESIS}cher.example  "),
+            "some.user@xn--bcher-kva.example",
+        )
+
+    def test_rejects_ambiguous_email_shapes(self) -> None:
+        for invalid in ("missing-at", "a@@example.com", ".a@example.com", "a@-bad.test"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                normalize_email(invalid)
+
+
+class UserContractTests(unittest.TestCase):
+    def test_record_is_normalized_strict_and_immutable(self) -> None:
+        record = user()
+        self.assertEqual(record.email, "customer@example.com")
+        self.assertEqual(record.country, "PL")
+        with self.assertRaises(ValidationError):
+            record.roles = ("operator",)  # type: ignore[misc]
+
+    def test_rejects_duplicate_roles_and_negative_amounts(self) -> None:
+        with self.assertRaises(ValidationError):
+            UserRecord(
+                tenant_id="tenant-a",
+                user_id="user-1",
+                email="user@example.com",
+                country="PL",
+                roles=("vip", "vip"),
+                turnover=Decimal("-1"),
+                created_at=NOW,
+                updated_at=NOW,
+            )
+
+
+class MongoUserIdentityRepositoryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.collection = FakeCollection()
+        self.repository = MongoUserIdentityRepository(
+            self.collection,
+            tenant_id="tenant-a",
+        )
+
+    def test_creates_indexes_and_resolves_email_case_insensitively(self) -> None:
+        self.repository.ensure_indexes()
+        self.repository.create(user())
+
+        resolved = self.repository.get_active_by_email(
+            " CUSTOMER@example.com "
+        )
+
+        self.assertEqual(resolved.user_id, "user-1")
+        names = {str(options["name"]) for _, options in self.collection.indexes}
+        self.assertEqual(
+            names,
+            {
+                "uq_users_tenant_user",
+                "uq_users_tenant_email",
+                "ix_users_tenant_active",
+                "ix_users_tenant_roles",
+            },
+        )
+        self.assertIn("email_normalized", self.collection.documents[0])
+        self.assertNotIn("email", self.collection.documents[0])
+
+    def test_same_email_isolated_between_tenants(self) -> None:
+        self.repository.create(user())
+        tenant_b_repository = MongoUserIdentityRepository(
+            self.collection,
+            tenant_id="tenant-b",
+        )
+        tenant_b_repository.create(
+            user(tenant_id="tenant-b", user_id="user-2", email="customer@example.com")
+        )
+
+        self.assertEqual(
+            self.repository.get_active_by_email("customer@example.com").user_id,
+            "user-1",
+        )
+        self.assertEqual(
+            tenant_b_repository.get_active_by_email("customer@example.com").user_id,
+            "user-2",
+        )
+
+    def test_maps_no_match_duplicate_and_inactive_to_typed_failures(self) -> None:
+        with self.assertRaises(UserNotFound):
+            self.repository.get_active_by_email("nobody@example.com")
+
+        self.repository.create(user())
+        with self.assertRaises(DuplicateUserEmail):
+            self.repository.create(user(user_id="user-2"))
+
+        inactive_collection = FakeCollection()
+        inactive_repository = MongoUserIdentityRepository(
+            inactive_collection,
+            tenant_id="tenant-a",
+        )
+        inactive_repository.create(user(is_active=False))
+        with self.assertRaises(InactiveUser):
+            inactive_repository.get_active_by_id("user-1")
+
+    def test_maps_duplicate_user_id_separately_from_duplicate_email(self) -> None:
+        self.repository.create(user())
+        with self.assertRaises(DuplicateUserId):
+            self.repository.create(user(email="another@example.com"))
+
+    def test_fails_closed_if_storage_contains_duplicate_email(self) -> None:
+        first = user_document_payload(user())
+        second = user_document_payload(user(user_id="user-2"))
+        self.collection.documents.extend((first, second))
+
+        with self.assertRaises(DuplicateUserEmail):
+            self.repository.get_active_by_email("customer@example.com")
+
+    def test_fails_closed_if_storage_contains_duplicate_user_id(self) -> None:
+        first = user_document_payload(user())
+        second = user_document_payload(user(email="another@example.com"))
+        self.collection.documents.extend((first, second))
+
+        with self.assertRaises(DuplicateUserId):
+            self.repository.get_active_by_id("user-1")
+
+    def test_rejects_mongo_operator_lookup_before_querying_collection(self) -> None:
+        with self.assertRaises(InvalidLookupKey):
+            self.repository.get_active_by_id({"$ne": ""})  # type: ignore[arg-type]
+        self.assertEqual(self.collection.find_calls, 0)
+
+        with self.assertRaises(InvalidLookupKey):
+            self.repository.get_active_by_email({"$ne": ""})  # type: ignore[arg-type]
+        self.assertEqual(self.collection.find_calls, 0)
+
+    def test_rejects_malformed_persisted_contract(self) -> None:
+        malformed = user_document_payload(user())
+        malformed["tenant_id"] = "tenant-a"
+        malformed["turnover"] = "not-a-decimal"
+        self.collection.documents.append(malformed)
+
+        with self.assertRaises(RepositoryContractError):
+            self.repository.get_active_by_id("user-1")
+
+    def test_by_id_rejects_noncanonical_persisted_email_key(self) -> None:
+        malformed = user_document_payload(user())
+        malformed["email_normalized"] = "Customer@Example.COM"
+        self.collection.documents.append(malformed)
+
+        with self.assertRaises(RepositoryContractError):
+            self.repository.get_active_by_id("user-1")
+
+    def test_from_uri_fails_clearly_without_optional_driver(self) -> None:
+        with (
+            patch.dict(sys.modules, {"pymongo": None}),
+            self.assertRaises(MongoDriverUnavailable),
+        ):
+            MongoUserIdentityRepository.from_uri(
+                "mongodb://localhost:27017",
+                database="intent_platform",
+                tenant_id="tenant-a",
+            )
+
+
+class TenantAndTrustedResolverTests(unittest.TestCase):
+    def test_tenant_filter_cannot_be_unscoped_or_overridden(self) -> None:
+        with self.assertRaises(TenantScopeRequired):
+            tenant_filter(" ")
+        with self.assertRaises(TenantScopeRequired):
+            tenant_filter("t" * 161)
+        with self.assertRaises(TenantScopeMismatch):
+            tenant_filter("tenant-a", {"tenant_id": "tenant-b"})
+        self.assertEqual(
+            tenant_filter("tenant-a", {"tenant_id": "tenant-a", "user_id": "user-1"}),
+            {"tenant_id": "tenant-a", "user_id": "user-1"},
+        )
+
+    def test_resolver_uses_trusted_email_not_message_text(self) -> None:
+        collection = FakeCollection()
+        repository = MongoUserIdentityRepository(collection, tenant_id="tenant-a")
+        repository.create(user(email="trusted@example.com"))
+        resolver = TrustedEmailIdentityResolver(repository)
+
+        resolved = resolver.resolve(
+            envelope(
+                trusted_lookup_email="trusted@example.com",
+                message_text="My email is attacker@example.com",
+            )
+        )
+        self.assertEqual(resolved.email, "trusted@example.com")
+
+        with self.assertRaises(TrustedLookupEmailMissing):
+            resolver.resolve(
+                envelope(
+                    trusted_lookup_email=None,
+                    message_text="My email is trusted@example.com",
+                )
+            )
+
+    def test_resolver_rejects_envelope_from_another_tenant(self) -> None:
+        collection = FakeCollection()
+        repository = MongoUserIdentityRepository(collection, tenant_id="tenant-a")
+        repository.create(user())
+        resolver = TrustedEmailIdentityResolver(repository)
+
+        with self.assertRaises(TenantScopeMismatch):
+            resolver.resolve(envelope(tenant_id="tenant-b"))
+
+
+if __name__ == "__main__":
+    unittest.main()

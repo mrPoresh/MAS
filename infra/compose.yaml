@@ -1,0 +1,79 @@
+name: intent-platform-local
+
+services:
+  mongo:
+    image: mongo:8.0
+    command:
+      - mongod
+      - --replSet
+      - ${MAS_MONGO_REPLICA_SET:-rs0}
+      - --bind_ip_all
+      - --port
+      - "27017"
+    environment:
+      MAS_MONGO_DATABASE: ${MAS_MONGO_DATABASE:-intent_platform}
+      MAS_MONGO_REPLICA_SET: ${MAS_MONGO_REPLICA_SET:-rs0}
+    ports:
+      - "127.0.0.1:${MAS_MONGO_PORT:-27018}:27017"
+    volumes:
+      - mongo-data:/data/db
+      - ./mongo:/opt/mas-mongo:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          mongosh --quiet
+          "mongodb://localhost:27017/admin?replicaSet=$${MAS_MONGO_REPLICA_SET}&directConnection=true"
+          --eval 'const h = db.adminCommand({ hello: 1 }); quit(h.ok === 1 && h.isWritablePrimary === true ? 0 : 1)'
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - platform
+
+  mongo-init:
+    image: mongo:8.0
+    depends_on:
+      mongo:
+        condition: service_started
+    environment:
+      MAS_MONGO_REPLICA_HOST: mongo:27017
+      MAS_MONGO_REPLICA_SET: ${MAS_MONGO_REPLICA_SET:-rs0}
+      MONGO_DIRECT_URI: mongodb://mongo:27017/admin?directConnection=true
+    entrypoint:
+      - /bin/bash
+      - /opt/mas-mongo/init-replica-set.sh
+    volumes:
+      - ./mongo:/opt/mas-mongo:ro
+    restart: "no"
+    networks:
+      - platform
+
+  mongo-bootstrap:
+    image: mongo:8.0
+    depends_on:
+      mongo:
+        condition: service_healthy
+      mongo-init:
+        condition: service_completed_successfully
+    environment:
+      MAS_MONGO_DATABASE: ${MAS_MONGO_DATABASE:-intent_platform}
+      MAS_MONGO_REPLICA_SET: ${MAS_MONGO_REPLICA_SET:-rs0}
+      MONGO_REPLICA_URI: mongodb://mongo:27017/admin?replicaSet=${MAS_MONGO_REPLICA_SET:-rs0}&directConnection=true
+    entrypoint:
+      - /bin/bash
+      - /opt/mas-mongo/bootstrap-indexes.sh
+    volumes:
+      - ./mongo:/opt/mas-mongo:ro
+    restart: "no"
+    networks:
+      - platform
+
+volumes:
+  mongo-data:
+
+networks:
+  platform:
+    driver: bridge

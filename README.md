@@ -7,7 +7,7 @@ assemble -> understand -> resolve -> retrieve -> verify
          -> propose -> authorize -> execute -> compose/store
 ```
 
-The current milestone is **Phase 0: executable contracts**. It deliberately starts without a real GPT provider, MongoDB mutation, or Angular build so the safety boundary is testable before infrastructure is added.
+The current milestone is **Phase 1: data and identity foundation**. Executable Phase 0 contracts are now backed by a local tenant-scoped MongoDB replica set, deterministic business fixtures, and trusted email identity resolution. FastAPI endpoints, a real GPT provider, and the Angular admin application remain later phases.
 
 ## Technology direction
 
@@ -21,24 +21,46 @@ The current milestone is **Phase 0: executable contracts**. It deliberately star
 
 ```text
 apps/backend/src/intent_platform/domain  strict provider-neutral contracts
+apps/backend/src/intent_platform/storage tenant-scoped records, repositories, fixtures
 apps/admin-ui                            Angular application placeholder
+infra                                   local MongoDB replica set and index manifest
 tests/unit                               executable invariant tests
 docs/adr                                 architecture decisions
 scripts                                  local verification commands
 ```
 
-## Verify Phase 0
+## Local setup
 
-The tests use only Python and Pydantic; no external service or API key is required.
+Create a Python 3.12+ environment and install the local development extras:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[mongo,dev]"
+```
+
+Start and verify the dedicated MongoDB 8 replica set. The host port is `27018` so this sandbox cannot accidentally connect to an unrelated MongoDB on the default port.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\mongo-config-check.ps1
+powershell -ExecutionPolicy Bypass -File scripts\mongo-bootstrap.ps1
+powershell -ExecutionPolicy Bypass -File scripts\mongo-seed.ps1 -PythonPath .\.venv\Scripts\python.exe
+powershell -ExecutionPolicy Bypass -File scripts\mongo-smoke.ps1
+```
+
+The seed command is idempotent and writes the two-tenant experimental catalog in one transaction. The smoke command verifies a writable primary, every declared index, and a committed transaction.
+
+## Verify
+
+The default suite does not require an OpenAI API key.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\verify.ps1 -PythonPath .\.venv\Scripts\python.exe
 ```
 
 To choose an explicit interpreter:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts/verify.ps1 -PythonPath C:\\path\\to\\python.exe
+powershell -ExecutionPolicy Bypass -File scripts\verify.ps1 -PythonPath C:\\path\\to\\python.exe
 ```
 
 ## Current limits

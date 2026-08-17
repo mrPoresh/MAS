@@ -1,0 +1,138 @@
+{
+  "users": [
+    {
+      "key": { "tenant_id": 1, "user_id": 1 },
+      "options": { "name": "uq_users_tenant_user", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "email_normalized": 1 },
+      "options": { "name": "uq_users_tenant_email", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "is_active": 1 },
+      "options": { "name": "ix_users_tenant_active" }
+    },
+    {
+      "key": { "tenant_id": 1, "roles": 1 },
+      "options": { "name": "ix_users_tenant_roles" }
+    }
+  ],
+  "promotions": [
+    {
+      "key": { "tenant_id": 1, "promotion_id": 1 },
+      "options": { "name": "uq_promotions_tenant_promotion_id", "unique": true }
+    },
+    {
+      "key": {
+        "tenant_id": 1,
+        "enabled": 1,
+        "presentations.language": 1,
+        "active_from": 1,
+        "active_until": 1
+      },
+      "options": { "name": "ix_promotions_tenant_enabled_language_window" }
+    },
+    {
+      "key": { "tenant_id": 1, "enabled": 1, "eligible_countries": 1 },
+      "options": { "name": "ix_promotions_tenant_enabled_country" }
+    }
+  ],
+  "bonuses": [
+    {
+      "key": { "tenant_id": 1, "bonus_id": 1 },
+      "options": { "name": "uq_bonuses_tenant_bonus_id", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "active": 1, "country": 1 },
+      "options": { "name": "ix_bonuses_tenant_active_country" }
+    },
+    {
+      "key": { "tenant_id": 1, "required_roles": 1 },
+      "options": { "name": "ix_bonuses_tenant_required_roles" }
+    }
+  ],
+  "conversations": [
+    {
+      "key": { "tenant_id": 1, "conversation_id": 1 },
+      "options": { "name": "uq_conversations_tenant_conversation_id", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "user_id": 1, "updated_at": -1 },
+      "options": { "name": "ix_conversations_tenant_user_updated" }
+    }
+  ],
+  "messages": [
+    {
+      "key": { "tenant_id": 1, "message_id": 1 },
+      "options": { "name": "uq_messages_tenant_message_id", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "conversation_id": 1, "sequence": 1 },
+      "options": { "name": "uq_messages_tenant_conversation_sequence", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "conversation_id": 1, "created_at": -1 },
+      "options": { "name": "ix_messages_tenant_conversation_created" }
+    }
+  ],
+  "payouts": [
+    {
+      "key": { "tenant_id": 1, "payout_id": 1 },
+      "options": { "name": "uq_payouts_tenant_payout_id", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "user_id": 1, "requested_at": -1 },
+      "options": { "name": "ix_payouts_tenant_user_requested" }
+    }
+  ],
+  "document_statuses": [
+    {
+      "key": { "tenant_id": 1, "document_id": 1 },
+      "options": { "name": "uq_documents_tenant_document_id", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "user_id": 1, "updated_at": -1 },
+      "options": { "name": "ix_documents_tenant_user_updated" }
+    }
+  ],
+  "runs": [
+    {
+      "key": { "tenant_id": 1, "run_id": 1 },
+      "options": { "name": "uq_runs_tenant_run_id", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "conversation_id": 1, "created_at": -1 },
+      "options": { "name": "ix_runs_tenant_conversation_created" }
+    }
+  ],
+  "action_commands": [
+    {
+      "key": { "tenant_id": 1, "command_id": 1 },
+      "options": { "name": "uq_commands_tenant_command_id", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "idempotency_key": 1 },
+      "options": { "name": "uq_commands_tenant_idempotency", "unique": true }
+    }
+  ],
+  "execution_receipts": [
+    {
+      "key": { "tenant_id": 1, "receipt_id": 1 },
+      "options": { "name": "uq_receipts_tenant_receipt_id", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "command_id": 1 },
+      "options": { "name": "ix_receipts_tenant_command_id" }
+    }
+  ],
+  "idempotency_records": [
+    {
+      "key": { "tenant_id": 1, "idempotency_key": 1 },
+      "options": { "name": "uq_idempotency_tenant_key", "unique": true }
+    },
+    {
+      "key": { "expires_at": 1 },
+      "options": { "name": "ttl_idempotency_expiry", "expireAfterSeconds": 0 }
+    }
+  ]
+}
