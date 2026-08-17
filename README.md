@@ -19,7 +19,8 @@ changes user roles or claims that an action ran.
 - API and worker: FastAPI / Python 3.12
 - Contracts: Pydantic v2
 - Persistence: MongoDB replica set
-- Semantic inference and translation: GPT through a provider-neutral gateway
+- Semantic understanding: GPT through a provider-neutral gateway, as inference only
+- Response composition: deterministic templates, currently `en`, `pl`, `de`, `ru` with an `en` fallback
 
 ## Repository layout
 
@@ -134,6 +135,11 @@ After the quiet window, one document in `turn_snapshots` contains both message I
 text. Repeating an identical event and idempotency key returns the same identifiers without a
 second message, revision, event, or snapshot.
 
+The sealed turn is where the ingress path currently stops. Nothing consumes `turn_snapshots` yet:
+the read runtime is reached only through the admin simulator, which builds its own isolated run
+context. Joining the two paths so a sealed turn drives a real run is Phase 4 work, and until then
+the revision fence cannot be exercised end to end.
+
 ### Run the Angular admin panel
 
 In a third terminal, install the local frontend dependencies and start Angular:
@@ -192,5 +198,6 @@ $env:MAS_RUN_LIVE_MONGO_TESTS = "1"
 
 The Phase 3 admin slice includes shell, tenant selection, environment health, test-user management,
 and the read-only simulator. Conversation/run persistence views, approvals, action receipts, and
-the bounded Scenario Editor remain later phases. The normative specification, implementation plan,
-and task statuses are maintained in Notion.
+the bounded Scenario Editor remain later phases. `docs/adr/0005-read-only-runtime-scope.md` records
+what Phase 3 deliberately did not build and what each omission blocks. The normative specification,
+implementation plan, and task statuses are maintained in Notion.
