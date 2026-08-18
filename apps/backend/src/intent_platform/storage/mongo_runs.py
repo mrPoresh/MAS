@@ -6,6 +6,7 @@ from typing import Any, Protocol
 
 from pydantic import ValidationError
 
+from intent_platform.application.run_audit import RunAudit
 from intent_platform.domain.assembly import ActiveRunFence
 from intent_platform.domain.context import RunContext
 from intent_platform.storage.errors import RepositoryContractError
@@ -120,6 +121,7 @@ class MongoSealedTurnRepository:
         context: RunContext,
         fence: ActiveRunFence,
         reason_code: str,
+        audit: RunAudit | None = None,
         now: datetime,
     ) -> SealedTurnRecord:
         safe_turn_id = require_opaque_lookup_id(turn_id, field_name="turn_id")
@@ -140,6 +142,7 @@ class MongoSealedTurnRepository:
             context=context,
             fence=fence,
             reason_code=_require_reason_code(reason_code),
+            audit=audit,
             created_at=observed_at,
         )
         document = run_document_payload(record)

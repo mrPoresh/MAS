@@ -15,6 +15,7 @@ from intent_platform.application.read_only_runtime import (
     ReadOnlyRuntimeCompleted,
     ReadOnlyRuntimeError,
 )
+from intent_platform.application.run_audit import RunAudit, build_run_audit
 from intent_platform.application.turn_run_launcher import (
     RunLaunchDisposition,
     RunLaunchError,
@@ -99,6 +100,7 @@ class SealedTurnRepository(Protocol):
         context: RunContext,
         fence: ActiveRunFence,
         reason_code: str,
+        audit: RunAudit | None,
         now: datetime,
     ) -> SealedTurnView: ...
 
@@ -249,6 +251,11 @@ class RunLaunchWorker:
                 disposition=RunLaunchTickDisposition.RUN_SUPERSEDED,
                 reason=launch.reason_code,
                 observed_at=observed_at,
+                audit=build_run_audit(
+                    raw_input=sealed.snapshot.text,
+                    reason_code=launch.reason_code,
+                    runtime=None,
+                ),
             )
 
         runtime = launch.runtime
@@ -260,6 +267,11 @@ class RunLaunchWorker:
                 disposition=RunLaunchTickDisposition.RUN_COMPLETED,
                 reason="read_only_runtime_failed_closed",
                 observed_at=observed_at,
+                audit=build_run_audit(
+                    raw_input=sealed.snapshot.text,
+                    reason_code="read_only_runtime_failed_closed",
+                    runtime=runtime,
+                ),
             )
 
         verified = _advance(prepared.fence, *_READ_ONLY_PROGRESSION)
@@ -276,14 +288,21 @@ class RunLaunchWorker:
                 active_run=verified,
                 now=observed_at,
             )
+        reason = action.reason_code if action is not None else "read_only_run_completed"
         return self._record(
             sealed,
             prepared.context,
             action.run_fence if action is not None else verified,
             disposition=RunLaunchTickDisposition.RUN_COMPLETED,
-            reason=action.reason_code if action is not None else "read_only_run_completed",
+            reason=reason,
             observed_at=observed_at,
             action=action.disposition if action is not None else None,
+            audit=build_run_audit(
+                raw_input=sealed.snapshot.text,
+                reason_code=reason,
+                runtime=runtime,
+                action=action,
+            ),
         )
 
     def _record(
@@ -296,6 +315,7 @@ class RunLaunchWorker:
         reason: ReasonCode,
         observed_at: datetime,
         action: ActionPipelineDisposition | None = None,
+        audit: RunAudit | None = None,
     ) -> RunLaunchTickOutcome:
         try:
             self._repository.record_run(
@@ -304,6 +324,7 @@ class RunLaunchWorker:
                 context=context,
                 fence=fence,
                 reason_code=reason,
+                audit=audit,
                 now=observed_at,
             )
         except RunLaunchRetryableError:

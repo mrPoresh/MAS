@@ -19,6 +19,7 @@ from intent_platform.application.policy_engine import (
     DenyByDefaultPolicyEngine,
     StaticEmergencyDeny,
 )
+from intent_platform.application.run_audit import RunAudit
 from intent_platform.application.run_launch_worker import (
     RunLaunchTickDisposition,
     RunLaunchTickOutcome,
@@ -28,7 +29,12 @@ from intent_platform.application.run_launch_worker import (
 from intent_platform.application.turn_run_launcher import RunSubject, TurnRunLauncher
 from intent_platform.domain.assembly import ActiveRunFence
 from intent_platform.domain.context import RunContext, TurnSnapshot
-from intent_platform.domain.enums import RunStatus
+from intent_platform.domain.enums import (
+    ActionName,
+    IntentId,
+    RunStatus,
+    VerificationDecision,
+)
 from pydantic import ValidationError
 
 from tests.unit.test_action_pipeline import TENANT, _Activation, _activation, _Outbox
@@ -68,6 +74,7 @@ class _Repository:
         self.tenant_id = TENANT
         self._sealed = sealed
         self.runs: list[tuple[RunContext, ActiveRunFence, str]] = []
+        self.audits: list[RunAudit | None] = []
         self.releases: list[str] = []
 
     def claim_sealed_turn(
@@ -93,9 +100,11 @@ class _Repository:
         context: RunContext,
         fence: ActiveRunFence,
         reason_code: str,
+        audit: RunAudit | None = None,
         now: datetime,
     ) -> _Sealed:
         self.runs.append((context, fence, reason_code))
+        self.audits.append(audit)
         return _Sealed(context_snapshot(context))
 
     def release_for_retry(
@@ -282,6 +291,71 @@ class RunLaunchWorkerTests(unittest.TestCase):
         self.assertEqual(NOW + timedelta(seconds=5), outcome.retry_at)
         self.assertEqual(["run_launch_error"], repository.releases)
         self.assertEqual(0, len(repository.runs))
+
+
+class RunAuditTests(unittest.TestCase):
+    """The inspector shows the projection, so the projection must carry the run."""
+
+    def test_a_completed_run_records_what_it_actually_decided(self) -> None:
+        repository = _Repository(_Sealed(_snapshot()))
+
+        _worker(repository).process_once(NOW)
+
+        audit = repository.audits[0]
+        assert audit is not None
+        # The sealed turn joins both fragments, and the audit shows the exact
+        # text the run reasoned over, not one message of it.
+        self.assertEqual("нужен оператор\nнужен оператор", audit.raw_input)
+        self.assertEqual("succeeded", audit.understanding.outcome)
+        self.assertEqual(
+            (IntentId.HUMAN_OPERATOR,),
+            tuple(item.intent_id for item in audit.understanding.intents),
+        )
+        assert audit.verification is not None
+        self.assertEqual(
+            VerificationDecision.HANDOFF,
+            audit.verification.aggregate_decision,
+        )
+        self.assertIsNotNone(audit.response_text)
+
+    def test_the_audit_never_carries_a_raw_evidence_value(self) -> None:
+        repository = _Repository(_Sealed(_snapshot()))
+
+        _worker(repository).process_once(NOW)
+
+        audit = repository.audits[0]
+        assert audit is not None
+        for item in audit.evidence:
+            with self.subTest(evidence_id=item.evidence_id):
+                # Only identifiers, provenance and counts are projected.
+                self.assertNotIn("value", item.model_dump())
+
+    def test_a_superseded_run_records_no_inference_it_never_made(self) -> None:
+        repository = _Repository(_Sealed(_snapshot()))
+
+        _worker(repository, revisions=_ScriptedRevisions(9)).process_once(NOW)
+
+        audit = repository.audits[0]
+        assert audit is not None
+        self.assertEqual("failed_closed", audit.understanding.outcome)
+        self.assertEqual((), audit.understanding.intents)
+        self.assertIsNone(audit.verification)
+        self.assertEqual("late_fragment_before_action_commit", audit.reason_code)
+
+    def test_an_action_run_records_its_authorization(self) -> None:
+        repository = _Repository(_Sealed(_snapshot()))
+        outbox = _Outbox()
+
+        _worker(repository, pipeline=_pipeline(outbox)).process_once(NOW)
+
+        audit = repository.audits[0]
+        assert audit is not None
+        self.assertIsNotNone(audit.disposition)
+        if audit.authorization is not None:
+            self.assertEqual(
+                ActionName.MARK_OPERATOR_REQUIRED,
+                audit.authorization.action,
+            )
 
 
 class RunLaunchContractTests(unittest.TestCase):

@@ -1,0 +1,285 @@
+from __future__ import annotations
+
+from typing import Annotated, Literal
+
+from pydantic import Field, StringConstraints, model_validator
+
+from intent_platform.application.action_pipeline import (
+    ActionPipelineDisposition,
+    ActionPipelineOutcome,
+)
+from intent_platform.application.read_only_runtime import (
+    ReadOnlyRuntimeCompleted,
+    ReadOnlyRuntimeOutcome,
+)
+from intent_platform.domain.base import ContractModel, OpaqueId, ReasonCode, VersionedRef
+from intent_platform.domain.enums import (
+    ActionName,
+    AuthorizationDecision,
+    IntentId,
+    ReadCallStatus,
+    RiskLevel,
+    SemanticStatus,
+    VerificationDecision,
+)
+
+DisplayText = Annotated[str, StringConstraints(min_length=1, max_length=8_000)]
+
+
+class RunUsageAudit(ContractModel):
+    input_tokens: Annotated[int, Field(ge=0)] = 0
+    output_tokens: Annotated[int, Field(ge=0)] = 0
+    total_tokens: Annotated[int, Field(ge=0)] = 0
+    latency_ms: Annotated[int, Field(ge=0)] = 0
+    cost_microunits: Annotated[int, Field(ge=0)] = 0
+
+
+class UnderstoodIntentAudit(ContractModel):
+    intent_id: IntentId
+    confidence: Annotated[float, Field(ge=0.0, le=1.0)]
+    explicit_action_requested: bool
+    missing_fields: tuple[str, ...] = ()
+
+
+class UnderstandingAudit(ContractModel):
+    """What the model inferred. It is never authority, only a recorded reading."""
+
+    outcome: Literal["succeeded", "failed_closed"]
+    language: str | None = None
+    semantic_status: SemanticStatus | None = None
+    intents: Annotated[tuple[UnderstoodIntentAudit, ...], Field(max_length=3)] = ()
+    model_calls_used: Annotated[int, Field(ge=0)] = 0
+    usage: RunUsageAudit = RunUsageAudit()
+    failure_reason: str | None = None
+
+    @model_validator(mode="after")
+    def validate_outcome(self) -> UnderstandingAudit:
+        if self.outcome == "failed_closed":
+            if self.intents:
+                raise ValueError("a fail-closed understanding cannot record intents")
+            if self.failure_reason is None:
+                raise ValueError("a fail-closed understanding requires its reason")
+        elif self.failure_reason is not None:
+            raise ValueError("a successful understanding cannot record a failure reason")
+        return self
+
+
+class EvidenceAudit(ContractModel):
+    """Evidence is referenced by id and classification, never by raw value."""
+
+    evidence_id: OpaqueId
+    intent_id: IntentId
+    source_ref: VersionedRef
+    classification: Annotated[str, StringConstraints(min_length=1, max_length=120)]
+    resource_id: OpaqueId
+    source_revision: Annotated[int, Field(ge=0)]
+    fact_count: Annotated[int, Field(ge=0)]
+
+
+class ReadCallAudit(ContractModel):
+    call_id: OpaqueId
+    intent_id: IntentId
+    tool_ref: VersionedRef
+    status: ReadCallStatus
+    error_code: str | None = None
+    evidence_ids: tuple[OpaqueId, ...] = ()
+    duration_ms: Annotated[int, Field(ge=0)]
+
+
+class IntentVerificationAudit(ContractModel):
+    intent_id: IntentId
+    decision: VerificationDecision
+    reason_codes: Annotated[tuple[ReasonCode, ...], Field(min_length=1)]
+    evidence_ids: tuple[OpaqueId, ...] = ()
+    action_allowed: bool = False
+
+
+class VerificationAudit(ContractModel):
+    verifier_ref: VersionedRef
+    aggregate_decision: VerificationDecision
+    intent_results: Annotated[tuple[IntentVerificationAudit, ...], Field(max_length=3)]
+
+
+class AuthorizationAudit(ContractModel):
+    """Why the platform allowed, refused, or deferred the proposed action."""
+
+    proposal_id: OpaqueId
+    intent_id: IntentId
+    action: ActionName
+    risk_level: RiskLevel
+    decision: AuthorizationDecision
+    reason_codes: Annotated[tuple[ReasonCode, ...], Field(min_length=1)]
+    policy_refs: Annotated[tuple[VersionedRef, ...], Field(min_length=1)]
+    emergency_deny_epoch: Annotated[int, Field(ge=0)]
+    command_id: OpaqueId | None = None
+
+
+class RunAudit(ContractModel):
+    """One run's inspectable trace, projected once at write time.
+
+    The inspector must never re-derive a decision from stored domain artifacts,
+    and it must never show a raw Evidence value. This projection is the exact
+    allowlist the admin surface may render.
+    """
+
+    disposition: ActionPipelineDisposition | None = None
+    reason_code: ReasonCode
+    raw_input: DisplayText
+    understanding: UnderstandingAudit
+    reads: Annotated[tuple[ReadCallAudit, ...], Field(max_length=4)] = ()
+    evidence: Annotated[tuple[EvidenceAudit, ...], Field(max_length=32)] = ()
+    verification: VerificationAudit | None = None
+    authorization: AuthorizationAudit | None = None
+    response_text: DisplayText | None = None
+
+    @model_validator(mode="after")
+    def validate_audit(self) -> RunAudit:
+        if self.understanding.outcome == "failed_closed" and self.verification is not None:
+            raise ValueError("a fail-closed understanding cannot carry a verification")
+        if (
+            self.disposition == ActionPipelineDisposition.ENQUEUED
+            and self.authorization is None
+        ):
+            raise ValueError("an enqueued action must record its authorization")
+        return self
+
+
+def build_run_audit(
+    *,
+    raw_input: str,
+    reason_code: ReasonCode,
+    runtime: ReadOnlyRuntimeOutcome | None,
+    action: ActionPipelineOutcome | None = None,
+) -> RunAudit:
+    """Project one run into the exact shape the inspector is allowed to show."""
+
+    if runtime is None or not isinstance(runtime, ReadOnlyRuntimeCompleted):
+        return RunAudit(
+            disposition=action.disposition if action is not None else None,
+            reason_code=reason_code,
+            raw_input=raw_input,
+            understanding=_failed_understanding(runtime),
+        )
+
+    understanding = runtime.understanding
+    result = understanding.result
+    evidence_items = (
+        runtime.read_execution.evidence_items if runtime.read_execution is not None else ()
+    )
+    return RunAudit(
+        disposition=action.disposition if action is not None else None,
+        reason_code=reason_code,
+        raw_input=raw_input,
+        understanding=UnderstandingAudit(
+            outcome="succeeded",
+            language=result.language,
+            semantic_status=result.semantic_status,
+            intents=tuple(
+                UnderstoodIntentAudit(
+                    intent_id=intent.intent_id,
+                    confidence=intent.confidence,
+                    explicit_action_requested=intent.explicit_action_requested,
+                    missing_fields=intent.missing_fields,
+                )
+                for intent in result.intents
+            ),
+            model_calls_used=result.model_calls_used,
+            usage=RunUsageAudit(
+                input_tokens=understanding.usage.input_tokens,
+                output_tokens=understanding.usage.output_tokens,
+                total_tokens=understanding.usage.total_tokens,
+                latency_ms=understanding.usage.latency_ms,
+                cost_microunits=understanding.usage.cost_microunits,
+            ),
+        ),
+        reads=tuple(
+            ReadCallAudit(
+                call_id=call.call_id,
+                intent_id=_intent_of(call.call_id, runtime),
+                tool_ref=call.tool_ref,
+                status=call.status,
+                error_code=call.error_code,
+                evidence_ids=tuple(ref.artifact_id for ref in call.evidence_refs),
+                duration_ms=call.duration_ms,
+            )
+            for call in (
+                runtime.read_execution.results if runtime.read_execution is not None else ()
+            )
+        ),
+        evidence=tuple(
+            EvidenceAudit(
+                evidence_id=item.evidence_id,
+                intent_id=item.intent_id,
+                source_ref=item.source_ref,
+                classification=item.classification,
+                resource_id=item.resource_id,
+                source_revision=item.source_revision,
+                fact_count=len(item.facts),
+            )
+            for item in evidence_items
+        ),
+        verification=VerificationAudit(
+            verifier_ref=runtime.outcome.verification.verifier_ref,
+            aggregate_decision=runtime.outcome.verification.aggregate_decision,
+            intent_results=tuple(
+                IntentVerificationAudit(
+                    intent_id=item.intent_id,
+                    decision=item.decision,
+                    reason_codes=item.reason_codes,
+                    evidence_ids=tuple(ref.artifact_id for ref in item.evidence_refs),
+                    action_allowed=item.action_allowed,
+                )
+                for item in runtime.outcome.verification.intent_results
+            ),
+        ),
+        authorization=_authorization_audit(action),
+        response_text=runtime.outcome.response.text,
+    )
+
+
+def _failed_understanding(runtime: ReadOnlyRuntimeOutcome | None) -> UnderstandingAudit:
+    reason = "read_only_runtime_did_not_complete"
+    usage = RunUsageAudit()
+    if runtime is not None and not isinstance(runtime, ReadOnlyRuntimeCompleted):
+        reason = runtime.understanding.reason.value
+        usage = RunUsageAudit(
+            input_tokens=runtime.understanding.usage.input_tokens,
+            output_tokens=runtime.understanding.usage.output_tokens,
+            total_tokens=runtime.understanding.usage.total_tokens,
+            latency_ms=runtime.understanding.usage.latency_ms,
+            cost_microunits=runtime.understanding.usage.cost_microunits,
+        )
+    return UnderstandingAudit(
+        outcome="failed_closed",
+        failure_reason=reason,
+        usage=usage,
+    )
+
+
+def _authorization_audit(action: ActionPipelineOutcome | None) -> AuthorizationAudit | None:
+    if action is None or action.proposal is None or action.authorization is None:
+        return None
+    return AuthorizationAudit(
+        proposal_id=action.proposal.proposal_id,
+        intent_id=action.proposal.intent_id,
+        action=action.proposal.action,
+        risk_level=action.authorization.risk_level,
+        decision=action.authorization.decision,
+        reason_codes=action.authorization.reason_codes,
+        policy_refs=action.authorization.policy_refs,
+        emergency_deny_epoch=action.authorization.emergency_deny_epoch,
+        command_id=action.command.command_id if action.command is not None else None,
+    )
+
+
+def _intent_of(call_id: str, runtime: ReadOnlyRuntimeCompleted) -> IntentId:
+    """Read ownership lives on the planned contract, not on the call result."""
+
+    batch = runtime.read_batch
+    if batch is None:
+        return IntentId.UNKNOWN
+    contract = next(
+        (item for item in batch.contracts if item.call_id == call_id),
+        None,
+    )
+    return IntentId.UNKNOWN if contract is None else contract.intent_id

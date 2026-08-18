@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from enum import Enum
 
+from intent_platform.application.run_audit import RunAudit
 from intent_platform.domain.assembly import ActionCommitBoundary, ActiveRunFence
 from intent_platform.domain.context import (
     ActionBindingLock,
@@ -77,7 +78,29 @@ def run_record_from_document(payload: Mapping[str, object]) -> RunRecord:
     values = _document_without_mongo_id(payload)
     values["context"] = _context_from_value(values.get("context"))
     values["fence"] = _fence_from_value(values.get("fence"))
+    audit = values.get("audit")
+    if audit is not None:
+        values["audit"] = _audit_from_value(audit)
     return RunRecord.model_validate(values)
+
+
+def _audit_from_value(value: object) -> RunAudit:
+    """Rebuild the audit, coercing the enum names BSON stored as plain strings.
+
+    Strictness is relaxed only for this projection. It carries no authority: it
+    is display data, and every length, range, and cross-field validator on
+    RunAudit still applies. Hand-decoding a dozen nested enums would add no
+    safety here, only places to get one wrong.
+    """
+
+    if isinstance(value, RunAudit):
+        return value
+    if not isinstance(value, Mapping):
+        raise TypeError("stored run audit must be a document")
+    return RunAudit.model_validate(
+        _string_keyed_document(value, description="run audit"),
+        strict=False,
+    )
 
 
 def _snapshot_from_value(values: dict[str, object]) -> TurnSnapshot:

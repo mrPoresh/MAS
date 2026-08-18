@@ -4,6 +4,7 @@ from typing import Annotated
 
 from pydantic import Field, model_validator
 
+from intent_platform.application.run_audit import RunAudit
 from intent_platform.application.run_launch_worker import RunLaunchRetryableError
 from intent_platform.domain.assembly import ActiveRunFence
 from intent_platform.domain.base import (
@@ -54,7 +55,12 @@ class SealedTurnRecord(ContractModel):
 
 
 class RunRecord(ContractModel):
-    """Durable record of one launched run and the fence it reached."""
+    """Durable record of one launched run, the fence it reached, and its trace.
+
+    The audit projection is written here rather than re-derived on read: an
+    inspector must show what the run actually decided, not what replaying it
+    today would decide.
+    """
 
     schema_version: SchemaVersion = "1.0"
     tenant_id: OpaqueId
@@ -64,6 +70,7 @@ class RunRecord(ContractModel):
     context: RunContext
     fence: ActiveRunFence
     reason_code: ReasonCode
+    audit: RunAudit | None = None
     created_at: UtcDateTime
 
     @model_validator(mode="after")
