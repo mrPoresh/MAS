@@ -190,6 +190,15 @@ class AdminPromotionListQuery(BaseModel):
     after_promotion_id: AdminResourceId | None = None
 
 
+class AdminConversationListQuery(BaseModel):
+    """HTTP query values are text, but unknown and out-of-range values fail closed."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    limit: Annotated[int, Field(ge=1, le=100)] = 50
+    after_conversation_id: AdminResourceId | None = None
+
+
 class AdminPromotionPresentation(StrictApiModel):
     language: PromotionLanguageCode
     name: Annotated[

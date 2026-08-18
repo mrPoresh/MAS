@@ -29,6 +29,13 @@ from intent_platform.application.ingress import (
     IngressServiceError,
     IngressUnavailableError,
 )
+from intent_platform.application.run_inspection import (
+    ConversationDetail,
+    ConversationPage,
+    RunInspection,
+    RunInspectionService,
+    RunInspectionUnavailable,
+)
 from intent_platform.application.simulator import (
     SimulationRequest,
     SimulatorConflictError,
@@ -45,6 +52,7 @@ from intent_platform.storage.identity import UserRecord, UserRecordPage
 from .admin_routes import create_admin_router
 from .dependencies import (
     Clock,
+    get_admin_inspection_service,
     get_admin_promotions_service,
     get_admin_users_service,
     get_clock,
@@ -73,6 +81,31 @@ class _SimulatorNotComposed:
     ) -> SimulatorRun:
         del request, tenant_id, trusted_email, source_language, observed_at
         raise SimulatorUnavailableError("no simulator service was composed")
+
+
+class _AdminInspectionNotComposed:
+    def list_conversations(
+        self,
+        *,
+        tenant_id: str,
+        after_conversation_id: str | None,
+        limit: int,
+    ) -> ConversationPage:
+        del tenant_id, after_conversation_id, limit
+        raise RunInspectionUnavailable("no admin inspection service was composed")
+
+    def get_conversation(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+    ) -> ConversationDetail:
+        del tenant_id, conversation_id
+        raise RunInspectionUnavailable("no admin inspection service was composed")
+
+    def get_run(self, *, tenant_id: str, run_id: str) -> RunInspection:
+        del tenant_id, run_id
+        raise RunInspectionUnavailable("no admin inspection service was composed")
 
 
 class _AdminPromotionsNotComposed:
@@ -209,6 +242,7 @@ def create_app(
     simulator_service: SimulatorServicePort | None = None,
     admin_users_service: AdminUsersService | None = None,
     admin_promotions_service: AdminPromotionsService | None = None,
+    admin_inspection_service: RunInspectionService | None = None,
     clock: Clock | None = None,
     lifespan: Lifespan[FastAPI] | None = None,
 ) -> FastAPI:
@@ -229,6 +263,9 @@ def create_app(
     application.state.admin_promotions_service = (
         admin_promotions_service or _AdminPromotionsNotComposed()
     )
+    application.state.admin_inspection_service = (
+        admin_inspection_service or _AdminInspectionNotComposed()
+    )
     application.state.clock = clock or _utc_now
     application.add_middleware(
         RequestBodyLimitMiddleware,
@@ -242,6 +279,7 @@ def create_app(
             service_dependency=get_admin_users_service,
             clock_dependency=get_clock,
             promotion_service_dependency=get_admin_promotions_service,
+            inspection_service_dependency=get_admin_inspection_service,
         )
     )
     _register_exception_handlers(application)

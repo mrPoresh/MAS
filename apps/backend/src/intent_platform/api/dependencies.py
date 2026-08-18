@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError, 
 from intent_platform.application.admin_promotions import AdminPromotionsService
 from intent_platform.application.admin_users import AdminUsersService
 from intent_platform.application.ingress import IngressService
+from intent_platform.application.run_inspection import RunInspectionService
 from intent_platform.application.simulator import SimulatorServicePort
 
 from .settings import AppSettings, RuntimeEnvironment
@@ -90,6 +91,10 @@ def get_admin_users_service(request: Request) -> AdminUsersService:
 
 def get_admin_promotions_service(request: Request) -> AdminPromotionsService:
     return cast(AdminPromotionsService, request.app.state.admin_promotions_service)
+
+
+def get_admin_inspection_service(request: Request) -> RunInspectionService:
+    return cast(RunInspectionService, request.app.state.admin_inspection_service)
 
 
 def get_clock(request: Request) -> Clock:

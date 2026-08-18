@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Annotated, Protocol
 
 from pydantic import Field, StringConstraints, model_validator
@@ -14,6 +16,7 @@ from intent_platform.domain.base import (
     UtcDateTime,
 )
 from intent_platform.domain.enums import ActionName, ReceiptStatus, RunStatus
+from intent_platform.storage.errors import IdentityRepositoryError, InvalidLookupKey
 
 LanguageCode = Annotated[str, StringConstraints(pattern=r"^[a-z]{2,3}(?:-[A-Z]{2})?$")]
 MessageText = Annotated[str, StringConstraints(min_length=1, max_length=12_000)]
@@ -170,3 +173,115 @@ class RunInspectionMissing(RunInspectionServiceError):
 
 class RunInspectionUnavailable(RunInspectionServiceError):
     """The tenant-scoped repository cannot safely serve this request."""
+
+
+class RunInspectionService(Protocol):
+    def list_conversations(
+        self,
+        *,
+        tenant_id: str,
+        after_conversation_id: str | None,
+        limit: int,
+    ) -> ConversationPage: ...
+
+    def get_conversation(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+    ) -> ConversationDetail: ...
+
+    def get_run(self, *, tenant_id: str, run_id: str) -> RunInspection: ...
+
+
+RunInspectionRepositoryFactory = Callable[[str], RunInspectionRepository]
+
+
+class RunInspectionApplicationService:
+    """Read one tenant's conversations and runs without accepting client scope."""
+
+    def __init__(self, *, repository_factory: RunInspectionRepositoryFactory) -> None:
+        self._repository_factory = repository_factory
+
+    def list_conversations(
+        self,
+        *,
+        tenant_id: str,
+        after_conversation_id: str | None,
+        limit: int,
+    ) -> ConversationPage:
+        with _translated_failures("conversation listing"):
+            page = self._scoped(tenant_id).list_conversations(
+                after_conversation_id=after_conversation_id,
+                limit=limit,
+            )
+            if not isinstance(page, ConversationPage) or page.tenant_id != tenant_id:
+                raise RunInspectionUnavailable(
+                    "inspection repository returned a contradictory page scope"
+                )
+            return page
+
+    def get_conversation(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+    ) -> ConversationDetail:
+        with _translated_failures("conversation detail"):
+            detail = self._scoped(tenant_id).get_conversation(
+                conversation_id=conversation_id
+            )
+            if detail is None:
+                raise RunInspectionMissing("conversation does not exist")
+            if detail.conversation.tenant_id != tenant_id:
+                raise RunInspectionUnavailable(
+                    "inspection repository returned another tenant's conversation"
+                )
+            return detail
+
+    def get_run(self, *, tenant_id: str, run_id: str) -> RunInspection:
+        with _translated_failures("run inspection"):
+            inspection = self._scoped(tenant_id).get_run(run_id=run_id)
+            if inspection is None:
+                raise RunInspectionMissing("run does not exist")
+            if inspection.tenant_id != tenant_id:
+                raise RunInspectionUnavailable(
+                    "inspection repository returned another tenant's run"
+                )
+            return inspection
+
+    def _scoped(self, tenant_id: str) -> RunInspectionRepository:
+        repository = self._repository_factory(tenant_id)
+        if repository.tenant_id != tenant_id:
+            raise RunInspectionUnavailable(
+                "inspection repository tenant scope does not match"
+            )
+        return repository
+
+
+@contextmanager
+def _translated_failures(operation: str) -> Iterator[None]:
+    """Keep provider and storage detail out of the admin boundary."""
+
+    try:
+        yield
+    except RunInspectionServiceError:
+        raise
+    except InvalidLookupKey as exc:
+        raise RunInspectionRejected(f"{operation} input was rejected") from exc
+    except IdentityRepositoryError as exc:
+        raise RunInspectionUnavailable(f"{operation} is unavailable") from exc
+    except Exception as exc:
+        if _is_provider_failure(exc):
+            raise RunInspectionUnavailable(f"{operation} is unavailable") from exc
+        raise
+
+
+def _is_provider_failure(exc: Exception) -> bool:
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return True
+    try:
+        from pymongo.errors import PyMongoError
+    except (ImportError, ModuleNotFoundError):
+        return False
+    return isinstance(exc, PyMongoError)

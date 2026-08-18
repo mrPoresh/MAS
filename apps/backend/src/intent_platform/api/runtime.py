@@ -48,6 +48,7 @@ from intent_platform.application.read_executor import (
 from intent_platform.application.read_only_runtime import ReadOnlyIntentRuntime
 from intent_platform.application.read_only_verifier import DeterministicReadOnlyVerifier
 from intent_platform.application.read_planner import ReadPlanner, ScenarioResolver
+from intent_platform.application.run_inspection import RunInspectionApplicationService
 from intent_platform.application.simulator import (
     InMemorySimulationRunClaims,
     ReadOnlySimulatorService,
@@ -68,6 +69,7 @@ from intent_platform.storage.evidence_readers import ScopedEvidenceReader
 from intent_platform.storage.mongo_business_reads import MongoBusinessReadRepository
 from intent_platform.storage.mongo_identity import MongoUserIdentityRepository
 from intent_platform.storage.mongo_ingress import MongoIngressRepository
+from intent_platform.storage.mongo_inspection import MongoRunInspectionRepository
 from intent_platform.storage.mongo_promotions import MongoPromotionCatalogRepository
 from intent_platform.storage.mongo_run_budget import (
     MongoRunBudget,
@@ -297,6 +299,12 @@ def create_runtime_app(
             tenant_id=tenant_id,
         ),
     )
+    admin_inspection_service = RunInspectionApplicationService(
+        repository_factory=lambda tenant_id: MongoRunInspectionRepository(
+            cast(Any, database),
+            tenant_id=tenant_id,
+        ),
+    )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -318,6 +326,7 @@ def create_runtime_app(
             simulator_service=simulator_service,
             admin_users_service=admin_users_service,
             admin_promotions_service=admin_promotions_service,
+            admin_inspection_service=admin_inspection_service,
             lifespan=lifespan,
         )
     except Exception:

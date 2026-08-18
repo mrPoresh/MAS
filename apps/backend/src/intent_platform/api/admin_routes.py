@@ -21,8 +21,19 @@ from intent_platform.application.admin_users import (
     AdminUsersServiceError,
     AdminUsersUnavailable,
 )
+from intent_platform.application.run_inspection import (
+    ConversationDetail,
+    ConversationPage,
+    RunInspection,
+    RunInspectionMissing,
+    RunInspectionRejected,
+    RunInspectionService,
+    RunInspectionServiceError,
+    RunInspectionUnavailable,
+)
 
 from .admin_models import (
+    AdminConversationListQuery,
     AdminPromotionCreateRequest,
     AdminPromotionEnabledRequest,
     AdminPromotionListQuery,
@@ -46,6 +57,7 @@ class AdminTenantContext(Protocol):
 AuthDependency = Callable[..., AdminTenantContext]
 ServiceDependency = Callable[..., AdminUsersService]
 PromotionServiceDependency = Callable[..., AdminPromotionsService]
+InspectionServiceDependency = Callable[..., RunInspectionService]
 ClockDependency = Callable[..., Clock]
 
 
@@ -55,6 +67,7 @@ def create_admin_router(
     service_dependency: ServiceDependency,
     clock_dependency: ClockDependency,
     promotion_service_dependency: PromotionServiceDependency | None = None,
+    inspection_service_dependency: InspectionServiceDependency | None = None,
 ) -> APIRouter:
     """Build admin routes without coupling them to a concrete auth/runtime module."""
 
@@ -103,6 +116,9 @@ def create_admin_router(
             return AdminUserResponse.from_record(record)
         except Exception as exc:
             return _admin_error_response(exc)
+
+    if inspection_service_dependency is not None:
+        _add_inspection_routes(router, auth_dependency, inspection_service_dependency)
 
     if promotion_service_dependency is None:
         return router
@@ -176,6 +192,69 @@ def create_admin_router(
     return router
 
 
+def _add_inspection_routes(
+    router: APIRouter,
+    auth_dependency: AuthDependency,
+    inspection: InspectionServiceDependency,
+) -> None:
+    """Read-only views over what already happened; nothing here mutates."""
+
+    @router.get(
+        "/conversations",
+        response_model=ConversationPage,
+        operation_id="list_admin_conversations",
+        responses=_documented_error_responses(conflicts=False),
+    )
+    def list_admin_conversations(
+        query: Annotated[AdminConversationListQuery, Query()],
+        context: Annotated[AdminTenantContext, Depends(auth_dependency)],
+        service: Annotated[RunInspectionService, Depends(inspection)],
+    ) -> ConversationPage | JSONResponse:
+        try:
+            return service.list_conversations(
+                tenant_id=context.tenant_id,
+                after_conversation_id=query.after_conversation_id,
+                limit=query.limit,
+            )
+        except Exception as exc:
+            return _admin_error_response(exc)
+
+    @router.get(
+        "/conversations/{conversation_id}",
+        response_model=ConversationDetail,
+        operation_id="get_admin_conversation",
+        responses=_documented_error_responses(conflicts=False, missing=True),
+    )
+    def get_admin_conversation(
+        conversation_id: Annotated[str, Path(min_length=1, max_length=160)],
+        context: Annotated[AdminTenantContext, Depends(auth_dependency)],
+        service: Annotated[RunInspectionService, Depends(inspection)],
+    ) -> ConversationDetail | JSONResponse:
+        try:
+            return service.get_conversation(
+                tenant_id=context.tenant_id,
+                conversation_id=conversation_id,
+            )
+        except Exception as exc:
+            return _admin_error_response(exc)
+
+    @router.get(
+        "/runs/{run_id}",
+        response_model=RunInspection,
+        operation_id="get_admin_run",
+        responses=_documented_error_responses(conflicts=False, missing=True),
+    )
+    def get_admin_run(
+        run_id: Annotated[str, Path(min_length=1, max_length=160)],
+        context: Annotated[AdminTenantContext, Depends(auth_dependency)],
+        service: Annotated[RunInspectionService, Depends(inspection)],
+    ) -> RunInspection | JSONResponse:
+        try:
+            return service.get_run(tenant_id=context.tenant_id, run_id=run_id)
+        except Exception as exc:
+            return _admin_error_response(exc)
+
+
 def _documented_error_responses(
     *,
     conflicts: bool,
@@ -197,6 +276,30 @@ def _documented_error_responses(
 
 
 def _admin_error_response(exc: Exception) -> JSONResponse:
+    if isinstance(exc, RunInspectionMissing):
+        return _error_response(
+            status_code=status.HTTP_404_NOT_FOUND,
+            code="inspection_not_found",
+            detail="the conversation or run does not exist in this tenant",
+        )
+    if isinstance(exc, RunInspectionRejected):
+        return _error_response(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="admin_inspection_rejected",
+            detail="the admin inspection request is invalid",
+        )
+    if isinstance(exc, RunInspectionUnavailable):
+        return _error_response(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="admin_inspection_unavailable",
+            detail="the admin inspection service is unavailable",
+        )
+    if isinstance(exc, RunInspectionServiceError):
+        return _error_response(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            code="admin_inspection_failed",
+            detail="the admin inspection request failed safely",
+        )
     if isinstance(exc, AdminPromotionConflict):
         return _error_response(
             status_code=status.HTTP_409_CONFLICT,
