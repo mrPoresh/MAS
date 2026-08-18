@@ -374,6 +374,73 @@ class WorkerRuntimeTests(unittest.TestCase):
         self.assertEqual(1, composition.client.close_calls)
 
 
+class ActionPathCompositionTests(unittest.TestCase):
+    """The action path changes user roles, so it must never switch itself on."""
+
+    def test_the_action_path_is_off_unless_it_is_explicitly_enabled(self) -> None:
+        self.assertFalse(_settings().worker_action_path_enabled)
+
+    def test_enabling_the_action_path_without_a_credential_is_refused(self) -> None:
+        # Built without the env file on purpose: the developer's local .env may
+        # define a credential, and this contract must hold on a clean machine.
+        with self.assertRaises(ValidationError):
+            WorkerSettings(
+                _env_file=None,
+                worker_tenants=("tenant-a",),
+                worker_id="worker-test-1",
+                mongo_uri=SecretStr(SECRET_URI),
+                worker_action_path_enabled=True,
+                openai_api_key=None,
+            )
+
+    def test_a_read_only_worker_composes_one_tick_per_tenant(self) -> None:
+        composition = _ComposedRuntime()
+
+        runtime = composition.create(settings=_settings())
+
+        self.assertEqual(2, len(runtime._processors))  # noqa: SLF001
+
+    def test_an_enabled_worker_adds_launch_and_dispatch_ticks(self) -> None:
+        settings = _settings(
+            tenants=("tenant-a",),
+            worker_action_path_enabled=True,
+            openai_api_key=SecretStr("sk-test-key"),
+        )
+        composition = _ComposedRuntime()
+        launch = _RecordingProcessor("tenant-a")
+        dispatch = _RecordingProcessor("tenant-a")
+
+        with patch.object(
+            worker_runtime,
+            "_build_action_path_processors",
+            return_value=[("tenant-a", launch), ("tenant-a", dispatch)],
+        ):
+            runtime = composition.create(settings=settings)
+
+        self.assertEqual(3, len(runtime._processors))  # noqa: SLF001
+        runtime.process_cycle()
+        self.assertEqual([NOW], launch.calls)
+        self.assertEqual([NOW], dispatch.calls)
+
+    def test_a_tick_outside_the_allowlist_fails_closed(self) -> None:
+        settings = _settings(
+            tenants=("tenant-a",),
+            worker_action_path_enabled=True,
+            openai_api_key=SecretStr("sk-test-key"),
+        )
+        composition = _ComposedRuntime()
+
+        with (
+            patch.object(
+                worker_runtime,
+                "_build_action_path_processors",
+                return_value=[("tenant-b", _RecordingProcessor("tenant-b"))],
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            composition.create(settings=settings)
+
+
 class WorkerCliTests(unittest.TestCase):
     def test_debug_configuration_never_enables_provider_payload_logs(self) -> None:
         output = StringIO()

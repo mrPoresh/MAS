@@ -136,10 +136,25 @@ After the quiet window, one document in `turn_snapshots` contains both message I
 text. Repeating an identical event and idempotency key returns the same identifiers without a
 second message, revision, event, or snapshot.
 
-The sealed turn is where the ingress path currently stops. Nothing consumes `turn_snapshots` yet:
-the read runtime is reached only through the admin simulator, which builds its own isolated run
-context. Joining the two paths so a sealed turn drives a real run is Phase 4 work, and until then
-the revision fence cannot be exercised end to end.
+### Enable the action path
+
+By default the worker only assembles turns: the platform is read-only under
+`docs/adr/0005-read-only-runtime-scope.md`, and nothing consumes `turn_snapshots`.
+
+Setting `MAS_WORKER_ACTION_PATH_ENABLED=true` adds two more ticks per tenant. The first claims a
+sealed turn, runs the read-only core against the acting scenario, and drives propose → authorize →
+commit → enqueue. The second dispatches the durable outbox into the three published actions.
+
+That switch lets the worker **change user roles and write conversation replies**, so it stays off
+unless an operator turns it on, and the process refuses to start without `MAS_OPENAI_API_KEY`
+because launching a run makes a model call.
+
+Two limits are worth knowing before enabling it:
+
+- `request_bonus` is high risk, so it stops at `approval_required`; no approval surface exists yet,
+  which means it never executes. `mark_operator_required` and `store_reply` do execute.
+- There is no live emergency-deny source. The policy engine and the commit boundary both read the
+  same pinned epoch, so a future switch can only make the gate stricter, never looser.
 
 ### Run the Angular admin panel
 

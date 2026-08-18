@@ -10,7 +10,6 @@ from typing import Any, Protocol, TextIO, cast
 from intent_platform.application.turn_worker import (
     TurnAssemblyRepository,
     TurnAssemblyTickDisposition,
-    TurnAssemblyTickOutcome,
     TurnAssemblyWorker,
 )
 from intent_platform.storage.mongo_ingress import MongoIngressRepository
@@ -27,8 +26,23 @@ class _SharedMongoClient(Protocol):
     def close(self) -> None: ...
 
 
+class TickDisposition(Protocol):
+    @property
+    def value(self) -> str: ...
+
+
+class WorkerTick(Protocol):
+    """The shape every worker tick shares: a tenant and a named disposition."""
+
+    @property
+    def tenant_id(self) -> str: ...
+
+    @property
+    def disposition(self) -> TickDisposition: ...
+
+
 class TurnProcessor(Protocol):
-    def process_once(self, now: datetime) -> TurnAssemblyTickOutcome: ...
+    def process_once(self, now: datetime) -> WorkerTick: ...
 
 
 class RepositoryFactory(Protocol):
@@ -69,8 +83,14 @@ class WorkerRuntime:
         sleeper: Sleeper,
         logger: logging.Logger,
     ) -> None:
-        if tuple(tenant_id for tenant_id, _ in processors) != settings.worker_tenants:
-            raise ValueError("worker processors must exactly match the tenant allowlist")
+        # A tenant may own several ticks (assembly, run launch, dispatch), but no
+        # tick may exist outside the allowlist and no allowlisted tenant may be
+        # silently unserved.
+        served = tuple(tenant_id for tenant_id, _ in processors)
+        if any(tenant_id not in settings.worker_tenants for tenant_id in served):
+            raise ValueError("worker processors must stay inside the tenant allowlist")
+        if set(served) != set(settings.worker_tenants):
+            raise ValueError("every allowlisted tenant requires a worker processor")
         self._settings = settings
         self._client = client
         self._processors = processors
@@ -83,11 +103,11 @@ class WorkerRuntime:
     def closed(self) -> bool:
         return self._closed
 
-    def process_cycle(self) -> tuple[TurnAssemblyTickOutcome, ...]:
+    def process_cycle(self) -> tuple[WorkerTick, ...]:
         if self._closed:
             raise RuntimeError("worker runtime is closed")
         observed_at = self._clock()
-        outcomes: list[TurnAssemblyTickOutcome] = []
+        outcomes: list[WorkerTick] = []
         for tenant_id, processor in self._processors:
             outcome = processor.process_once(observed_at)
             if outcome.tenant_id != tenant_id:
@@ -95,7 +115,7 @@ class WorkerRuntime:
             outcomes.append(outcome)
             log_tick = (
                 self._logger.debug
-                if outcome.disposition == TurnAssemblyTickDisposition.IDLE
+                if outcome.disposition.value == TurnAssemblyTickDisposition.IDLE.value
                 else self._logger.info
             )
             log_tick(
@@ -178,6 +198,15 @@ def create_worker_runtime(
                 retry_delay=timedelta(seconds=active_settings.worker_retry_seconds),
             )
             processors.append((tenant_id, processor))
+            if active_settings.worker_action_path_enabled:
+                processors.extend(
+                    _build_action_path_processors(
+                        settings=active_settings,
+                        database=database,
+                        client=client,
+                        tenant_id=tenant_id,
+                    )
+                )
         return WorkerRuntime(
             settings=active_settings,
             client=client,
@@ -193,6 +222,78 @@ def create_worker_runtime(
             except Exception:
                 active_logger.error("worker_client_close_failed")
         raise RuntimeError("worker runtime initialization failed") from None
+
+
+def _build_action_path_processors(
+    *,
+    settings: WorkerSettings,
+    database: object,
+    client: _SharedMongoClient,
+    tenant_id: str,
+) -> list[tuple[str, TurnProcessor]]:
+    """Add the launch and dispatch ticks that turn a sealed turn into an action."""
+
+    from intent_platform.application.default_read_only_scenario import (
+        DEFAULT_PROMPT_REF,
+        DEFAULT_UNDERSTANDING_INSTRUCTIONS,
+        model_profile_ref,
+    )
+    from intent_platform.application.openai_responses_gateway import (
+        OpenAIResponsesConfiguration,
+        create_openai_responses_gateway,
+    )
+
+    from .action_path import build_outbox_worker, build_run_launch_worker
+
+    api_key = settings.openai_api_key
+    if api_key is None:
+        raise ValueError("the action path requires an OpenAI credential")
+    max_output_tokens = 2_048
+    gateway = create_openai_responses_gateway(
+        api_key=api_key.get_secret_value(),
+        configuration=OpenAIResponsesConfiguration(
+            model_profile_ref=model_profile_ref(settings.openai_model, max_output_tokens),
+            prompt_ref=DEFAULT_PROMPT_REF,
+            model=settings.openai_model,
+            instructions=DEFAULT_UNDERSTANDING_INSTRUCTIONS,
+            max_output_tokens=max_output_tokens,
+        ),
+    )
+    lease_duration = timedelta(seconds=settings.worker_lease_seconds)
+    retry_delay = timedelta(seconds=settings.worker_retry_seconds)
+    return [
+        (
+            tenant_id,
+            cast(
+                TurnProcessor,
+                build_run_launch_worker(
+                    database=cast(Any, database),
+                    shared_client=cast(Any, client),
+                    gateway=cast(Any, gateway),
+                    tenant_id=tenant_id,
+                    worker_id=settings.worker_id,
+                    model_name=settings.openai_model,
+                    language=settings.worker_response_language,
+                    lease_duration=lease_duration,
+                    retry_delay=retry_delay,
+                ),
+            ),
+        ),
+        (
+            tenant_id,
+            cast(
+                TurnProcessor,
+                build_outbox_worker(
+                    database=cast(Any, database),
+                    shared_client=cast(Any, client),
+                    tenant_id=tenant_id,
+                    worker_id=settings.worker_id,
+                    lease_duration=lease_duration,
+                    retry_delay=retry_delay,
+                ),
+            ),
+        ),
+    ]
 
 
 def _build_mongo_repository(

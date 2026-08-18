@@ -66,7 +66,7 @@ class SealedTurnView(Protocol):
     def attempt_count(self) -> int: ...
 
     @property
-    def available_at(self) -> datetime: ...
+    def available_at(self) -> datetime | None: ...
 
     @property
     def lease_owner(self) -> str | None: ...
@@ -395,9 +395,15 @@ def _validate_sealed_turn(
         raise RunLaunchWorkerContractError("claimed turn envelope contradicts its turn id")
     if sealed.attempt_count < 1:
         raise RunLaunchWorkerContractError("claimed turn did not record its attempt")
-    available_at = _validate_datetime(sealed.available_at, field_name="sealed.available_at")
-    if available_at > observed_at:
-        raise RunLaunchWorkerContractError("claimed turn is not due")
+    if sealed.available_at is not None:
+        # A turn sealed before any launcher existed carries no dispatch state at
+        # all, so an absent availability means "due now", not "never due".
+        available_at = _validate_datetime(
+            sealed.available_at,
+            field_name="sealed.available_at",
+        )
+        if available_at > observed_at:
+            raise RunLaunchWorkerContractError("claimed turn is not due")
     if sealed.lease_owner != worker_id or sealed.lease_until is None:
         raise RunLaunchWorkerContractError("claimed turn is not leased by this worker")
     lease_until = _validate_datetime(sealed.lease_until, field_name="sealed.lease_until")
