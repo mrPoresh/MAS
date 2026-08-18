@@ -126,10 +126,15 @@ class WorkerRuntime:
         return tuple(outcomes)
 
     def run(self, *, once: bool) -> int:
+        # The action path is a separate set of ticks, so a worker with it off
+        # still assembles turns and looks healthy while producing no runs at all.
+        # Startup is the one place that can say so before anyone goes looking.
         self._logger.info(
-            "worker_start worker_id=%s tenants=%d mode=%s",
+            "worker_start worker_id=%s tenants=%d processors=%d action_path=%s mode=%s",
             self._settings.worker_id,
+            len(self._settings.worker_tenants),
             len(self._processors),
+            "on" if self._settings.worker_action_path_enabled else "off",
             "once" if once else "continuous",
         )
         try:

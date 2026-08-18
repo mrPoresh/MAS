@@ -237,6 +237,43 @@ class WorkerRuntimeTests(unittest.TestCase):
         self.assertTrue(tick_logs[0].startswith("DEBUG:"), tick_logs[0])
         self.assertTrue(tick_logs[1].startswith("INFO:"), tick_logs[1])
 
+    def test_startup_says_whether_the_action_path_is_running(self) -> None:
+        # A worker with the action path off assembles turns and looks healthy
+        # while producing no runs at all, so startup has to say which it is.
+        logger = logging.getLogger("test.worker.startup")
+        idle = TurnAssemblyTickOutcome(
+            disposition=TurnAssemblyTickDisposition.IDLE,
+            tenant_id="tenant-a",
+        )
+        processors: tuple[tuple[str, TurnProcessor], ...] = (
+            ("tenant-a", _FixedOutcomeProcessor(idle)),
+            ("tenant-b", _FixedOutcomeProcessor(idle.model_copy(update={"tenant_id": "tenant-b"}))),
+            ("tenant-a", _FixedOutcomeProcessor(idle)),
+        )
+        for enabled, expected in ((False, "action_path=off"), (True, "action_path=on")):
+            with self.subTest(enabled=enabled):
+                runtime = WorkerRuntime(
+                    settings=_settings(
+                        worker_action_path_enabled=enabled,
+                        openai_api_key=SecretStr("sk-test-credential"),
+                    ),
+                    client=_FakeClient(),
+                    processors=processors,
+                    clock=lambda: NOW,
+                    sleeper=_noop_sleep,
+                    logger=logger,
+                )
+
+                with self.assertLogs(logger, level="INFO") as captured:
+                    runtime.run(once=True)
+
+                start = next(line for line in captured.output if "worker_start" in line)
+                self.assertIn(expected, start)
+                # Tenants and processors are different counts; the log used to
+                # report the processor count under the tenant label.
+                self.assertIn("tenants=2", start)
+                self.assertIn("processors=3", start)
+
     def test_once_processes_only_allowlisted_tenants_with_one_shared_client(self) -> None:
         settings = _settings()
         composition = _ComposedRuntime()
