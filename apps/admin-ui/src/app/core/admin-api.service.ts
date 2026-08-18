@@ -14,6 +14,8 @@ import {
   CreateAdminUserRequest,
   CreateSimulatorRunRequest,
   HealthResponse,
+  IngressMessageRequest,
+  IngressMessageResponse,
   PublicConfigResponse,
   SetAdminPromotionEnabledRequest,
   SimulatorRunResponse,
@@ -101,6 +103,22 @@ export class AdminApiService {
   getRun(runId: string): Observable<AdminRunInspection> {
     return this.http.get<AdminRunInspection>(
       `${this.baseUrl}/v1/admin/runs/${encodeURIComponent(runId)}`,
+    );
+  }
+
+  sendIngressMessage(
+    payload: IngressMessageRequest,
+    trustedEmail: string,
+    sourceLanguage: string,
+  ): Observable<IngressMessageResponse> {
+    const headers = new HttpHeaders({
+      'X-MAS-Trusted-Email': trustedEmail,
+      'X-MAS-Source-Language': sourceLanguage,
+    });
+    return this.http.post<IngressMessageResponse>(
+      `${this.baseUrl}/v1/ingress/messages`,
+      payload,
+      { headers },
     );
   }
 

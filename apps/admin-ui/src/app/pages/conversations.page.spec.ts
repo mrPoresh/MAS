@@ -43,6 +43,16 @@ const DETAIL: AdminConversationDetail = {
       created_at: '2026-08-17T12:00:00Z',
     },
   ],
+  turns: [
+    {
+      turn_id: 'turn-1',
+      message_ids: ['message-1'],
+      close_reason: 'quiet_window',
+      closed_at: '2026-08-17T12:00:03Z',
+      run_id: 'run-1',
+      dead_lettered: false,
+    },
+  ],
   runs: [
     {
       run_id: 'run-1',
@@ -50,6 +60,7 @@ const DETAIL: AdminConversationDetail = {
       status: 'verified',
       reason_code: 'read_only_run_completed',
       action: null,
+      response_text: 'Статус последней выплаты: отменена.',
       created_at: '2026-08-17T12:01:00Z',
     },
   ],

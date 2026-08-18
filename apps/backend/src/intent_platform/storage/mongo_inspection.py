@@ -15,6 +15,7 @@ from intent_platform.application.run_inspection import (
     ReceiptSummary,
     RunInspection,
     RunSummary,
+    TurnSummary,
 )
 from intent_platform.storage.business_codec import (
     conversation_from_document,
@@ -25,7 +26,10 @@ from intent_platform.storage.outbox_codec import (
     outbox_entry_from_document,
     receipt_record_from_document,
 )
-from intent_platform.storage.run_codec import run_record_from_document
+from intent_platform.storage.run_codec import (
+    run_record_from_document,
+    sealed_turn_from_document,
+)
 from intent_platform.storage.run_models import MalformedRunStorage, RunRecord
 from intent_platform.storage.tenant import (
     require_opaque_lookup_id,
@@ -36,11 +40,13 @@ from intent_platform.storage.tenant import (
 _CONVERSATIONS = "conversations"
 _MESSAGES = "messages"
 _RUNS = "runs"
+_SNAPSHOTS = "turn_snapshots"
 _COMMANDS = "action_commands"
 _RECEIPTS = "execution_receipts"
 
 _MAX_MESSAGES = 50
 _MAX_RUNS = 50
+_MAX_TURNS = 50
 _MAX_COMMANDS = 8
 
 
@@ -120,6 +126,7 @@ class MongoRunInspectionRepository:
         return ConversationDetail(
             conversation=self._conversation(document),
             messages=self._messages(safe_conversation_id),
+            turns=self._turns(safe_conversation_id),
             runs=self._runs(safe_conversation_id),
         )
 
@@ -176,6 +183,44 @@ class MongoRunInspectionRepository:
             for record in records
         )
 
+    def _turns(self, conversation_id: str) -> tuple[TurnSummary, ...]:
+        """Read the assembler's own record of which messages became one turn.
+
+        The fold is not re-derived from timestamps here. Whether two fragments
+        were one turn was decided once, under a lease, by the assembly worker;
+        reading its answer is the only way to show what actually happened rather
+        than what replaying the clock today would decide.
+        """
+
+        documents = list(
+            islice(
+                self._database[_SNAPSHOTS].find(
+                    tenant_filter(self._tenant_id, {"conversation_id": conversation_id}),
+                    sort=[("closed_at", 1), ("turn_id", 1)],
+                    limit=_MAX_TURNS,
+                ),
+                _MAX_TURNS,
+            )
+        )
+        try:
+            records = tuple(sealed_turn_from_document(item) for item in documents)
+        except (ValidationError, TypeError, ValueError) as exc:
+            raise MalformedRunStorage("stored sealed turn is invalid") from exc
+        for record in records:
+            if record.tenant_id != self._tenant_id:
+                raise RepositoryContractError("stored sealed turn crossed tenant scope")
+        return tuple(
+            TurnSummary(
+                turn_id=record.turn_id,
+                message_ids=record.snapshot.message_ids,
+                close_reason=record.snapshot.close_reason,
+                closed_at=record.snapshot.closed_at,
+                run_id=record.run_id,
+                dead_lettered=record.dead_lettered_at is not None,
+            )
+            for record in records
+        )
+
     def _runs(self, conversation_id: str) -> tuple[RunSummary, ...]:
         documents = list(
             islice(
@@ -197,6 +242,9 @@ class MongoRunInspectionRepository:
                     status=record.fence.status,
                     reason_code=record.reason_code,
                     action=record.audit.disposition if record.audit is not None else None,
+                    response_text=(
+                        record.audit.response_text if record.audit is not None else None
+                    ),
                     created_at=record.created_at,
                 )
             )

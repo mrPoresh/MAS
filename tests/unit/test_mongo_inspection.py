@@ -17,6 +17,7 @@ from intent_platform.application.run_audit import (
 )
 from intent_platform.application.run_inspection import ConversationPage, RunInspection
 from intent_platform.domain.assembly import ActiveRunFence
+from intent_platform.domain.context import TurnSnapshot
 from intent_platform.domain.enums import (
     ActionName,
     AuthorizationDecision,
@@ -24,6 +25,7 @@ from intent_platform.domain.enums import (
     ReceiptStatus,
     RiskLevel,
     RunStatus,
+    TurnCloseReason,
 )
 from intent_platform.storage.business_codec import business_document_payload
 from intent_platform.storage.business_models import (
@@ -32,6 +34,7 @@ from intent_platform.storage.business_models import (
     MessageDirection,
 )
 from intent_platform.storage.errors import InvalidLookupKey, RepositoryContractError
+from intent_platform.storage.ingress_codec import turn_snapshot_document_payload
 from intent_platform.storage.mongo_inspection import MongoRunInspectionRepository
 from intent_platform.storage.outbox_codec import (
     outbox_document_payload,
@@ -154,6 +157,7 @@ def _audit() -> RunAudit:
             emergency_deny_epoch=0,
             command_id=command.command_id,
         ),
+        response_text="Заявка подготовлена.",
     )
 
 
@@ -180,6 +184,35 @@ def _run_record(*, run_id: str = "run-1", audit: RunAudit | None = None) -> RunR
         audit=audit,
         created_at=NOW,
     )
+
+
+def _sealed_turn_document(
+    *,
+    turn_id: str,
+    message_ids: tuple[str, ...],
+    close_reason: TurnCloseReason = TurnCloseReason.QUIET_WINDOW,
+    run_id: str | None = None,
+    dead_lettered: bool = False,
+    conversation_revision: int = 2,
+) -> dict[str, Any]:
+    snapshot = TurnSnapshot(
+        tenant_id=TENANT,
+        conversation_id=CONVERSATION,
+        turn_id=turn_id,
+        conversation_revision=conversation_revision,
+        high_watermark=conversation_revision,
+        message_ids=message_ids,
+        text=chr(10).join(f"фрагмент {index}" for index in range(1, len(message_ids) + 1)),
+        closed_at=NOW,
+        close_reason=close_reason,
+    )
+    document = turn_snapshot_document_payload(snapshot)
+    if run_id is not None:
+        document["run_id"] = run_id
+    if dead_lettered:
+        document["dead_lettered_at"] = NOW
+        document["last_reason_code"] = "launch_budget_exhausted"
+    return document
 
 
 def _outbox_entry(run_id: str = "run-1") -> ActionOutboxEntry:
@@ -228,6 +261,13 @@ def _seeded(*, with_action: bool = False) -> _Database:
     )
     database["messages"].documents.append(
         business_document_payload(_message(2, direction=MessageDirection.OUTBOUND))
+    )
+    database["turn_snapshots"].documents.append(
+        _sealed_turn_document(
+            turn_id=_context().turn_id,
+            message_ids=("message-1",),
+            run_id="run-1",
+        )
     )
     database["runs"].documents.append(run_document_payload(_run_record(audit=_audit())))
     if with_action:
@@ -319,6 +359,105 @@ class ConversationDetailTests(unittest.TestCase):
         self.assertEqual(
             ActionPipelineDisposition.ENQUEUED,
             detail.runs[0].action,
+        )
+
+    def test_a_run_carries_the_answer_it_composed(self) -> None:
+        detail = _repository(_seeded()).get_conversation(conversation_id=CONVERSATION)
+
+        assert detail is not None
+        # Composed, not delivered: nothing proposes store_reply, so this text is
+        # the run's own output and never evidence that a message was sent.
+        self.assertEqual("Заявка подготовлена.", detail.runs[0].response_text)
+
+    def test_a_run_without_an_audit_composed_nothing_to_show(self) -> None:
+        database = _Database()
+        database["conversations"].documents.append(
+            business_document_payload(_conversation())
+        )
+        database["runs"].documents.append(run_document_payload(_run_record()))
+
+        detail = _repository(database).get_conversation(conversation_id=CONVERSATION)
+
+        assert detail is not None
+        self.assertIsNone(detail.runs[0].response_text)
+
+    def test_a_turn_says_which_messages_it_folded_and_why_it_stopped(self) -> None:
+        detail = _repository(_seeded()).get_conversation(conversation_id=CONVERSATION)
+
+        assert detail is not None
+        turn = detail.turns[0]
+        self.assertEqual(("message-1",), turn.message_ids)
+        self.assertEqual(TurnCloseReason.QUIET_WINDOW, turn.close_reason)
+        self.assertEqual("run-1", turn.run_id)
+        self.assertFalse(turn.dead_lettered)
+
+    def test_two_fragments_inside_one_turn_are_reported_as_one_turn(self) -> None:
+        database = _Database()
+        database["conversations"].documents.append(
+            business_document_payload(_conversation())
+        )
+        database["turn_snapshots"].documents.append(
+            _sealed_turn_document(
+                turn_id="turn-folded",
+                message_ids=("message-1", "message-2"),
+                run_id="run-1",
+            )
+        )
+
+        detail = _repository(database).get_conversation(conversation_id=CONVERSATION)
+
+        assert detail is not None
+        # Two messages, one turn, one run - which is exactly the thing a
+        # transcript alone cannot show.
+        self.assertEqual(1, len(detail.turns))
+        self.assertEqual(("message-1", "message-2"), detail.turns[0].message_ids)
+
+    def test_a_turn_still_waiting_for_its_run_names_none(self) -> None:
+        database = _Database()
+        database["conversations"].documents.append(
+            business_document_payload(_conversation())
+        )
+        database["turn_snapshots"].documents.append(
+            _sealed_turn_document(turn_id="turn-pending", message_ids=("message-1",))
+        )
+
+        detail = _repository(database).get_conversation(conversation_id=CONVERSATION)
+
+        assert detail is not None
+        self.assertIsNone(detail.turns[0].run_id)
+        self.assertFalse(detail.turns[0].dead_lettered)
+
+    def test_a_retired_turn_says_so_instead_of_waiting_forever(self) -> None:
+        database = _Database()
+        database["conversations"].documents.append(
+            business_document_payload(_conversation())
+        )
+        database["turn_snapshots"].documents.append(
+            _sealed_turn_document(
+                turn_id="turn-retired",
+                message_ids=("message-1",),
+                dead_lettered=True,
+            )
+        )
+
+        detail = _repository(database).get_conversation(conversation_id=CONVERSATION)
+
+        assert detail is not None
+        self.assertTrue(detail.turns[0].dead_lettered)
+        self.assertIsNone(detail.turns[0].run_id)
+
+    def test_another_tenants_turn_never_reaches_the_transcript(self) -> None:
+        database = _seeded()
+        stray = _sealed_turn_document(turn_id="turn-stray", message_ids=("message-9",))
+        stray["tenant_id"] = "tenant-b"
+        database["turn_snapshots"].documents.append(stray)
+
+        detail = _repository(database).get_conversation(conversation_id=CONVERSATION)
+
+        assert detail is not None
+        self.assertEqual(
+            (_context().turn_id,),
+            tuple(turn.turn_id for turn in detail.turns),
         )
 
     def test_an_unknown_conversation_is_absent_not_an_error(self) -> None:

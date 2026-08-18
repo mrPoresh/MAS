@@ -15,7 +15,12 @@ from intent_platform.domain.base import (
     ReasonCode,
     UtcDateTime,
 )
-from intent_platform.domain.enums import ActionName, ReceiptStatus, RunStatus
+from intent_platform.domain.enums import (
+    ActionName,
+    ReceiptStatus,
+    RunStatus,
+    TurnCloseReason,
+)
 from intent_platform.storage.errors import IdentityRepositoryError, InvalidLookupKey
 
 LanguageCode = Annotated[str, StringConstraints(pattern=r"^[a-z]{2,3}(?:-[A-Z]{2})?$")]
@@ -68,19 +73,52 @@ class ConversationMessage(ContractModel):
 
 
 class RunSummary(ContractModel):
-    """Enough to pick a run out of a list; the trace lives in the inspection."""
+    """Enough to pick a run out of a list; the trace lives in the inspection.
+
+    response_text is what the run composed, read back from its audit. It is not
+    proof that anything was delivered: nothing proposes store_reply today, so a
+    composed answer reaches a screen and stops there. Presenting it as a sent
+    message would be the one lie this projection must not tell.
+    """
 
     run_id: OpaqueId
     turn_id: OpaqueId
     status: RunStatus
     reason_code: ReasonCode
     action: ActionPipelineDisposition | None = None
+    response_text: MessageText | None = None
     created_at: UtcDateTime
+
+
+class TurnSummary(ContractModel):
+    """One sealed turn and the messages the assembler folded into it.
+
+    Messages and turns are different things, and the difference is invisible in
+    a transcript: two fragments a second apart look exactly like two fragments a
+    minute apart. This is what makes the fold legible - it says which messages
+    the assembler decided were one thing to answer, and why it stopped waiting.
+    """
+
+    turn_id: OpaqueId
+    message_ids: Annotated[tuple[OpaqueId, ...], Field(min_length=1, max_length=10)]
+    close_reason: TurnCloseReason
+    closed_at: UtcDateTime
+    run_id: OpaqueId | None = None
+    dead_lettered: bool = False
+
+    @model_validator(mode="after")
+    def validate_turn(self) -> TurnSummary:
+        if len(set(self.message_ids)) != len(self.message_ids):
+            raise ValueError("a turn cannot fold the same message twice")
+        if self.run_id is not None and self.dead_lettered:
+            raise ValueError("a dead-lettered turn never launched a run")
+        return self
 
 
 class ConversationDetail(ContractModel):
     conversation: ConversationSummary
     messages: Annotated[tuple[ConversationMessage, ...], Field(max_length=50)] = ()
+    turns: Annotated[tuple[TurnSummary, ...], Field(max_length=50)] = ()
     runs: Annotated[tuple[RunSummary, ...], Field(max_length=50)] = ()
 
     @model_validator(mode="after")
@@ -93,6 +131,14 @@ class ConversationDetail(ContractModel):
         run_ids = tuple(item.run_id for item in self.runs)
         if len(run_ids) != len(set(run_ids)):
             raise ValueError("conversation cannot repeat a run")
+        turn_ids = tuple(item.turn_id for item in self.turns)
+        if len(turn_ids) != len(set(turn_ids)):
+            raise ValueError("conversation cannot repeat a turn")
+        folded = tuple(
+            message_id for turn in self.turns for message_id in turn.message_ids
+        )
+        if len(folded) != len(set(folded)):
+            raise ValueError("a message cannot belong to two turns")
         return self
 
 

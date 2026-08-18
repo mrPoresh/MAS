@@ -122,13 +122,47 @@ export interface AdminRunSummary {
   readonly status: string;
   readonly reason_code: string;
   readonly action: AdminRunAction | null;
+  /** What the run composed. Not proof that anything was delivered. */
+  readonly response_text: string | null;
   readonly created_at: string;
+}
+
+export type AdminTurnCloseReason =
+  | 'quiet_window'
+  | 'hard_window'
+  | 'max_messages'
+  | 'max_characters'
+  | 'manual_submit';
+
+/** One sealed turn and the messages the assembler folded into it. */
+export interface AdminTurnSummary {
+  readonly turn_id: string;
+  readonly message_ids: readonly string[];
+  readonly close_reason: AdminTurnCloseReason;
+  readonly closed_at: string;
+  readonly run_id: string | null;
+  readonly dead_lettered: boolean;
 }
 
 export interface AdminConversationDetail {
   readonly conversation: AdminConversationSummary;
   readonly messages: readonly AdminConversationMessage[];
+  readonly turns: readonly AdminTurnSummary[];
   readonly runs: readonly AdminRunSummary[];
+}
+
+export interface IngressMessageRequest {
+  readonly source_event_id: string;
+  readonly conversation_key: string;
+  readonly message_text: string;
+  readonly idempotency_key: string;
+}
+
+export interface IngressMessageResponse {
+  readonly disposition: 'accepted' | 'deduplicated';
+  readonly receipt_id: string;
+  readonly message_id: string;
+  readonly conversation_id: string;
 }
 
 export interface AdminRunUsage {

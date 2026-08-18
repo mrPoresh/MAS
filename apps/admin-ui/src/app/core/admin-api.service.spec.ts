@@ -47,6 +47,34 @@ describe('AdminApiService', () => {
     request.flush({ tenant_id: 'tenant-a', items: [], next_after_promotion_id: null });
   });
 
+  it('carries the trusted ingress context in headers, never in the body', () => {
+    api
+      .sendIngressMessage(
+        {
+          source_event_id: 'event-1',
+          conversation_key: 'chat-1',
+          message_text: 'Привет',
+          idempotency_key: 'event-1',
+        },
+        'shared@example.test',
+        'ru',
+      )
+      .subscribe();
+
+    const request = http.expectOne('/api/v1/ingress/messages');
+    expect(request.request.method).toBe('POST');
+    expect(request.request.headers.get('X-MAS-Trusted-Email')).toBe('shared@example.test');
+    expect(request.request.headers.get('X-MAS-Source-Language')).toBe('ru');
+    // Identity is trusted context, so it must not be something the body can claim.
+    expect(request.request.body).not.toHaveProperty('trusted_email');
+    request.flush({
+      disposition: 'accepted',
+      receipt_id: 'receipt-1',
+      message_id: 'message-1',
+      conversation_id: 'conversation-1',
+    });
+  });
+
   it('escapes the promotion id in the enable path', () => {
     api.setPromotionEnabled('promo/../admin', false).subscribe();
 

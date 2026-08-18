@@ -33,6 +33,11 @@ export const routes: Routes = [
       import('./pages/run-inspector.page').then((module) => module.RunInspectorPage),
   },
   {
+    path: 'chat',
+    title: 'Live chat · Intent Platform Lab',
+    loadComponent: () => import('./pages/chat.page').then((module) => module.ChatPage),
+  },
+  {
     path: 'simulator',
     title: 'Simulator · Intent Platform Lab',
     loadComponent: () =>

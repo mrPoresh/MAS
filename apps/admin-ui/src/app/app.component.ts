@@ -33,8 +33,11 @@ import { RUNTIME_CONFIG } from './core/runtime-config';
           <a routerLink="/conversations" routerLinkActive="active">
             <span aria-hidden="true">04</span> Conversations
           </a>
+          <a routerLink="/chat" routerLinkActive="active">
+            <span aria-hidden="true">05</span> Live chat
+          </a>
           <a routerLink="/simulator" routerLinkActive="active">
-            <span aria-hidden="true">05</span> Simulator
+            <span aria-hidden="true">06</span> Simulator
           </a>
         </nav>
 
