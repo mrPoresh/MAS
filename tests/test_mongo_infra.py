@@ -95,6 +95,22 @@ class MongoInfrastructureTests(unittest.TestCase):
             receipts["uq_receipts_tenant_idempotency"]["key"],
         )
 
+    def test_run_launch_indexes_bind_one_run_to_one_sealed_turn(self) -> None:
+        snapshots = {
+            spec["options"]["name"]: spec for spec in self.manifest["turn_snapshots"]
+        }
+        runs = {spec["options"]["name"]: spec for spec in self.manifest["runs"]}
+        self.assertEqual(
+            {"tenant_id": 1, "run_id": 1, "available_at": 1, "lease_until": 1},
+            snapshots["ix_turn_snapshots_tenant_launch_lease"]["key"],
+        )
+        # One run per sealed turn is what stops a redelivered turn from forking.
+        self.assertTrue(runs["uq_runs_tenant_turn_id"]["options"]["unique"])
+        self.assertEqual(
+            {"tenant_id": 1, "turn_id": 1},
+            runs["uq_runs_tenant_turn_id"]["key"],
+        )
+
     def test_unique_indexes_are_tenant_scoped(self) -> None:
         for collection, specs in self.manifest.items():
             unique_specs = [spec for spec in specs if spec["options"].get("unique")]
