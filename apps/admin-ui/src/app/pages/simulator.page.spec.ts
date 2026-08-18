@@ -1,5 +1,5 @@
 import { TestBed } from '@angular/core/testing';
-import { of } from 'rxjs';
+import { of, throwError } from 'rxjs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AdminApiService } from '../core/admin-api.service';
@@ -76,6 +76,17 @@ describe('SimulatorPage', () => {
     });
   });
 
+  function readyPage(): SimulatorPage {
+    const session = TestBed.inject(AdminSessionService);
+    session.setTenant('tenant-a');
+    session.setBearerToken('token-value');
+    const page = TestBed.createComponent(SimulatorPage).componentInstance;
+    page.trustedEmail = 'user@example.test';
+    page.sourceLanguage = 'en';
+    page.turnMessages = [{ messageId: 'message-1', text: 'When is my payout' }];
+    return page;
+  }
+
   it('submits trusted headers separately from the bounded turn body', () => {
     const session = TestBed.inject(AdminSessionService);
     session.setTenant('tenant-a');
@@ -93,12 +104,15 @@ describe('SimulatorPage', () => {
       { messageId: 'message-2', text: 'and can I get a bonus?' },
     ];
 
+    const sentSimulationId = page.simulationId;
+    const conversationKey = page.conversationKey;
+
     page.run();
 
     expect(createSimulatorRun).toHaveBeenCalledWith(
       {
-        simulation_id: page.simulationId,
-        conversation_key: page.conversationKey,
+        simulation_id: sentSimulationId,
+        conversation_key: conversationKey,
         history: [
           { role: 'assistant', text: 'How can I help?' },
         ],
@@ -128,5 +142,42 @@ describe('SimulatorPage', () => {
 
     expect(createSimulatorRun).not.toHaveBeenCalled();
     expect(page.error()).toContain('between 1 and 10 messages');
+  });
+
+  it('mints a fresh simulation id once a run has been sent', () => {
+    const page = readyPage();
+    const sent = page.simulationId;
+    const conversationKey = page.conversationKey;
+
+    page.run();
+
+    expect(page.submittedSimulationId()).toBe(sent);
+    expect(page.simulationId).not.toBe(sent);
+    // The conversation is what carries continuity between turns, so it must survive.
+    expect(page.conversationKey).toBe(conversationKey);
+  });
+
+  it('mints a fresh simulation id even when the run fails', () => {
+    createSimulatorRun.mockReturnValueOnce(throwError(() => new Error('boom')));
+    const page = readyPage();
+    const sent = page.simulationId;
+
+    page.run();
+
+    // The backend claims the id before it can fail, so a retry needs a new one either way.
+    expect(page.simulationId).not.toBe(sent);
+    expect(page.error()).not.toBe('');
+  });
+
+  it('keeps the simulation id when the turn never leaves the browser', () => {
+    const page = readyPage();
+    page.turnMessages = [{ messageId: 'message-1', text: '   ' }];
+    const untouched = page.simulationId;
+
+    page.run();
+
+    expect(createSimulatorRun).not.toHaveBeenCalled();
+    expect(page.simulationId).toBe(untouched);
+    expect(page.submittedSimulationId()).toBe('');
   });
 });

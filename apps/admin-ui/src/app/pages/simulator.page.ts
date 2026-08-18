@@ -34,9 +34,14 @@ interface EditableTurnMessage {
           deterministic trace returned by the backend; this screen performs no business mutation.
         </p>
       </div>
-      @if (result()) {
-        <span class="run-chip mono">run {{ result()!.run_id }}</span>
-      }
+      <div class="run-chips">
+        @if (result(); as run) {
+          <span class="run-chip mono">run {{ run.run_id }}</span>
+        }
+        @if (submittedSimulationId(); as sentId) {
+          <span class="run-chip mono">sim {{ sentId }}</span>
+        }
+      </div>
     </header>
 
     @if (!session.configured()) {
@@ -61,6 +66,10 @@ interface EditableTurnMessage {
               [(ngModel)]="simulationId"
               required
             />
+            <small class="field-hint">
+              A simulation id can be claimed once. A fresh one appears here the moment a run is
+              sent, so the next run is a new run rather than a refused replay.
+            </small>
           </label>
           <label for="conversation-key">
             Conversation key
@@ -288,6 +297,8 @@ interface EditableTurnMessage {
     .turn-meter { margin-top: 12px; color: var(--muted); font-size: 10px; text-align: right; }
     .compact { padding: 18px; }
     .trace { display: grid; gap: 18px; position: sticky; top: 24px; }
+    .run-chips { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; }
+    .field-hint { display: block; margin-top: 6px; color: var(--muted); font-size: 10px; line-height: 1.55; }
     .run-chip { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border: 1px solid var(--line); border-radius: 999px; padding: 8px 11px; background: white; color: var(--muted); font-size: 10px; }
     .response-text { margin: 0; padding: 17px; border-radius: 10px; background: #f5f8f5; white-space: pre-wrap; line-height: 1.65; font-size: 14px; }
     .flags { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 13px; }
@@ -321,6 +332,7 @@ export class SimulatorPage {
   readonly running = signal(false);
   readonly error = signal('');
   readonly result = signal<SimulatorRunResponse | null>(null);
+  readonly submittedSimulationId = signal('');
   simulationId = newOpaqueId('simulation');
   conversationKey = newOpaqueId('conversation');
   trustedEmail = '';
@@ -371,6 +383,12 @@ export class SimulatorPage {
     const expectedTenant = this.session.tenantId();
     const generation = ++this.runGeneration;
     this.running.set(true);
+    // The backend claims a simulation id exactly once, so the id is spent the moment the
+    // request leaves the browser - whether the run then completes, fails, or is superseded.
+    // Rotating here rather than on success keeps this field holding an id that can still be
+    // claimed, so the next run is a new run instead of a refused replay.
+    this.submittedSimulationId.set(payload.simulation_id);
+    this.simulationId = newOpaqueId('simulation');
     this.api
       .createSimulatorRun(payload, this.trustedEmail.trim(), this.sourceLanguage.trim())
       .subscribe({
@@ -410,6 +428,7 @@ export class SimulatorPage {
     this.conversationKey = newOpaqueId('conversation');
     this.turnMessages = [{ messageId: newOpaqueId('message'), text: '' }];
     this.result.set(null);
+    this.submittedSimulationId.set('');
     this.error.set('');
   }
 
