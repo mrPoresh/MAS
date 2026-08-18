@@ -199,6 +199,14 @@
     {
       "key": { "tenant_id": 1, "idempotency_key": 1 },
       "options": { "name": "uq_commands_tenant_idempotency", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "status": 1, "available_at": 1, "lease_until": 1 },
+      "options": { "name": "ix_commands_tenant_dispatch_lease" }
+    },
+    {
+      "key": { "tenant_id": 1, "run_id": 1 },
+      "options": { "name": "ix_commands_tenant_run" }
     }
   ],
   "execution_receipts": [
@@ -209,6 +217,10 @@
     {
       "key": { "tenant_id": 1, "command_id": 1 },
       "options": { "name": "ix_receipts_tenant_command_id" }
+    },
+    {
+      "key": { "tenant_id": 1, "idempotency_key": 1 },
+      "options": { "name": "uq_receipts_tenant_idempotency", "unique": true }
     }
   ],
   "idempotency_records": [

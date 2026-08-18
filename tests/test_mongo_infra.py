@@ -74,6 +74,27 @@ class MongoInfrastructureTests(unittest.TestCase):
             candidate_open["options"]["partialFilterExpression"],
         )
 
+    def test_outbox_dispatch_and_receipt_indexes_support_at_least_once(self) -> None:
+        commands = {
+            spec["options"]["name"]: spec for spec in self.manifest["action_commands"]
+        }
+        receipts = {
+            spec["options"]["name"]: spec for spec in self.manifest["execution_receipts"]
+        }
+        # A stable command id plus a unique idempotency key is what makes
+        # redelivery safe rather than duplicating a mutation.
+        self.assertTrue(commands["uq_commands_tenant_command_id"]["options"]["unique"])
+        self.assertTrue(commands["uq_commands_tenant_idempotency"]["options"]["unique"])
+        self.assertEqual(
+            {"tenant_id": 1, "status": 1, "available_at": 1, "lease_until": 1},
+            commands["ix_commands_tenant_dispatch_lease"]["key"],
+        )
+        self.assertTrue(receipts["uq_receipts_tenant_idempotency"]["options"]["unique"])
+        self.assertEqual(
+            {"tenant_id": 1, "idempotency_key": 1},
+            receipts["uq_receipts_tenant_idempotency"]["key"],
+        )
+
     def test_unique_indexes_are_tenant_scoped(self) -> None:
         for collection, specs in self.manifest.items():
             unique_specs = [spec for spec in specs if spec["options"].get("unique")]
