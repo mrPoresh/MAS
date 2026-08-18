@@ -141,8 +141,15 @@ class _StoredRunBudget(ContractModel):
 class MongoRunBudget:
     """Tenant-bound append-only CAS ledger for model and read reservations.
 
-    The unique ``(tenant_id, run_id)`` index declared for ``runs`` is required
-    for concurrent initialization. Usage is always derived from the reservation
+    The ledger lives in ``run_budgets``, not in ``runs``. They describe the same
+    run but are different records: this one is opened before the run starts and
+    appended to while it works, while a run record is written once at the end.
+    Sharing a collection put a budget under the unique ``(tenant_id, turn_id)``
+    index that a run record needs, so writing the record raised a duplicate key
+    that ``record_run`` read as a redelivery and discarded - losing the run.
+
+    The unique ``(tenant_id, run_id)`` index on ``run_budgets`` is required for
+    concurrent initialization. Usage is always derived from the reservation
     records; ``budget_revision`` only guards compare-and-swap mutations.
     """
 

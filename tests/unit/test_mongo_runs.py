@@ -17,6 +17,7 @@ from intent_platform.domain.context import RunContext, TurnSnapshot
 from intent_platform.domain.enums import RunStatus
 from intent_platform.storage.errors import RepositoryContractError
 from intent_platform.storage.ingress_codec import turn_snapshot_document_payload
+from intent_platform.storage.mongo_run_budget import MongoRunBudget
 from intent_platform.storage.mongo_runs import MongoSealedTurnRepository
 from intent_platform.storage.run_models import (
     MalformedRunStorage,
@@ -26,6 +27,7 @@ from intent_platform.storage.run_models import (
 from pydantic import ValidationError
 
 from tests.unit.test_action_pipeline import _context
+from tests.unit.test_run_launch_worker import _Budgets
 from tests.unit.test_turn_run_launcher import (
     NOW,
     _RuntimeFactory,
@@ -91,6 +93,10 @@ class _Database:
             "runs": _Collection(
                 "runs",
                 (("tenant_id", "run_id"), ("tenant_id", "turn_id")),
+            ),
+            "run_budgets": _Collection(
+                "run_budgets",
+                (("tenant_id", "run_id"),),
             ),
         }
 
@@ -280,6 +286,40 @@ class RunRecordTests(unittest.TestCase):
         self.assertEqual(context, stored.context)
         self.assertEqual(fence, stored.fence)
         self.assertEqual("read_only_run_completed", stored.reason_code)
+
+    def test_a_run_record_cannot_share_a_collection_with_its_budget(self) -> None:
+        # The budget is opened before the run starts; the record is written at
+        # the end. Sharing a collection puts the budget under the unique
+        # (tenant_id, turn_id) index the record needs, so writing the record
+        # raises a duplicate key that record_run reads as a redelivery and
+        # discards - and the run disappears while the turn claims to have one.
+        def record(collection: str) -> MongoSealedTurnRepository:
+            database = _Database()
+            repository = self._claimed(database)
+            context, fence = _prepared()
+            MongoRunBudget(
+                database[collection],  # type: ignore[arg-type]
+                tenant_id=TENANT,
+            ).initialize_run(context, NOW)
+            repository.record_run(
+                turn_id=context.turn_id,
+                worker_id="worker-1",
+                context=context,
+                fence=fence,
+                reason_code="read_only_run_completed",
+                now=NOW,
+            )
+            return repository
+
+        run_id = _prepared()[0].run_id
+        stored = record("run_budgets").get_run(run_id=run_id)
+        assert stored is not None
+        self.assertEqual("read_only_run_completed", stored.reason_code)
+
+        # Shared, the reader finds the budget where the record should be: the
+        # turn claims a run that cannot be read at all.
+        with self.assertRaises(MalformedRunStorage):
+            record("runs").get_run(run_id=run_id)
 
     def test_relaunching_the_same_sealed_turn_creates_no_second_run(self) -> None:
         database = _Database()
@@ -537,6 +577,7 @@ class WorkerOverMongoTests(unittest.TestCase):
                 revisions=_ScriptedRevisions(2),
             ),
             conversations=_Conversations(),
+            budgets=_Budgets(),
             worker_id="worker-1",
             lease_duration=LEASE,
         )

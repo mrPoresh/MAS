@@ -147,10 +147,16 @@ class WorkerRuntime:
         except KeyboardInterrupt:
             self._logger.info("worker_shutdown_requested")
             return 0
-        except Exception:
-            # Provider exception messages may contain connection details. The
-            # process supervisor gets a non-zero exit without unsafe log text.
-            self._logger.error("worker_cycle_failed")
+        except Exception as exc:
+            # Provider exception messages may contain connection details, so the
+            # message is dropped - but the class name is ours, carries no
+            # payload, and is the difference between a diagnosable failure and a
+            # silent one.
+            self._logger.error(
+                "worker_cycle_failed error=%s.%s",
+                type(exc).__module__,
+                type(exc).__name__,
+            )
             raise RuntimeError("worker cycle failed") from None
         finally:
             self.close()

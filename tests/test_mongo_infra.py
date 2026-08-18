@@ -28,6 +28,7 @@ class MongoInfrastructureTests(unittest.TestCase):
             "payouts",
             "document_statuses",
             "runs",
+            "run_budgets",
             "action_commands",
             "execution_receipts",
             "idempotency_records",

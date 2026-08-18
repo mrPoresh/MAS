@@ -95,6 +95,18 @@ class RunConversation(ContractModel):
     language: LanguageCode
 
 
+class RunBudgetOpener(Protocol):
+    """Open the ledger that enforces the model-call ceiling for one run.
+
+    The runtime reserves against this ledger and refuses to call a model when it
+    does not exist, so opening it is part of launching a run rather than an
+    optimisation. An adapter raises RunLaunchError when it cannot, which makes a
+    storage failure a retry for this turn instead of a dead worker.
+    """
+
+    def initialize_run(self, context: RunContext, created_at: datetime) -> None: ...
+
+
 class RunConversationLookup(Protocol):
     def conversation_for(
         self,
@@ -232,6 +244,7 @@ class RunLaunchWorker:
         *,
         launcher: TurnRunLauncher,
         conversations: RunConversationLookup,
+        budgets: RunBudgetOpener,
         pipeline: ActionPipeline | None = None,
         worker_id: str,
         lease_duration: timedelta = timedelta(seconds=60),
@@ -242,6 +255,7 @@ class RunLaunchWorker:
         self._repository = repository
         self._launcher = launcher
         self._conversations = conversations
+        self._budgets = budgets
         self._pipeline = pipeline
         self._tenant_id = _validate_opaque_id(repository.tenant_id, field_name="tenant_id")
         self._worker_id = _validate_opaque_id(worker_id, field_name="worker_id")
@@ -298,6 +312,10 @@ class RunLaunchWorker:
                 subject=conversation.subject,
                 observed_at=observed_at,
             )
+            # The runtime reserves every model call against this ledger and
+            # refuses to call anything when it is missing, so it has to exist
+            # before the run starts rather than after it asks.
+            self._budgets.initialize_run(prepared.context, observed_at)
             launch = self._launcher.launch(
                 prepared,
                 model_input=sealed.snapshot.text,

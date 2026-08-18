@@ -28,7 +28,11 @@ from intent_platform.application.run_launch_worker import (
     RunLaunchWorker,
     RunLaunchWorkerContractError,
 )
-from intent_platform.application.turn_run_launcher import RunSubject, TurnRunLauncher
+from intent_platform.application.turn_run_launcher import (
+    RunLaunchError,
+    RunSubject,
+    TurnRunLauncher,
+)
 from intent_platform.domain.assembly import ActiveRunFence
 from intent_platform.domain.context import RunContext, TurnSnapshot
 from intent_platform.domain.enums import (
@@ -206,10 +210,24 @@ def _worker(
         repository,
         launcher=_launcher(revisions if revisions is not None else _ScriptedRevisions(2)),
         conversations=_Conversations(),
+        budgets=_Budgets(),
         pipeline=pipeline,
         worker_id=worker_id,
         lease_duration=LEASE,
     )
+
+
+class _Budgets:
+    """Record every run whose model-call ledger was opened."""
+
+    def __init__(self, *, error: Exception | None = None) -> None:
+        self.opened: list[str] = []
+        self._error = error
+
+    def initialize_run(self, context: RunContext, created_at: datetime) -> None:
+        if self._error is not None:
+            raise self._error
+        self.opened.append(context.run_id)
 
 
 class _ForeignConversations:
@@ -232,6 +250,7 @@ def _failing_worker(
         repository,
         launcher=_launcher(_ScriptedRevisions(2)),
         conversations=_ForeignConversations(),
+        budgets=_Budgets(),
         pipeline=pipeline,
         worker_id="worker-1",
         lease_duration=LEASE,
@@ -314,6 +333,7 @@ class RunLaunchWorkerTests(unittest.TestCase):
             _Repository(_Sealed(_snapshot())),
             launcher=_launcher(_ScriptedRevisions(2)),
             conversations=conversations,
+            budgets=_Budgets(),
             worker_id="worker-1",
             lease_duration=LEASE,
         )
@@ -337,6 +357,7 @@ class RunLaunchWorkerTests(unittest.TestCase):
                         revisions=_ScriptedRevisions(2),
                     ),
                     conversations=_Conversations(language=language),
+                    budgets=_Budgets(),
                     worker_id="worker-1",
                     lease_duration=LEASE,
                 )
@@ -344,6 +365,44 @@ class RunLaunchWorkerTests(unittest.TestCase):
                 worker.process_once(NOW)
 
                 self.assertEqual([language], factory.languages)
+
+    def test_the_model_call_ledger_is_opened_before_the_run_starts(self) -> None:
+        # The runtime reserves against this ledger and refuses to call a model
+        # when it is missing, so a worker that skips it launches nothing at all.
+        budgets = _Budgets()
+        repository = _Repository(_Sealed(_snapshot()))
+        worker = RunLaunchWorker(
+            repository,
+            launcher=_launcher(_ScriptedRevisions(2)),
+            conversations=_Conversations(),
+            budgets=budgets,
+            worker_id="worker-1",
+            lease_duration=LEASE,
+        )
+
+        outcome = worker.process_once(NOW)
+
+        self.assertEqual(RunLaunchTickDisposition.RUN_COMPLETED, outcome.disposition)
+        self.assertEqual([outcome.run_id], budgets.opened)
+
+    def test_an_unavailable_ledger_retries_this_turn_rather_than_the_worker(self) -> None:
+        repository = _Repository(_Sealed(_snapshot()))
+        worker = RunLaunchWorker(
+            repository,
+            launcher=_launcher(_ScriptedRevisions(2)),
+            conversations=_Conversations(),
+            budgets=_Budgets(error=RunLaunchError("run budget is unavailable")),
+            worker_id="worker-1",
+            lease_duration=LEASE,
+        )
+
+        outcome = worker.process_once(NOW)
+
+        # One unreachable ledger must cost this turn a retry, not take down the
+        # tick that serves every other turn behind it.
+        self.assertEqual(RunLaunchTickDisposition.RETRY_SCHEDULED, outcome.disposition)
+        self.assertEqual(["run_launch_error"], repository.releases)
+        self.assertEqual(0, len(repository.runs))
 
     def test_a_launch_failure_is_released_for_retry(self) -> None:
         repository = _Repository(_Sealed(_snapshot()))
@@ -558,6 +617,7 @@ class RunLaunchContractTests(unittest.TestCase):
                     _Repository(None),
                     launcher=_launcher(_ScriptedRevisions(2)),
                     conversations=_Conversations(),
+                    budgets=_Budgets(),
                     worker_id="worker-1",
                     **kwargs,
                 )

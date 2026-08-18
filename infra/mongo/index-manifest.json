@@ -193,6 +193,18 @@
       "options": { "name": "ix_documents_tenant_user_updated" }
     }
   ],
+  "run_budgets": [
+    {
+      "key": {
+        "tenant_id": 1,
+        "run_id": 1
+      },
+      "options": {
+        "name": "uq_run_budgets_tenant_run_id",
+        "unique": true
+      }
+    }
+  ],
   "runs": [
     {
       "key": { "tenant_id": 1, "run_id": 1 },

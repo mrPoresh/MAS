@@ -149,7 +149,7 @@ class _MongoRunBudgetFactory:
 
     def create(self, tenant_id: str) -> MongoRunBudget:
         return MongoRunBudget(
-            cast(Any, self._database["runs"]),
+            cast(Any, self._database["run_budgets"]),
             tenant_id=tenant_id,
         )
 
@@ -214,7 +214,7 @@ class _MongoReadOnlyRuntimeFactory:
             )
         registry = ReadToolRegistry(registrations)
         budget = MongoRunBudget(
-            cast(Any, self._database["runs"]),
+            cast(Any, self._database["run_budgets"]),
             tenant_id=tenant_id,
         )
         return ReadOnlyIntentRuntime(
