@@ -120,6 +120,29 @@ class PromotionRecord(ContractModel):
         )
 
 
+class PromotionRecordPage(ContractModel):
+    """One stable, tenant-scoped keyset page of promotions for administration."""
+
+    tenant_id: OpaqueId
+    items: tuple[PromotionRecord, ...]
+    next_after_promotion_id: OpaqueId | None = None
+
+    @model_validator(mode="after")
+    def validate_page_scope_and_order(self) -> PromotionRecordPage:
+        promotion_ids = tuple(item.promotion_id for item in self.items)
+        if any(item.tenant_id != self.tenant_id for item in self.items):
+            raise ValueError("promotion page contains a cross-tenant record")
+        if len(promotion_ids) != len(set(promotion_ids)):
+            raise ValueError("promotion page contains duplicate promotion ids")
+        if promotion_ids != tuple(sorted(promotion_ids)):
+            raise ValueError("promotion page must be ordered by promotion_id")
+        if self.next_after_promotion_id is not None and (
+            not self.items or self.next_after_promotion_id != self.items[-1].promotion_id
+        ):
+            raise ValueError("next cursor must identify the last returned promotion")
+        return self
+
+
 class PayoutRecord(ContractModel):
     tenant_id: OpaqueId
     payout_id: OpaqueId

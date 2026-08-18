@@ -2,9 +2,17 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Annotated, Protocol
 
-from fastapi import APIRouter, Body, Depends, Query, status
+from fastapi import APIRouter, Body, Depends, Path, Query, status
 from fastapi.responses import JSONResponse
 
+from intent_platform.application.admin_promotions import (
+    AdminPromotionConflict,
+    AdminPromotionMissing,
+    AdminPromotionsRejected,
+    AdminPromotionsService,
+    AdminPromotionsServiceError,
+    AdminPromotionsUnavailable,
+)
 from intent_platform.application.admin_users import (
     AdminUserEmailConflict,
     AdminUserIdConflict,
@@ -15,6 +23,11 @@ from intent_platform.application.admin_users import (
 )
 
 from .admin_models import (
+    AdminPromotionCreateRequest,
+    AdminPromotionEnabledRequest,
+    AdminPromotionListQuery,
+    AdminPromotionPageResponse,
+    AdminPromotionResponse,
     AdminUserCreateRequest,
     AdminUserListQuery,
     AdminUserPageResponse,
@@ -32,6 +45,7 @@ class AdminTenantContext(Protocol):
 
 AuthDependency = Callable[..., AdminTenantContext]
 ServiceDependency = Callable[..., AdminUsersService]
+PromotionServiceDependency = Callable[..., AdminPromotionsService]
 ClockDependency = Callable[..., Clock]
 
 
@@ -40,6 +54,7 @@ def create_admin_router(
     auth_dependency: AuthDependency,
     service_dependency: ServiceDependency,
     clock_dependency: ClockDependency,
+    promotion_service_dependency: PromotionServiceDependency | None = None,
 ) -> APIRouter:
     """Build admin routes without coupling them to a concrete auth/runtime module."""
 
@@ -89,10 +104,83 @@ def create_admin_router(
         except Exception as exc:
             return _admin_error_response(exc)
 
+    if promotion_service_dependency is None:
+        return router
+
+    promotions = promotion_service_dependency
+
+    @router.get(
+        "/promotions",
+        response_model=AdminPromotionPageResponse,
+        operation_id="list_admin_promotions",
+        responses=_documented_error_responses(conflicts=False),
+    )
+    def list_admin_promotions(
+        query: Annotated[AdminPromotionListQuery, Query()],
+        context: Annotated[AdminTenantContext, Depends(auth_dependency)],
+        service: Annotated[AdminPromotionsService, Depends(promotions)],
+    ) -> AdminPromotionPageResponse | JSONResponse:
+        try:
+            page = service.list_promotions(
+                tenant_id=context.tenant_id,
+                after_promotion_id=query.after_promotion_id,
+                limit=query.limit,
+            )
+            return AdminPromotionPageResponse.from_page(page)
+        except Exception as exc:
+            return _admin_error_response(exc)
+
+    @router.post(
+        "/promotions",
+        response_model=AdminPromotionResponse,
+        status_code=status.HTTP_201_CREATED,
+        operation_id="create_admin_promotion",
+        responses=_documented_error_responses(conflicts=True),
+    )
+    def create_admin_promotion(
+        payload: Annotated[AdminPromotionCreateRequest, Body()],
+        context: Annotated[AdminTenantContext, Depends(auth_dependency)],
+        service: Annotated[AdminPromotionsService, Depends(promotions)],
+    ) -> AdminPromotionResponse | JSONResponse:
+        try:
+            record = service.create_promotion(
+                tenant_id=context.tenant_id,
+                draft=payload.to_draft(),
+            )
+            return AdminPromotionResponse.from_record(record)
+        except Exception as exc:
+            return _admin_error_response(exc)
+
+    @router.post(
+        "/promotions/{promotion_id}/enabled",
+        response_model=AdminPromotionResponse,
+        operation_id="set_admin_promotion_enabled",
+        responses=_documented_error_responses(conflicts=False, missing=True),
+    )
+    def set_admin_promotion_enabled(
+        promotion_id: Annotated[str, Path(min_length=1, max_length=160)],
+        payload: Annotated[AdminPromotionEnabledRequest, Body()],
+        context: Annotated[AdminTenantContext, Depends(auth_dependency)],
+        service: Annotated[AdminPromotionsService, Depends(promotions)],
+    ) -> AdminPromotionResponse | JSONResponse:
+        try:
+            record = service.set_promotion_enabled(
+                tenant_id=context.tenant_id,
+                promotion_id=promotion_id,
+                enabled=payload.enabled,
+            )
+            return AdminPromotionResponse.from_record(record)
+        except Exception as exc:
+            return _admin_error_response(exc)
+
     return router
 
 
-def _documented_error_responses(*, conflicts: bool) -> dict[int | str, dict[str, object]]:
+def _documented_error_responses(
+    *,
+    conflicts: bool,
+    missing: bool = False,
+) -> dict[int | str, dict[str, object]]:
     responses: dict[int | str, dict[str, object]] = {
         status.HTTP_400_BAD_REQUEST: {"model": ApiErrorResponse},
         status.HTTP_401_UNAUTHORIZED: {"model": ApiErrorResponse},
@@ -103,10 +191,42 @@ def _documented_error_responses(*, conflicts: bool) -> dict[int | str, dict[str,
     }
     if conflicts:
         responses[status.HTTP_409_CONFLICT] = {"model": ApiErrorResponse}
+    if missing:
+        responses[status.HTTP_404_NOT_FOUND] = {"model": ApiErrorResponse}
     return responses
 
 
 def _admin_error_response(exc: Exception) -> JSONResponse:
+    if isinstance(exc, AdminPromotionConflict):
+        return _error_response(
+            status_code=status.HTTP_409_CONFLICT,
+            code="promotion_id_conflict",
+            detail="a promotion with this identifier already exists in this tenant",
+        )
+    if isinstance(exc, AdminPromotionMissing):
+        return _error_response(
+            status_code=status.HTTP_404_NOT_FOUND,
+            code="promotion_not_found",
+            detail="the promotion does not exist in this tenant",
+        )
+    if isinstance(exc, AdminPromotionsRejected):
+        return _error_response(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="admin_promotions_rejected",
+            detail="the admin promotions request is invalid",
+        )
+    if isinstance(exc, AdminPromotionsUnavailable):
+        return _error_response(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="admin_promotions_unavailable",
+            detail="the admin promotions service is unavailable",
+        )
+    if isinstance(exc, AdminPromotionsServiceError):
+        return _error_response(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            code="admin_promotions_failed",
+            detail="the admin promotions request failed safely",
+        )
     if isinstance(exc, AdminUserEmailConflict):
         return _error_response(
             status_code=status.HTTP_409_CONFLICT,

@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from fastapi import FastAPI
 
+from intent_platform.application.admin_promotions import AdminPromotionsApplicationService
 from intent_platform.application.admin_users import AdminUsersApplicationService
 from intent_platform.application.default_read_only_scenario import (
     ACCOUNT_PROFILE_TOOL_REF,
@@ -67,6 +68,7 @@ from intent_platform.storage.evidence_readers import ScopedEvidenceReader
 from intent_platform.storage.mongo_business_reads import MongoBusinessReadRepository
 from intent_platform.storage.mongo_identity import MongoUserIdentityRepository
 from intent_platform.storage.mongo_ingress import MongoIngressRepository
+from intent_platform.storage.mongo_promotions import MongoPromotionCatalogRepository
 from intent_platform.storage.mongo_run_budget import (
     MongoRunBudget,
     RunBudgetError,
@@ -289,6 +291,12 @@ def create_runtime_app(
         ),
         user_id_factory=lambda: f"user-{uuid4().hex}",
     )
+    admin_promotions_service = AdminPromotionsApplicationService(
+        repository_factory=lambda tenant_id: MongoPromotionCatalogRepository(
+            cast(Any, database["promotions"]),
+            tenant_id=tenant_id,
+        ),
+    )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -309,6 +317,7 @@ def create_runtime_app(
             ingress_service=ingress_service,
             simulator_service=simulator_service,
             admin_users_service=admin_users_service,
+            admin_promotions_service=admin_promotions_service,
             lifespan=lifespan,
         )
     except Exception:

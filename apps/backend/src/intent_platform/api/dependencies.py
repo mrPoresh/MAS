@@ -9,6 +9,7 @@ from fastapi import Depends, Header, HTTPException, Request, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError, field_validator
 
+from intent_platform.application.admin_promotions import AdminPromotionsService
 from intent_platform.application.admin_users import AdminUsersService
 from intent_platform.application.ingress import IngressService
 from intent_platform.application.simulator import SimulatorServicePort
@@ -85,6 +86,10 @@ def get_simulator_service(request: Request) -> SimulatorServicePort:
 
 def get_admin_users_service(request: Request) -> AdminUsersService:
     return cast(AdminUsersService, request.app.state.admin_users_service)
+
+
+def get_admin_promotions_service(request: Request) -> AdminPromotionsService:
+    return cast(AdminPromotionsService, request.app.state.admin_promotions_service)
 
 
 def get_clock(request: Request) -> Clock:

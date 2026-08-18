@@ -11,6 +11,11 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import Response
 from starlette.types import ASGIApp, Lifespan, Message, Receive, Scope, Send
 
+from intent_platform.application.admin_promotions import (
+    AdminPromotionsService,
+    AdminPromotionsUnavailable,
+    NewPromotion,
+)
 from intent_platform.application.admin_users import (
     AdminUsersService,
     AdminUsersUnavailable,
@@ -34,11 +39,13 @@ from intent_platform.application.simulator import (
     SimulatorUnavailableError,
 )
 from intent_platform.domain.context import InboundEnvelope
+from intent_platform.storage.business_models import PromotionRecord, PromotionRecordPage
 from intent_platform.storage.identity import UserRecord, UserRecordPage
 
 from .admin_routes import create_admin_router
 from .dependencies import (
     Clock,
+    get_admin_promotions_service,
     get_admin_users_service,
     get_clock,
     require_local_admin_context,
@@ -66,6 +73,37 @@ class _SimulatorNotComposed:
     ) -> SimulatorRun:
         del request, tenant_id, trusted_email, source_language, observed_at
         raise SimulatorUnavailableError("no simulator service was composed")
+
+
+class _AdminPromotionsNotComposed:
+    def create_promotion(
+        self,
+        *,
+        tenant_id: str,
+        draft: NewPromotion,
+    ) -> PromotionRecord:
+        del tenant_id, draft
+        raise AdminPromotionsUnavailable("no admin promotions service was composed")
+
+    def set_promotion_enabled(
+        self,
+        *,
+        tenant_id: str,
+        promotion_id: str,
+        enabled: bool,
+    ) -> PromotionRecord:
+        del tenant_id, promotion_id, enabled
+        raise AdminPromotionsUnavailable("no admin promotions service was composed")
+
+    def list_promotions(
+        self,
+        *,
+        tenant_id: str,
+        after_promotion_id: str | None,
+        limit: int,
+    ) -> PromotionRecordPage:
+        del tenant_id, after_promotion_id, limit
+        raise AdminPromotionsUnavailable("no admin promotions service was composed")
 
 
 class _AdminUsersNotComposed:
@@ -170,6 +208,7 @@ def create_app(
     ingress_service: IngressService | None = None,
     simulator_service: SimulatorServicePort | None = None,
     admin_users_service: AdminUsersService | None = None,
+    admin_promotions_service: AdminPromotionsService | None = None,
     clock: Clock | None = None,
     lifespan: Lifespan[FastAPI] | None = None,
 ) -> FastAPI:
@@ -187,6 +226,9 @@ def create_app(
     application.state.admin_users_service = (
         admin_users_service or _AdminUsersNotComposed()
     )
+    application.state.admin_promotions_service = (
+        admin_promotions_service or _AdminPromotionsNotComposed()
+    )
     application.state.clock = clock or _utc_now
     application.add_middleware(
         RequestBodyLimitMiddleware,
@@ -199,6 +241,7 @@ def create_app(
             auth_dependency=require_local_admin_context,
             service_dependency=get_admin_users_service,
             clock_dependency=get_clock,
+            promotion_service_dependency=get_admin_promotions_service,
         )
     )
     _register_exception_handlers(application)

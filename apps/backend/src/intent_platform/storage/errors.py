@@ -70,6 +70,24 @@ class InactiveUser(IdentityRepositoryError):
         super().__init__(f"user {user_id!r} in tenant {tenant_id!r} is inactive")
 
 
+class DuplicatePromotionId(IdentityRepositoryError):
+    def __init__(self, tenant_id: str, promotion_id: str) -> None:
+        self.tenant_id = tenant_id
+        self.promotion_id = promotion_id
+        super().__init__(
+            f"duplicate promotion id {promotion_id!r} in tenant {tenant_id!r}"
+        )
+
+
+class PromotionNotFound(IdentityRepositoryError):
+    def __init__(self, tenant_id: str, promotion_id: str) -> None:
+        self.tenant_id = tenant_id
+        self.promotion_id = promotion_id
+        super().__init__(
+            f"promotion {promotion_id!r} not found in tenant {tenant_id!r}"
+        )
+
+
 class RepositoryContractError(IdentityRepositoryError):
     """Persisted data does not satisfy the strict application contract."""
 
