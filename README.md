@@ -143,13 +143,21 @@ the revision fence cannot be exercised end to end.
 
 ### Run the Angular admin panel
 
-In a third terminal, install the local frontend dependencies and start Angular:
+The frontend package manager is pinned by the `packageManager` field and resolved through
+Corepack, which ships with Node. Do not install pnpm globally; the pin is what keeps a clean clone
+reproducible. Node 20.19+ is required, matching the `engines` range.
+
+In a third terminal, install the locked frontend dependencies and start Angular:
 
 ```powershell
 cd C:\Work\mas\apps\admin-ui
-pnpm install --frozen-lockfile=false
-pnpm start
+corepack pnpm install --frozen-lockfile
+corepack pnpm start
 ```
+
+`pnpm-lock.yaml` is committed, so `--frozen-lockfile` must succeed without rewriting it. The
+`pnpm.onlyBuiltDependencies` allowlist names the exact packages permitted to run install scripts;
+anything not on that list is installed without executing code.
 
 Open `http://localhost:4200`. On **Environment**, enter `tenant-a` and the same local bearer token
 from `.env`. **Test users** exposes tenant-scoped keyset list/create. **Simulator** accepts optional

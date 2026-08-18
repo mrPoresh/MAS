@@ -2,7 +2,7 @@
   "name": "@intent-platform/admin-ui",
   "version": "0.1.0",
   "private": true,
-  "packageManager": "pnpm@11.19.0",
+  "packageManager": "pnpm@10.34.5",
   "scripts": {
     "start": "ng serve",
     "build": "ng build",
@@ -28,5 +28,13 @@
   },
   "engines": {
     "node": ">=20.19 <21 || >=22.12 <23 || >=24 <25"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "@parcel/watcher",
+      "esbuild",
+      "lmdb",
+      "msgpackr-extract"
+    ]
   }
 }
