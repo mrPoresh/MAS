@@ -342,6 +342,16 @@ class MongoRunInspectionRepository:
         )
 
     def _run_record(self, document: Mapping[str, Any]) -> RunRecord:
+        if "budget_schema_version" in document:
+            # Not a damaged run record - not a run record at all. Older
+            # databases kept model-call ledgers in this collection, where they
+            # displaced the records they share a unique index with. Saying so
+            # here is the difference between a five-minute fix and an hour spent
+            # reading a decoder that was working correctly.
+            raise MalformedRunStorage(
+                "a model-call ledger is stored among runs; move it with "
+                "scripts/mongo-migrate-run-budgets.ps1"
+            )
         try:
             record = run_record_from_document(document)
         except (ValidationError, TypeError, ValueError) as exc:

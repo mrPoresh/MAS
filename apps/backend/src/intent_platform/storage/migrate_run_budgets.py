@@ -65,7 +65,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = _argument_parser().parse_args(argv)
     from pymongo import MongoClient
 
-    client: Any = MongoClient(arguments.uri, serverSelectionTimeoutMS=5_000)
+    client: Any = MongoClient(arguments.uri, tz_aware=True, serverSelectionTimeoutMS=5_000)
     try:
         database = client[arguments.database]
         moved, total = migrate(database)

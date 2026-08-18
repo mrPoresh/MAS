@@ -517,6 +517,28 @@ class RunInspectionTests(unittest.TestCase):
         with self.assertRaises(RepositoryContractError):
             _repository(database).get_run(run_id="run-1")
 
+    def test_a_ledger_among_the_runs_says_what_it_is(self) -> None:
+        # Older databases kept model-call ledgers in this collection. Decoding
+        # one as a damaged run record sends the reader after the wrong thing.
+        database = _seeded()
+        database["runs"].documents.append(
+            {
+                "tenant_id": TENANT,
+                "run_id": "run-1",
+                "conversation_id": CONVERSATION,
+                "turn_id": "turn-1",
+                "budget_schema_version": "1.0",
+                "model_call_reservations": [],
+                "created_at": NOW,
+            }
+        )
+
+        with self.assertRaises(MalformedRunStorage) as raised:
+            _repository(database).get_conversation(conversation_id=CONVERSATION)
+
+        self.assertIn("ledger", str(raised.exception))
+        self.assertIn("mongo-migrate-run-budgets", str(raised.exception))
+
     def test_an_unknown_run_is_absent_not_an_error(self) -> None:
         self.assertIsNone(_repository(_seeded()).get_run(run_id="run-9"))
 
