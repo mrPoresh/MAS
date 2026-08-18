@@ -226,6 +226,32 @@ def _attempt_id(context: RunContext, attempt_number: int) -> str:
     return f"model-call-{attempt_number}-{digest[:32]}"
 
 
+_MAX_REPORTED_REJECTIONS = 5
+
+
+def _rejection_summary(error: ValidationError) -> str:
+    """Name what the schema refused, in the schema's own terms.
+
+    Only the field path and the validator's message are reported. The rejected
+    values are deliberately left out: they add length without telling the model
+    anything it does not already have, and the summary is meant to be a
+    deterministic function of the contract, not a transcript of the output.
+    """
+
+    problems: list[str] = []
+    for item in error.errors(include_url=False)[:_MAX_REPORTED_REJECTIONS]:
+        location = ".".join(str(part) for part in item.get("loc", ())) or "output"
+        message = str(item.get("msg", "is invalid"))
+        problems.append(f"{location}: {message}")
+    if not problems:
+        problems.append("output: does not satisfy the understanding contract")
+    summary = (
+        "The previous attempt was rejected by the understanding contract. "
+        + " | ".join(problems)
+    )
+    return summary[:2_000]
+
+
 class UnderstandingRuntime:
     """Bounded inference orchestrator; output can suggest, never authorize."""
 
@@ -247,6 +273,7 @@ class UnderstandingRuntime:
     def understand(self, context: RunContext, text: str) -> UnderstandingRuntimeOutcome:
         attempts: list[ModelAttemptRecord] = []
         repair_of_attempt_id: str | None = None
+        repair_feedback: str | None = None
         saw_invalid_output = False
 
         for attempt_number in range(1, context.limits.max_model_calls + 1):
@@ -314,6 +341,7 @@ class UnderstandingRuntime:
                 input_text=text,
                 timeout_seconds=min(120.0, remaining_seconds),
                 repair_of_attempt_id=repair_of_attempt_id,
+                repair_feedback=repair_feedback,
             )
             try:
                 response = self._gateway.invoke(request)
@@ -325,6 +353,9 @@ class UnderstandingRuntime:
                     )
                 )
                 repair_of_attempt_id = attempt_id
+                # The gateway failed before producing output, so there is no
+                # rejection to report - only the same request to make again.
+                repair_feedback = None
                 continue
 
             if self._clock().astimezone(UTC) >= context.deadline_at:
@@ -345,7 +376,7 @@ class UnderstandingRuntime:
                     response.output_json,
                     strict=True,
                 )
-            except ValidationError:
+            except ValidationError as exc:
                 attempts.append(
                     ModelAttemptRecord(
                         reservation=reservation,
@@ -355,6 +386,7 @@ class UnderstandingRuntime:
                 )
                 saw_invalid_output = True
                 repair_of_attempt_id = attempt_id
+                repair_feedback = _rejection_summary(exc)
                 continue
 
             attempts.append(

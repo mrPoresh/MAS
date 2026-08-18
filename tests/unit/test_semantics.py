@@ -3,6 +3,10 @@ from __future__ import annotations
 import unittest
 from datetime import timedelta
 
+from intent_platform.application.default_read_only_scenario import (
+    DEFAULT_PROMPT_REF,
+    DEFAULT_UNDERSTANDING_INSTRUCTIONS,
+)
 from intent_platform.domain.base import fingerprint_text
 from intent_platform.domain.enums import (
     EvidenceAuthority,
@@ -104,6 +108,47 @@ class UnderstandingContractTests(unittest.TestCase):
         )
         with self.assertRaises(InvariantViolation):
             assert_understanding_budget(context(), result)
+
+
+class UnderstandingPromptTests(unittest.TestCase):
+    """The provider enforces the schema; only the prompt can carry the rest.
+
+    A JSON Schema cannot express a rule that spans two fields, so the rules in
+    UnderstandingModelOutput are invisible to the provider and are paid for only
+    after a call is rejected. These tests keep the prompt and those rules from
+    drifting apart.
+    """
+
+    def test_every_supported_intent_is_named(self) -> None:
+        for intent in IntentId:
+            with self.subTest(intent=intent):
+                self.assertIn(intent.value, DEFAULT_UNDERSTANDING_INSTRUCTIONS)
+
+    def test_each_cross_field_rule_is_stated(self) -> None:
+        rules = (
+            # complete needs at least one intent, and never the unknown one
+            "complete requires at least one intent",
+            "must not carry the unknown intent",
+            # malformed is never a valid answer
+            "malformed is never a valid answer",
+            # an intent may not repeat
+            "The same intent must not appear twice",
+        )
+        for rule in rules:
+            with self.subTest(rule=rule):
+                self.assertIn(rule, DEFAULT_UNDERSTANDING_INSTRUCTIONS)
+
+    def test_the_prompt_says_what_to_do_when_no_intent_fits(self) -> None:
+        # This is the case that used to fail closed: the model had to guess, and
+        # every natural guess was one the contract rejects.
+        self.assertIn("semantic_status incomplete", DEFAULT_UNDERSTANDING_INSTRUCTIONS)
+        self.assertIn("only greets is the greeting intent", DEFAULT_UNDERSTANDING_INSTRUCTIONS)
+
+    def test_the_prompt_reference_names_these_exact_instructions(self) -> None:
+        self.assertEqual(
+            fingerprint_text(DEFAULT_UNDERSTANDING_INSTRUCTIONS),
+            DEFAULT_PROMPT_REF.fingerprint,
+        )
 
 
 class EvidenceBoundaryTests(unittest.TestCase):

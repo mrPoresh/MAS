@@ -110,6 +110,13 @@ class StructuredModelRequest(ContractModel):
     input_text: Annotated[str, StringConstraints(min_length=1, max_length=32_000)]
     timeout_seconds: Annotated[float, Field(ge=0.1, le=120.0)] = 30.0
     repair_of_attempt_id: OpaqueId | None = None
+    # Why the previous attempt was rejected, so a repair is a repair rather than
+    # a second identical call. It is derived from the pinned schema and the
+    # rejected output, never authored per request, and it carries no authority:
+    # an adapter may only show it to the model.
+    repair_feedback: Annotated[str, StringConstraints(min_length=1, max_length=2_000)] | None = (
+        None
+    )
 
     @model_validator(mode="after")
     def validate_pins(self) -> StructuredModelRequest:
@@ -125,6 +132,8 @@ class StructuredModelRequest(ContractModel):
             raise ValueError("the first model attempt cannot repair another attempt")
         if self.attempt_number > 1 and self.repair_of_attempt_id is None:
             raise ValueError("a later model attempt must identify the repaired attempt")
+        if self.repair_feedback is not None and self.repair_of_attempt_id is None:
+            raise ValueError("repair feedback belongs to a repair of a named attempt")
         return self
 
 

@@ -138,6 +138,74 @@ class ReadOnlyVerifierTests(unittest.TestCase):
             result.response.intent_parts[1].evidence_refs,
         )
 
+    def test_a_bare_greeting_is_answered_without_reading_anything(self) -> None:
+        active_context = run_context()
+
+        result = verifier().verify(
+            active_context,
+            understanding(IntentId.GREETING, language="ru"),
+            (),
+            versions(),
+            now=NOW,
+        )
+
+        part = result.response.intent_parts[0]
+        self.assertEqual(VerificationDecision.APPROVED, result.response.aggregate_decision)
+        self.assertEqual(("greeting.acknowledged",), part.reason_codes)
+        # A greeting is answered from the turn alone: no authoritative read, so
+        # no Evidence, and nothing that could become an action.
+        self.assertEqual((), part.evidence_refs)
+        self.assertFalse(result.response.clarification_required)
+        self.assertFalse(result.response.handoff_required)
+        self.assertIn("Здравствуйте", part.text)
+
+    def test_a_greeting_is_answered_in_each_supported_language(self) -> None:
+        for language, expected in (
+            ("en", "Hello."),
+            ("pl", "Cześć."),
+            ("de", "Hallo."),
+            ("ru", "Здравствуйте."),
+        ):
+            with self.subTest(language=language):
+                result = verifier().verify(
+                    run_context(),
+                    understanding(IntentId.GREETING, language=language),
+                    (),
+                    versions(),
+                    now=NOW,
+                )
+
+                self.assertTrue(
+                    result.response.intent_parts[0].text.startswith(expected),
+                    result.response.intent_parts[0].text,
+                )
+
+    def test_a_greeting_does_not_hold_back_the_intent_beside_it(self) -> None:
+        # The aggregate lattice is conservative, so a greeting that asked for
+        # clarification would drag "hello, can I get a bonus?" away from the
+        # answer the bonus intent has already earned.
+        active_reader = reader()
+        active_context = run_context()
+        bonus = active_reader.read_user(
+            active_context,
+            intent_id=IntentId.BONUS_REQUEST,
+            observed_at=NOW,
+        )
+
+        result = verifier().verify(
+            active_context,
+            understanding(IntentId.GREETING, IntentId.BONUS_REQUEST, language="ru"),
+            (bonus,),
+            versions(bonus),
+            now=NOW,
+        )
+
+        self.assertEqual(VerificationDecision.APPROVED, result.response.aggregate_decision)
+        self.assertEqual(
+            (IntentId.GREETING, IntentId.BONUS_REQUEST),
+            tuple(part.intent_id for part in result.response.intent_parts),
+        )
+
     def test_bonus_role_rules_are_deterministic(self) -> None:
         base_user, *_ = tenant_a_records()
         cases = (

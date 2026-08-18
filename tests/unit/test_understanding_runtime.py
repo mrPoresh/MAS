@@ -174,6 +174,61 @@ class UnderstandingRuntimeTests(unittest.TestCase):
             reservations.reserved_calls(tenant_id="tenant-a", run_id="run-1"),
         )
 
+    def test_a_repair_is_told_which_rule_the_first_attempt_broke(self) -> None:
+        # "complete" with no intent is exactly the shape the JSON Schema cannot
+        # forbid, so this is the rejection a real repair has to work from.
+        service, gateway, _ = runtime(
+            response({"language": "ru", "semantic_status": "complete", "intents": []}),
+            response(valid_payload(), suffix=2),
+        )
+
+        outcome = service.understand(context(), "text")
+
+        self.assertIsInstance(outcome, UnderstandingSucceeded)
+        self.assertIsNone(gateway.calls[0].repair_feedback)
+        feedback = gateway.calls[1].repair_feedback
+        assert feedback is not None
+        self.assertIn("complete understanding must contain at least one intent", feedback)
+        self.assertEqual(gateway.calls[0].attempt_id, gateway.calls[1].repair_of_attempt_id)
+
+    def test_a_repair_never_repeats_the_rejected_output(self) -> None:
+        rejected = valid_payload()
+        rejected["semantic_status"] = "malformed"
+        rejected["intents"] = [
+            {
+                "intent_id": "payout_status",
+                "confidence": 0.9,
+                "explicit_action_requested": False,
+                "entities": [{"name": "payout.reference", "value": "SECRETMARKER"}],
+                "missing_fields": [],
+            }
+        ]
+        service, gateway, _ = runtime(
+            response(rejected),
+            response(valid_payload(), suffix=2),
+        )
+
+        service.understand(context(), "text")
+
+        feedback = gateway.calls[1].repair_feedback
+        assert feedback is not None
+        # The summary names the contract, not the output that broke it.
+        self.assertNotIn("SECRETMARKER", feedback)
+        self.assertIn("malformed", feedback)
+
+    def test_a_gateway_error_leaves_the_repair_nothing_to_report(self) -> None:
+        service, gateway, _ = runtime(
+            RuntimeError("provider unavailable"),
+            response(valid_payload(), suffix=2),
+        )
+
+        service.understand(context(), "text")
+
+        # Nothing was rejected - the call never produced output - so the second
+        # attempt is the same request, not a repair of a wrong answer.
+        self.assertIsNone(gateway.calls[1].repair_feedback)
+        self.assertEqual(gateway.calls[0].attempt_id, gateway.calls[1].repair_of_attempt_id)
+
     def test_two_malformed_outputs_return_typed_fail_closed_outcome(self) -> None:
         service, gateway, reservations = runtime(
             response({"not": "the schema"}),

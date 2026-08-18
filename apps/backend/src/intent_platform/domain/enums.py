@@ -9,6 +9,9 @@ class IntentId(StrEnum):
     DOCUMENT_STATUS = "document_status"
     TECHNICAL_ISSUE = "technical_issue"
     HUMAN_OPERATOR = "human_operator"
+    # The two intents below answer from the turn alone: neither reads
+    # authoritative data, and neither owns an action.
+    GREETING = "greeting"
     UNKNOWN = "unknown"
 
 

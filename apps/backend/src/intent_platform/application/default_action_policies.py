@@ -69,13 +69,19 @@ def action_scenario_ref(
     model_name: str = DEFAULT_MODEL_NAME,
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
 ) -> VersionedRef:
-    """Pin the acting scenario separately, so the read-only scenario stays read-only."""
+    """Pin the acting scenario separately, so the read-only scenario stays read-only.
+
+    The prompt is part of the material for the same reason it is in the
+    read-only scenario: a scenario reference must not survive a change to what
+    the scenario actually does.
+    """
 
     profile = model_profile_ref(model_name, max_output_tokens)
     return _ref(
         "scenario",
         "default-acting-support",
-        f"scenario:v1:acting:model-profile:{profile.fingerprint}",
+        f"scenario:v1:acting:model-profile:{profile.fingerprint}"
+        f":prompt:{DEFAULT_PROMPT_REF.fingerprint}",
     )
 
 

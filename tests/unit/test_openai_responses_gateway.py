@@ -121,6 +121,61 @@ class OpenAIResponsesGatewayTests(unittest.TestCase):
             format_payload["format"]["schema"],  # type: ignore[index]
         )
 
+    def test_a_repair_keeps_the_prompt_the_rejection_and_the_turn_apart(self) -> None:
+        provider_response = SimpleNamespace(
+            id="resp-2",
+            output_text='{"language":"ru","semantic_status":"incomplete","intents":[]}',
+            usage=SimpleNamespace(
+                input_tokens=10,
+                output_tokens=4,
+                total_tokens=14,
+                input_tokens_details=SimpleNamespace(cached_tokens=0),
+            ),
+        )
+        client = FakeClient(provider_response)
+        gateway = OpenAIResponsesGateway(client=client, configuration=configuration())
+        repair = invocation().model_copy(
+            update={
+                "attempt_number": 2,
+                "attempt_id": "attempt-2",
+                "repair_of_attempt_id": "attempt-1",
+                "repair_feedback": "semantic_status: rejected by the contract",
+            }
+        )
+
+        gateway.invoke(repair)
+
+        call = client.responses.calls[0]
+        # The pinned bundle is exactly what its fingerprint names; a repair may
+        # not widen it.
+        self.assertEqual(INSTRUCTIONS, call["instructions"])
+        self.assertEqual(
+            [
+                {"role": "system", "content": "semantic_status: rejected by the contract"},
+                {"role": "user", "content": repair.input_text},
+            ],
+            call["input"],
+        )
+
+    def test_a_first_attempt_sends_the_turn_and_nothing_else(self) -> None:
+        provider_response = SimpleNamespace(
+            id="resp-3",
+            output_text='{"language":"ru","semantic_status":"incomplete","intents":[]}',
+            usage=SimpleNamespace(
+                input_tokens=10,
+                output_tokens=4,
+                total_tokens=14,
+                input_tokens_details=SimpleNamespace(cached_tokens=0),
+            ),
+        )
+        client = FakeClient(provider_response)
+        gateway = OpenAIResponsesGateway(client=client, configuration=configuration())
+        first = invocation()
+
+        gateway.invoke(first)
+
+        self.assertEqual(first.input_text, client.responses.calls[0]["input"])
+
     def test_rejects_unpinned_request_before_provider_io(self) -> None:
         client = FakeClient(RuntimeError("must not be called"))
         gateway = OpenAIResponsesGateway(client=client, configuration=configuration())

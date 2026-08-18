@@ -165,6 +165,11 @@ _CODE_INTENT = {
 _TEXT = {
     "en": {
         "clarify": "Please clarify what you would like to know.",
+        "greeting": (
+            "Hello. I can check your payout status, your document statuses, "
+            "available promotions, and loyalty bonus eligibility. "
+            "What would you like to know?"
+        ),
         "technical": (
             "Thank you for reporting the technical issue. "
             "This case requires a support operator."
@@ -192,6 +197,11 @@ _TEXT = {
     },
     "pl": {
         "clarify": "Proszę doprecyzować, czego chcesz się dowiedzieć.",
+        "greeting": (
+            "Cześć. Mogę sprawdzić status wypłaty, statusy dokumentów, "
+            "dostępne promocje i uprawnienie do bonusu lojalnościowego. "
+            "Czego chcesz się dowiedzieć?"
+        ),
         "technical": (
             "Dziękujemy za zgłoszenie problemu technicznego. "
             "Ta sprawa wymaga operatora pomocy."
@@ -224,6 +234,11 @@ _TEXT = {
     },
     "de": {
         "clarify": "Bitte erläutere genauer, was du wissen möchtest.",
+        "greeting": (
+            "Hallo. Ich kann deinen Auszahlungsstatus, deine Dokumentstatus, "
+            "verfügbare Aktionen und die Berechtigung für den Treuebonus prüfen. "
+            "Was möchtest du wissen?"
+        ),
         "technical": (
             "Danke für den Hinweis auf das technische Problem. "
             "Dieser Fall benötigt einen Support-Mitarbeiter."
@@ -256,6 +271,11 @@ _TEXT = {
     },
     "ru": {
         "clarify": "Пожалуйста, уточните, что именно вы хотите узнать.",
+        "greeting": (
+            "Здравствуйте. Я могу проверить статус выплаты, статусы документов, "
+            "доступные акции и право на бонус за лояльность. "
+            "Что вас интересует?"
+        ),
         "technical": (
             "Спасибо, что сообщили о технической проблеме. "
             "Для этого обращения нужен оператор поддержки."
@@ -961,6 +981,17 @@ class DeterministicReadOnlyVerifier:
                 evidence_items=(),
                 text=_message(language, "clarify"),
                 missing_facts=missing,
+            )
+        if hypothesis.intent_id == IntentId.GREETING:
+            # A greeting is answered from the turn alone. It is APPROVED rather
+            # than NEEDS_CLARIFICATION because the aggregate lattice is
+            # conservative: a clarification here would drag a turn like
+            # "hello, can I get a bonus?" away from the answer it already earns.
+            return _VerifiedIntent(
+                VerificationDecision.APPROVED,
+                ("greeting.acknowledged",),
+                (),
+                _message(language, "greeting"),
             )
         if hypothesis.intent_id == IntentId.TECHNICAL_ISSUE:
             return _VerifiedIntent(

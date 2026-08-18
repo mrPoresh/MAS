@@ -53,6 +53,30 @@ def request(*, attempt_number: int = 1) -> StructuredModelRequest:
     )
 
 
+class RepairFeedbackContractTests(unittest.TestCase):
+    def test_feedback_belongs_only_to_a_repair(self) -> None:
+        # A first attempt has nothing to repair, so it can carry no rejection.
+        with self.assertRaises(ValidationError):
+            StructuredModelRequest.model_validate(
+                {**request().model_dump(), "repair_feedback": "rejected"},
+                strict=True,
+            )
+
+    def test_a_repair_may_carry_the_rejection_that_caused_it(self) -> None:
+        repair = StructuredModelRequest.model_validate(
+            {
+                **request(attempt_number=2).model_dump(),
+                "repair_feedback": "semantic_status: rejected by the contract",
+            },
+            strict=True,
+        )
+
+        self.assertEqual(
+            "semantic_status: rejected by the contract",
+            repair.repair_feedback,
+        )
+
+
 class StructuredGatewayContractTests(unittest.TestCase):
     def test_request_pins_exact_canonical_schema(self) -> None:
         invocation = request()

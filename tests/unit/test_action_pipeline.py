@@ -353,6 +353,21 @@ class ActionProposerTests(unittest.TestCase):
         self.assertEqual(ProposalDisposition.NO_ACTION, proposed.disposition)
         self.assertEqual("no_intent_owns_a_granted_action", proposed.reason_code)
 
+    def test_an_approved_greeting_proposes_nothing(self) -> None:
+        # A greeting is APPROVED so that it cannot drag the aggregate down, which
+        # puts it on the one path that reaches the proposer. It owns no action,
+        # and the verifier gives it no Evidence, so it stops here twice over.
+        item = _evidence(IntentId.GREETING)
+        verification = _verification(
+            (IntentId.GREETING, VerificationDecision.APPROVED),
+            evidence=(item,),
+        )
+
+        proposed = self.proposer.propose(self.context, verification, (item,), now=NOW)
+
+        self.assertEqual(ProposalDisposition.NO_ACTION, proposed.disposition)
+        self.assertEqual("no_intent_owns_a_granted_action", proposed.reason_code)
+
     def test_an_unapproved_verification_proposes_nothing(self) -> None:
         item = _evidence(IntentId.BONUS_REQUEST)
         verification = _verification(

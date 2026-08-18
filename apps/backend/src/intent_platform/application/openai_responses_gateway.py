@@ -121,7 +121,7 @@ class OpenAIResponsesGateway:
             response = self._client.responses.create(
                 model=self._configuration.model,
                 instructions=self._configuration.instructions,
-                input=request.input_text,
+                input=_input_payload(request),
                 text={
                     "format": {
                         "type": "json_schema",
@@ -186,6 +186,23 @@ class OpenAIResponsesGateway:
             raise ModelGatewayContractError(
                 "provider response usage violates the model gateway contract"
             ) from exc
+
+
+def _input_payload(request: StructuredModelRequest) -> str | list[dict[str, str]]:
+    """Keep three channels apart: pinned prompt, rejection notice, untrusted turn.
+
+    The pinned instructions stay exactly as their fingerprint names them, so a
+    repair never widens the prompt bundle behind the dependency lock. The
+    rejection notice is ours and must not read as something the user said, so it
+    travels as its own system message rather than appended to the turn.
+    """
+
+    if request.repair_feedback is None:
+        return request.input_text
+    return [
+        {"role": "system", "content": request.repair_feedback},
+        {"role": "user", "content": request.input_text},
+    ]
 
 
 def create_openai_responses_gateway(

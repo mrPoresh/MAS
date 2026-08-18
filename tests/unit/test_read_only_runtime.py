@@ -4,12 +4,14 @@ import json
 import unittest
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from unittest import mock
 
 from intent_platform.application.default_read_only_scenario import (
     DEFAULT_POLICY_REF,
     DEFAULT_VERIFIER_REF,
     DefaultScenarioRepository,
     default_dependency_lock,
+    default_scenario_ref,
     model_profile_ref,
 )
 from intent_platform.application.model_gateway import (
@@ -27,7 +29,7 @@ from intent_platform.application.read_only_runtime import (
 from intent_platform.application.read_only_verifier import DeterministicReadOnlyVerifier
 from intent_platform.application.read_planner import ReadPlanner, ScenarioResolver
 from intent_platform.application.understanding_runtime import UnderstandingRuntime
-from intent_platform.domain.base import fingerprint_text
+from intent_platform.domain.base import VersionedRef, fingerprint_text
 from intent_platform.domain.context import RunContext
 from intent_platform.domain.enums import VerificationDecision
 
@@ -88,6 +90,33 @@ def _response(*, human: bool) -> StructuredModelResponse:
     )
 
 
+def _intent_response(intent_id: str) -> StructuredModelResponse:
+    return StructuredModelResponse(
+        output_json=json.dumps(
+            {
+                "language": "ru",
+                "semantic_status": "complete",
+                "intents": [
+                    {
+                        "intent_id": intent_id,
+                        "confidence": 0.99,
+                        "explicit_action_requested": False,
+                        "entities": [],
+                        "missing_fields": [],
+                    }
+                ],
+            }
+        ),
+        usage=ModelUsageMetadata(
+            input_tokens=1,
+            output_tokens=1,
+            total_tokens=2,
+            latency_ms=1,
+            cost_microunits=0,
+        ),
+    )
+
+
 def _runtime(
     response: StructuredModelResponse,
     *,
@@ -133,6 +162,27 @@ class ReadOnlyRuntimeNoReadTests(unittest.TestCase):
         assert scenario is not None
         self.assertEqual(lock, scenario.dependency_lock)
 
+    def test_a_scenario_reference_does_not_survive_a_prompt_change(self) -> None:
+        # Otherwise a run pinned to this reference would resolve today to a
+        # scenario that behaves differently, which is the substitution the
+        # dependency lock exists to make impossible.
+        pinned = default_dependency_lock("configured-model")
+        other_prompt = VersionedRef(
+            kind="prompt",
+            definition_id="default-understanding",
+            version="1.0.0",
+            fingerprint=fingerprint_text("different instructions"),
+        )
+
+        with mock.patch(
+            "intent_platform.application.default_read_only_scenario.DEFAULT_PROMPT_REF",
+            other_prompt,
+        ):
+            rebuilt = default_scenario_ref("configured-model")
+
+        self.assertNotEqual(pinned.scenario, rebuilt)
+        self.assertEqual(pinned.scenario.definition_id, rebuilt.definition_id)
+
     def test_pure_handoff_skips_planner_and_executor(self) -> None:
         result = _runtime(_response(human=True)).run(_context(), "human please")
         self.assertEqual("completed", result.status)
@@ -151,6 +201,21 @@ class ReadOnlyRuntimeNoReadTests(unittest.TestCase):
             VerificationDecision.NEEDS_CLARIFICATION,
             result.outcome.response.aggregate_decision,
         )
+
+    def test_a_greeting_completes_with_an_answer_and_no_read(self) -> None:
+        # This whole turn used to end as failed_closed / malformed_output.
+        result = _runtime(_intent_response("greeting")).run(_context(), "Привет")
+
+        self.assertEqual("completed", result.status)
+        assert result.status == "completed"
+        self.assertIsNone(result.read_batch)
+        self.assertIsNone(result.read_execution)
+        self.assertEqual(
+            VerificationDecision.APPROVED,
+            result.outcome.response.aggregate_decision,
+        )
+        self.assertFalse(result.outcome.response.clarification_required)
+        self.assertIn("Здравствуйте", result.outcome.response.text)
 
     def test_trusted_source_language_mismatch_fails_before_reads(self) -> None:
         with self.assertRaises(ReadOnlyRuntimeError):
