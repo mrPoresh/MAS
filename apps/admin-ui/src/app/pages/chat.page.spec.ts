@@ -214,6 +214,29 @@ describe('ChatPage', () => {
     expect(page.turns()[0].turn.dead_lettered).toBe(true);
   });
 
+  it('flags a turn that no launch worker ever claimed', () => {
+    getConversation.mockReturnValueOnce(
+      of({
+        ...FOLDED,
+        turns: [{ ...FOLDED.turns[0], run_id: null }],
+        runs: [],
+      } satisfies AdminConversationDetail),
+    );
+    const page = ready();
+    page.draft = 'Привет';
+    page.send();
+
+    expect(page.waitingForLaunch()).toBe(true);
+  });
+
+  it('does not flag a turn that already has its run', () => {
+    const page = ready();
+    page.draft = 'Привет';
+    page.send();
+
+    expect(page.waitingForLaunch()).toBe(false);
+  });
+
   it('refuses a conversation that belongs to another tenant', () => {
     getConversation.mockReturnValueOnce(
       of({

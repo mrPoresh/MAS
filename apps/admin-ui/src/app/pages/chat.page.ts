@@ -256,6 +256,15 @@ interface TurnRow {
               </li>
             }
           </ul>
+          @if (waitingForLaunch()) {
+            <p class="hint">
+              A sealed turn waits here until the launch worker claims it. If it never moves, that
+              worker is not running: the action path is off unless
+              <code>MAS_WORKER_ACTION_PATH_ENABLED=true</code> is set and the worker was
+              restarted. Assembly and launch are separate ticks, so turns keep being sealed
+              either way.
+            </p>
+          }
         }
       </section>
     </div>
@@ -350,6 +359,11 @@ export class ChatPage {
       };
     });
   });
+
+  /** True while a sealed turn has neither a run nor a retirement. */
+  readonly waitingForLaunch = computed(() =>
+    this.turns().some((row) => row.run === null && !row.turn.dead_lettered),
+  );
 
   readonly turns = computed<readonly TurnRow[]>(() => {
     const loaded = this.detail();
