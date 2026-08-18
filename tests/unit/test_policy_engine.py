@@ -166,6 +166,33 @@ def _arguments(
     )
 
 
+def high_risk_catalog(tenant_id: str = TENANT) -> ActionPolicyCatalog:
+    """No published action is high risk today, so the approval path needs its own.
+
+    request_bonus only records that a subject is worth reviewing; the human gate
+    lives in the back office. The approval machinery still has to be exercised,
+    so these tests publish a deliberately high-risk variant of it.
+    """
+
+    default = default_action_policy_catalog(tenant_id)
+    return ActionPolicyCatalog(
+        policies=tuple(
+            ActionPolicy(
+                policy_ref=policy.policy_ref,
+                action=policy.action,
+                action_ref=policy.action_ref,
+                risk_level=RiskLevel.HIGH,
+                grants=policy.grants,
+                approval_roles=(PAYOUT_OWNER_ROLE,),
+                authorization_ttl_seconds=policy.authorization_ttl_seconds,
+            )
+            if policy.action == ActionName.REQUEST_BONUS
+            else policy
+            for policy in default.policies
+        )
+    )
+
+
 def _engine(
     *,
     catalog: ActionPolicyCatalog | None = None,
@@ -303,8 +330,18 @@ class ActionPolicyContractTests(unittest.TestCase):
         self.assertTrue(
             operator.grants_action(tenant_id=TENANT, intent_id=IntentId.HUMAN_OPERATOR)
         )
-        self.assertEqual(RiskLevel.HIGH, bonus.risk_level)
-        self.assertEqual((PAYOUT_OWNER_ROLE,), bonus.approval_roles)
+        # Recording that a subject is worth reviewing moves no value, so it needs
+        # no in-band approval; the back office owns the decision that follows.
+        self.assertEqual(RiskLevel.MEDIUM, bonus.risk_level)
+        self.assertEqual((), bonus.approval_roles)
+
+    def test_no_published_action_currently_requires_an_in_band_approval(self) -> None:
+        catalog = default_action_policy_catalog(TENANT)
+
+        self.assertTrue(
+            all(policy.risk_level != RiskLevel.HIGH for policy in catalog.policies)
+        )
+        self.assertTrue(all(not policy.approval_roles for policy in catalog.policies))
 
 
 class EmergencyDenyTests(unittest.TestCase):
@@ -597,7 +634,7 @@ class DenyByDefaultAuthorizationTests(unittest.TestCase):
         for action, intent, risk in (
             (ActionName.STORE_REPLY, IntentId.PAYOUT_STATUS, RiskLevel.LOW),
             (ActionName.MARK_OPERATOR_REQUIRED, IntentId.HUMAN_OPERATOR, RiskLevel.MEDIUM),
-            (ActionName.REQUEST_BONUS, IntentId.BONUS_REQUEST, RiskLevel.HIGH),
+            (ActionName.REQUEST_BONUS, IntentId.BONUS_REQUEST, RiskLevel.MEDIUM),
         ):
             with self.subTest(action=action):
                 record = self.authorize(
@@ -655,7 +692,7 @@ class HighRiskApprovalTests(unittest.TestCase):
             intent_id=IntentId.BONUS_REQUEST,
             risk_level=RiskLevel.HIGH,
         )
-        self.engine = _engine()
+        self.engine = _engine(catalog=high_risk_catalog())
 
     def authorize(
         self,

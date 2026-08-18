@@ -149,12 +149,18 @@ That switch lets the worker **change user roles and write conversation replies**
 unless an operator turns it on, and the process refuses to start without `MAS_OPENAI_API_KEY`
 because launching a run makes a model call.
 
-Two limits are worth knowing before enabling it:
+All three published actions execute. `request_bonus` awards nothing: it adds the `bonus_req` role,
+which records that the subject is worth reviewing, and the back office reacts to that role change on
+its own. A `bonus_blocked` role is refused at verification, so no action is even proposed, and the
+role grant is conditional inside MongoDB so a blocked or already-requested account is never mutated.
 
-- `request_bonus` is high risk, so it stops at `approval_required`; no approval surface exists yet,
-  which means it never executes. `mark_operator_required` and `store_reply` do execute.
-- There is no live emergency-deny source. The policy engine and the commit boundary both read the
-  same pinned epoch, so a future switch can only make the gate stricter, never looser.
+Because no published action moves value, none of them is high risk and none requires an in-band
+approval. `approval_roles`, `ApproverPrincipal`, and the pinned authenticator stay in the dependency
+lock as the vocabulary an approval must draw from once such an action is published.
+
+One limit is worth knowing: there is no live emergency-deny source. The policy engine and the commit
+boundary both read the same pinned epoch, so a future switch can only make the gate stricter, never
+looser.
 
 ### Run the Angular admin panel
 

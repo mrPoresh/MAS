@@ -70,9 +70,11 @@ from intent_platform.domain.invariants import (
     assert_authorization_allows,
     assert_command_chain,
 )
+from intent_platform.domain.policies import ActionPolicyCatalog
 from pydantic import ValidationError
 
 from tests.unit.factories import NOW
+from tests.unit.test_policy_engine import high_risk_catalog
 
 TENANT = "tenant-a"
 SUBJECT = "user-1"
@@ -267,12 +269,14 @@ def _pipeline(
     outbox: _Outbox,
     activation: ActivationState | None = None,
     emergency: StaticEmergencyDeny | None = None,
+    catalog: ActionPolicyCatalog | None = None,
 ) -> ActionPipeline:
+    policies = catalog if catalog is not None else default_action_policy_catalog(TENANT)
     return ActionPipeline(
-        proposer=ActionProposer(catalog=default_action_policy_catalog(TENANT)),
+        proposer=ActionProposer(catalog=policies),
         engine=DenyByDefaultPolicyEngine(
             deny_by_default_ref=DENY_BY_DEFAULT_POLICY_REF,
-            catalog=default_action_policy_catalog(TENANT),
+            catalog=policies,
             emergency=emergency if emergency is not None else StaticEmergencyDeny(),
         ),
         gate=ActionCommitGate(
@@ -296,7 +300,7 @@ class ActionProposerTests(unittest.TestCase):
         assert proposed.proposal is not None and proposed.verification is not None
         self.assertEqual(ActionName.REQUEST_BONUS, proposed.proposal.action)
         self.assertEqual(REQUEST_BONUS_ACTION_REF, proposed.proposal.action_ref)
-        self.assertEqual(RiskLevel.HIGH, proposed.proposal.risk_level)
+        self.assertEqual(RiskLevel.MEDIUM, proposed.proposal.risk_level)
         self.assertEqual(
             RequestBonusArgs(tenant_id=TENANT, subject_id=SUBJECT),
             proposed.proposal.arguments,
@@ -483,9 +487,25 @@ class ActionPipelineTests(unittest.TestCase):
             NOW,
         )
 
+    def test_recording_a_bonus_review_needs_no_in_band_approval(self) -> None:
+        verification, evidence = _bonus_case()
+
+        outcome = _pipeline(outbox=self.outbox).run(
+            self.context,
+            verification,
+            evidence,
+            active_run=_active_run(),
+            now=NOW,
+        )
+
+        self.assertEqual(ActionPipelineDisposition.ENQUEUED, outcome.disposition)
+        assert outcome.command is not None
+        self.assertEqual(ActionName.REQUEST_BONUS, outcome.command.action)
+        self.assertEqual(1, len(self.outbox.commands))
+
     def test_a_high_risk_action_stops_at_approval_required(self) -> None:
         verification, evidence = _bonus_case()
-        pipeline = _pipeline(outbox=self.outbox)
+        pipeline = _pipeline(outbox=self.outbox, catalog=high_risk_catalog(TENANT))
 
         outcome = pipeline.run(
             self.context,
@@ -504,7 +524,7 @@ class ActionPipelineTests(unittest.TestCase):
 
     def test_a_high_risk_action_reaches_the_outbox_once_approved(self) -> None:
         verification, evidence = _bonus_case()
-        pipeline = _pipeline(outbox=self.outbox)
+        pipeline = _pipeline(outbox=self.outbox, catalog=high_risk_catalog(TENANT))
         principal = _principal()
 
         provisional = pipeline.run(
@@ -645,7 +665,7 @@ class RunFenceTests(unittest.TestCase):
     def test_a_high_risk_run_waits_for_approval_on_its_fence(self) -> None:
         verification, evidence = _bonus_case()
 
-        outcome = _pipeline(outbox=self.outbox).run(
+        outcome = _pipeline(outbox=self.outbox, catalog=high_risk_catalog(TENANT)).run(
             self.context,
             verification,
             evidence,

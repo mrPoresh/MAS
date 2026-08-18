@@ -51,6 +51,9 @@ OPERATOR_AUTHENTICATOR_REF = _ref(
     "authenticator", "operator-console", "operator-console-session:v1"
 )
 
+# No published action is high risk today, so no policy requires this role. The
+# lock still pins it and its authenticator, because that is the vocabulary an
+# approval must draw from the moment an action that moves value is published.
 PAYOUT_OWNER_ROLE = "payout_owner"
 
 _ACTION_REFS = {
@@ -81,18 +84,21 @@ def default_action_policy_catalog(tenant_id: str) -> ActionPolicyCatalog:
 
     return ActionPolicyCatalog(
         policies=(
+            # request_bonus does not award anything. It records that the subject
+            # asked and is worth reviewing, which is the signal the back office
+            # reacts to on its own. The human gate lives there, not in-band, so a
+            # second in-band approval would only make the flow unreachable.
             ActionPolicy(
                 policy_ref=REQUEST_BONUS_POLICY_REF,
                 action=ActionName.REQUEST_BONUS,
                 action_ref=REQUEST_BONUS_ACTION_REF,
-                risk_level=RiskLevel.HIGH,
+                risk_level=RiskLevel.MEDIUM,
                 grants=(
                     ActionGrant(
                         tenant_id=tenant_id,
                         intent_ids=(IntentId.BONUS_REQUEST,),
                     ),
                 ),
-                approval_roles=(PAYOUT_OWNER_ROLE,),
                 authorization_ttl_seconds=120,
             ),
             ActionPolicy(
