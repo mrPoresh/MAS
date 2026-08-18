@@ -3,8 +3,11 @@ import { inject, Injectable } from '@angular/core';
 import { Observable } from 'rxjs';
 
 import {
+  AdminConversationDetail,
+  AdminConversationPage,
   AdminPromotion,
   AdminPromotionPage,
+  AdminRunInspection,
   AdminUser,
   AdminUserPage,
   CreateAdminPromotionRequest,
@@ -72,6 +75,32 @@ export class AdminApiService {
     return this.http.post<AdminPromotion>(
       `${this.baseUrl}/v1/admin/promotions/${encodeURIComponent(promotionId)}/enabled`,
       payload,
+    );
+  }
+
+  listConversations(
+    afterConversationId: string | null,
+    limit = 25,
+  ): Observable<AdminConversationPage> {
+    let params = new HttpParams().set('limit', limit);
+    if (afterConversationId) {
+      params = params.set('after_conversation_id', afterConversationId);
+    }
+    return this.http.get<AdminConversationPage>(
+      `${this.baseUrl}/v1/admin/conversations`,
+      { params },
+    );
+  }
+
+  getConversation(conversationId: string): Observable<AdminConversationDetail> {
+    return this.http.get<AdminConversationDetail>(
+      `${this.baseUrl}/v1/admin/conversations/${encodeURIComponent(conversationId)}`,
+    );
+  }
+
+  getRun(runId: string): Observable<AdminRunInspection> {
+    return this.http.get<AdminRunInspection>(
+      `${this.baseUrl}/v1/admin/runs/${encodeURIComponent(runId)}`,
     );
   }
 

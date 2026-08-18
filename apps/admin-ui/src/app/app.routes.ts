@@ -21,6 +21,18 @@ export const routes: Routes = [
       import('./pages/catalogs.page').then((module) => module.CatalogsPage),
   },
   {
+    path: 'conversations',
+    title: 'Conversations · Intent Platform Lab',
+    loadComponent: () =>
+      import('./pages/conversations.page').then((module) => module.ConversationsPage),
+  },
+  {
+    path: 'runs/:runId',
+    title: 'Run inspector · Intent Platform Lab',
+    loadComponent: () =>
+      import('./pages/run-inspector.page').then((module) => module.RunInspectorPage),
+  },
+  {
     path: 'simulator',
     title: 'Simulator · Intent Platform Lab',
     loadComponent: () =>

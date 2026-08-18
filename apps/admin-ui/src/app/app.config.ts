@@ -3,7 +3,7 @@ import {
   ApplicationConfig,
   provideBrowserGlobalErrorListeners,
 } from '@angular/core';
-import { provideRouter } from '@angular/router';
+import { provideRouter, withComponentInputBinding } from '@angular/router';
 
 import { routes } from './app.routes';
 import { adminContextInterceptor } from './core/admin-context.interceptor';
@@ -14,7 +14,8 @@ export function createAppConfig(runtimeConfig: RuntimeConfig): ApplicationConfig
     providers: [
       provideBrowserGlobalErrorListeners(),
       { provide: RUNTIME_CONFIG, useValue: runtimeConfig },
-      provideRouter(routes),
+      // The run inspector reads its run id as a signal input.
+      provideRouter(routes, withComponentInputBinding()),
       provideHttpClient(withInterceptors([adminContextInterceptor])),
     ],
   };

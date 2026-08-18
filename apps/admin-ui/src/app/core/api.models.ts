@@ -82,6 +82,172 @@ export interface SetAdminPromotionEnabledRequest {
   readonly enabled: boolean;
 }
 
+export interface AdminConversationSummary {
+  readonly tenant_id: string;
+  readonly conversation_id: string;
+  readonly user_id: string;
+  readonly preferred_language: string;
+  readonly revision: number;
+  readonly last_message_sequence: number;
+  readonly requires_operator: boolean;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface AdminConversationPage {
+  readonly tenant_id: string;
+  readonly items: readonly AdminConversationSummary[];
+  readonly next_after_conversation_id: string | null;
+}
+
+export interface AdminConversationMessage {
+  readonly message_id: string;
+  readonly sequence: number;
+  readonly direction: 'inbound' | 'outbound' | 'system';
+  readonly text: string;
+  readonly language: string;
+  readonly created_at: string;
+}
+
+export type AdminRunAction =
+  | 'no_action'
+  | 'denied'
+  | 'approval_required'
+  | 'commit_refused'
+  | 'enqueued';
+
+export interface AdminRunSummary {
+  readonly run_id: string;
+  readonly turn_id: string;
+  readonly status: string;
+  readonly reason_code: string;
+  readonly action: AdminRunAction | null;
+  readonly created_at: string;
+}
+
+export interface AdminConversationDetail {
+  readonly conversation: AdminConversationSummary;
+  readonly messages: readonly AdminConversationMessage[];
+  readonly runs: readonly AdminRunSummary[];
+}
+
+export interface AdminRunUsage {
+  readonly input_tokens: number;
+  readonly output_tokens: number;
+  readonly total_tokens: number;
+  readonly latency_ms: number;
+  readonly cost_microunits: number;
+}
+
+export interface AdminUnderstoodIntent {
+  readonly intent_id: string;
+  readonly confidence: number;
+  readonly explicit_action_requested: boolean;
+  readonly missing_fields: readonly string[];
+}
+
+export interface AdminUnderstandingAudit {
+  readonly outcome: 'succeeded' | 'failed_closed';
+  readonly language: string | null;
+  readonly semantic_status: string | null;
+  readonly intents: readonly AdminUnderstoodIntent[];
+  readonly model_calls_used: number;
+  readonly usage: AdminRunUsage;
+  readonly failure_reason: string | null;
+}
+
+export interface AdminReadCallAudit {
+  readonly call_id: string;
+  readonly intent_id: string;
+  readonly tool_ref: VersionedReference;
+  readonly status: string;
+  readonly error_code: string | null;
+  readonly evidence_ids: readonly string[];
+  readonly duration_ms: number;
+}
+
+export interface AdminEvidenceAudit {
+  readonly evidence_id: string;
+  readonly intent_id: string;
+  readonly source_ref: VersionedReference;
+  readonly classification: string;
+  readonly resource_id: string;
+  readonly source_revision: number;
+  readonly fact_count: number;
+}
+
+export interface AdminIntentVerificationAudit {
+  readonly intent_id: string;
+  readonly decision: string;
+  readonly reason_codes: readonly string[];
+  readonly evidence_ids: readonly string[];
+  readonly action_allowed: boolean;
+}
+
+export interface AdminVerificationAudit {
+  readonly verifier_ref: VersionedReference;
+  readonly aggregate_decision: string;
+  readonly intent_results: readonly AdminIntentVerificationAudit[];
+}
+
+export interface AdminAuthorizationAudit {
+  readonly proposal_id: string;
+  readonly intent_id: string;
+  readonly action: string;
+  readonly risk_level: string;
+  readonly decision: string;
+  readonly reason_codes: readonly string[];
+  readonly policy_refs: readonly VersionedReference[];
+  readonly emergency_deny_epoch: number;
+  readonly command_id: string | null;
+}
+
+export interface AdminRunAudit {
+  readonly disposition: AdminRunAction | null;
+  readonly reason_code: string;
+  readonly raw_input: string;
+  readonly understanding: AdminUnderstandingAudit;
+  readonly reads: readonly AdminReadCallAudit[];
+  readonly evidence: readonly AdminEvidenceAudit[];
+  readonly verification: AdminVerificationAudit | null;
+  readonly authorization: AdminAuthorizationAudit | null;
+  readonly response_text: string | null;
+}
+
+export interface AdminCommandSummary {
+  readonly command_id: string;
+  readonly action: string;
+  readonly status: string;
+  readonly attempt_count: number;
+  readonly idempotency_key: string;
+  readonly last_reason_code: string | null;
+}
+
+export interface AdminReceiptSummary {
+  readonly receipt_id: string;
+  readonly command_id: string;
+  readonly status: string;
+  readonly result_code: string;
+  readonly reconciliation_required: boolean;
+  readonly before_subject_revision: number;
+  readonly after_subject_revision: number;
+  readonly before_conversation_revision: number;
+  readonly after_conversation_revision: number;
+}
+
+export interface AdminRunInspection {
+  readonly tenant_id: string;
+  readonly run_id: string;
+  readonly conversation_id: string;
+  readonly turn_id: string;
+  readonly status: string;
+  readonly reason_code: string;
+  readonly created_at: string;
+  readonly audit: AdminRunAudit | null;
+  readonly commands: readonly AdminCommandSummary[];
+  readonly receipts: readonly AdminReceiptSummary[];
+}
+
 export type SimulatorMessageRole = 'user' | 'assistant';
 
 export interface SimulatorHistoryMessage {

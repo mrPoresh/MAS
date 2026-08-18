@@ -30,8 +30,11 @@ import { RUNTIME_CONFIG } from './core/runtime-config';
           <a routerLink="/catalogs" routerLinkActive="active">
             <span aria-hidden="true">03</span> Catalogs
           </a>
+          <a routerLink="/conversations" routerLinkActive="active">
+            <span aria-hidden="true">04</span> Conversations
+          </a>
           <a routerLink="/simulator" routerLinkActive="active">
-            <span aria-hidden="true">04</span> Simulator
+            <span aria-hidden="true">05</span> Simulator
           </a>
         </nav>
 
@@ -190,7 +193,7 @@ import { RUNTIME_CONFIG } from './core/runtime-config';
       .shell { grid-template-columns: 1fr; }
       .sidebar { position: static; min-height: auto; height: auto; }
       .brand { padding-bottom: 18px; }
-      nav { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+      nav { grid-template-columns: repeat(5, minmax(0, 1fr)); }
       nav a { display: grid; justify-items: center; gap: 5px; text-align: center; }
       .tenant-switcher { margin-top: 18px; }
       .session-state { display: none; }
