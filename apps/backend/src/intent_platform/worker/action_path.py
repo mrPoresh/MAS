@@ -236,7 +236,7 @@ def build_run_launch_worker(
         worker_id=worker_id,
         language=language,
         lease_duration=lease_duration,
-        retry_delay=retry_delay,
+        base_retry_delay=retry_delay,
     )
 
 

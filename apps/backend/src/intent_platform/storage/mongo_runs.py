@@ -57,6 +57,10 @@ class MongoSealedTurnRepository:
     all, so "never launched and not currently leased" is expressed as the
     absence of those fields rather than as a status value. That keeps the
     assembly write path untouched: it does not need to know a launcher exists.
+
+    A dead-lettered turn is the one exception that needs a mark of its own:
+    "never launched" stays true of it forever, so only an explicit stamp can
+    keep the claim from picking it up again.
     """
 
     def __init__(self, database: _Database, *, tenant_id: str) -> None:
@@ -83,6 +87,7 @@ class MongoSealedTurnRepository:
             {
                 "tenant_id": self._tenant_id,
                 "run_id": None,
+                "dead_lettered_at": None,
                 "$and": [
                     {
                         "$or": [
@@ -205,6 +210,47 @@ class MongoSealedTurnRepository:
             {
                 "$set": {
                     "available_at": next_available,
+                    "last_reason_code": _require_reason_code(reason_code),
+                    "lease_owner": None,
+                    "lease_until": None,
+                },
+            },
+            return_document=True,
+        )
+        if document is None:
+            raise SealedTurnLeaseConflict(self._tenant_id, safe_turn_id)
+        return self._decode_sealed_turn(document)
+
+    def dead_letter(
+        self,
+        *,
+        turn_id: object,
+        worker_id: object,
+        now: datetime,
+        reason_code: str,
+    ) -> SealedTurnRecord:
+        """Retire a turn that has spent its launch budget without producing a run.
+
+        The lease fence is the same one release_for_retry uses: only the worker
+        that currently holds the turn may retire it, so a worker whose lease has
+        already expired cannot overrule the one that took over.
+        """
+
+        safe_turn_id = require_opaque_lookup_id(turn_id, field_name="turn_id")
+        safe_worker_id = require_opaque_lookup_id(worker_id, field_name="worker_id")
+        observed_at = _require_aware_datetime(now, field_name="now")
+        document = self._database[_SNAPSHOTS].find_one_and_update(
+            tenant_filter(
+                self._tenant_id,
+                {
+                    "turn_id": safe_turn_id,
+                    "lease_owner": safe_worker_id,
+                    "lease_until": {"$gt": observed_at},
+                },
+            ),
+            {
+                "$set": {
+                    "dead_lettered_at": observed_at,
                     "last_reason_code": _require_reason_code(reason_code),
                     "lease_owner": None,
                     "lease_until": None,

@@ -161,8 +161,16 @@
       "options": { "name": "ix_turn_snapshots_tenant_conversation_closed" }
     },
     {
-      "key": { "tenant_id": 1, "run_id": 1, "available_at": 1, "lease_until": 1 },
-      "options": { "name": "ix_turn_snapshots_tenant_launch_lease" }
+      "key": {
+        "tenant_id": 1,
+        "run_id": 1,
+        "dead_lettered_at": 1,
+        "available_at": 1,
+        "lease_until": 1
+      },
+      "options": {
+        "name": "ix_turn_snapshots_tenant_launch_queue"
+      }
     }
   ],
   "payouts": [

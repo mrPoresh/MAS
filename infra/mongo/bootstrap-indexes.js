@@ -8,6 +8,13 @@ if (!/^[A-Za-z0-9_-]+$/.test(databaseName)) {
   throw new Error(`Unsafe MAS_MONGO_DATABASE value '${databaseName}'.`);
 }
 
+// Indexes whose key changed after they had already been deployed. createIndex
+// refuses to redefine a name with a different key, so the superseded definition
+// is dropped first. A fresh deployment simply has nothing to drop.
+const supersededIndexes = {
+  turn_snapshots: ["ix_turn_snapshots_tenant_launch_lease"],
+};
+
 const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
 const targetDatabase = db.getSiblingDB(databaseName);
 
@@ -23,6 +30,13 @@ for (const [collectionName, indexSpecs] of Object.entries(manifest)) {
   }
 
   const collection = targetDatabase.getCollection(collectionName);
+  for (const staleName of supersededIndexes[collectionName] || []) {
+    if (collection.getIndexes().some((index) => index.name === staleName)) {
+      collection.dropIndex(staleName);
+      print(`Dropped superseded index '${collectionName}.${staleName}'.`);
+    }
+  }
+
   for (const spec of indexSpecs) {
     const createdName = collection.createIndex(spec.key, spec.options);
     if (createdName !== spec.options.name) {

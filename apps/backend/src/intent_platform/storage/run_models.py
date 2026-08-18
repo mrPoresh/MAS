@@ -35,6 +35,7 @@ class SealedTurnRecord(ContractModel):
     available_at: UtcDateTime | None = None
     lease_owner: OpaqueId | None = None
     lease_until: UtcDateTime | None = None
+    dead_lettered_at: UtcDateTime | None = None
     last_reason_code: ReasonCode | None = None
 
     @model_validator(mode="after")
@@ -51,6 +52,12 @@ class SealedTurnRecord(ContractModel):
             raise ValueError("a leased sealed turn must record its attempt")
         if self.run_id is not None and self.lease_owner is not None:
             raise ValueError("a launched sealed turn cannot retain a lease")
+        if self.dead_lettered_at is not None and (
+            self.lease_owner is not None or self.run_id is not None
+        ):
+            # Dead lettering is terminal and only ever reached from the retry
+            # path, so the turn has neither a live lease nor a launched run.
+            raise ValueError("a dead-lettered sealed turn holds no lease and no run")
         return self
 
 

@@ -58,6 +58,7 @@ class _Sealed:
         available_at: datetime = NOW,
         lease_owner: str | None = "worker-1",
         lease_until: datetime | None = None,
+        dead_lettered_at: datetime | None = None,
     ) -> None:
         self.tenant_id = snapshot.tenant_id
         self.conversation_id = snapshot.conversation_id
@@ -65,6 +66,7 @@ class _Sealed:
         self.snapshot = snapshot
         self.attempt_count = attempt_count
         self.available_at = available_at
+        self.dead_lettered_at = dead_lettered_at
         self.lease_owner = lease_owner
         self.lease_until = lease_until if lease_until is not None else NOW + LEASE
 
@@ -76,6 +78,7 @@ class _Repository:
         self.runs: list[tuple[RunContext, ActiveRunFence, str]] = []
         self.audits: list[RunAudit | None] = []
         self.releases: list[str] = []
+        self.dead_letters: list[str] = []
 
     def claim_sealed_turn(
         self,
@@ -118,6 +121,19 @@ class _Repository:
     ) -> _Sealed:
         self.releases.append(reason_code)
         sealed = _Sealed(_snapshot(), available_at=available_at)
+        sealed.lease_owner = None
+        return sealed
+
+    def dead_letter(
+        self,
+        *,
+        turn_id: object,
+        worker_id: object,
+        now: datetime,
+        reason_code: str,
+    ) -> _Sealed:
+        self.dead_letters.append(reason_code)
+        sealed = _Sealed(_snapshot(), dead_lettered_at=now)
         sealed.lease_owner = None
         return sealed
 
@@ -176,6 +192,31 @@ def _worker(
         worker_id=worker_id,
         language="ru",
         lease_duration=LEASE,
+    )
+
+
+class _ForeignSubjects:
+    """A subject from another tenant makes the launcher refuse the sealed turn."""
+
+    def subject_for(self, *, tenant_id: str, conversation_id: str) -> RunSubject:
+        return RunSubject(tenant_id="tenant-b", subject_id="user-1", revision=7)
+
+
+def _failing_worker(
+    repository: _Repository,
+    *,
+    pipeline: ActionPipeline | None = None,
+    **kwargs: object,
+) -> RunLaunchWorker:
+    return RunLaunchWorker(
+        repository,
+        launcher=_launcher(_ScriptedRevisions(2)),
+        subjects=_ForeignSubjects(),
+        pipeline=pipeline,
+        worker_id="worker-1",
+        language="ru",
+        lease_duration=LEASE,
+        **kwargs,  # type: ignore[arg-type]
     )
 
 
@@ -264,25 +305,8 @@ class RunLaunchWorkerTests(unittest.TestCase):
         self.assertEqual([CONVERSATION], subjects.calls)
 
     def test_a_launch_failure_is_released_for_retry(self) -> None:
-        # A subject from another tenant makes the launcher refuse the sealed turn.
-        class _ForeignSubjects:
-            def subject_for(self, *, tenant_id: str, conversation_id: str) -> RunSubject:
-                return RunSubject(
-                    tenant_id="tenant-b",
-                    subject_id="user-1",
-                    revision=7,
-                )
-
         repository = _Repository(_Sealed(_snapshot()))
-        worker = RunLaunchWorker(
-            repository,
-            launcher=_launcher(_ScriptedRevisions(2)),
-            subjects=_ForeignSubjects(),
-            worker_id="worker-1",
-            language="ru",
-            lease_duration=LEASE,
-            retry_delay=timedelta(seconds=5),
-        )
+        worker = _failing_worker(repository, base_retry_delay=timedelta(seconds=5))
 
         outcome = worker.process_once(NOW)
 
@@ -291,6 +315,94 @@ class RunLaunchWorkerTests(unittest.TestCase):
         self.assertEqual(NOW + timedelta(seconds=5), outcome.retry_at)
         self.assertEqual(["run_launch_error"], repository.releases)
         self.assertEqual(0, len(repository.runs))
+
+
+class RunLaunchRetryBudgetTests(unittest.TestCase):
+    """A turn the launcher can never run must leave the queue instead of circling it."""
+
+    def test_each_attempt_waits_longer_than_the_last(self) -> None:
+        for attempt_count, expected in ((1, 5), (2, 10), (3, 20), (4, 40)):
+            with self.subTest(attempt_count=attempt_count):
+                repository = _Repository(
+                    _Sealed(_snapshot(), attempt_count=attempt_count)
+                )
+
+                outcome = _failing_worker(repository).process_once(NOW)
+
+                self.assertEqual(
+                    RunLaunchTickDisposition.RETRY_SCHEDULED,
+                    outcome.disposition,
+                )
+                self.assertEqual(NOW + timedelta(seconds=expected), outcome.retry_at)
+
+    def test_the_wait_never_exceeds_its_ceiling(self) -> None:
+        repository = _Repository(_Sealed(_snapshot(), attempt_count=4))
+
+        outcome = _failing_worker(
+            repository,
+            max_retry_delay=timedelta(seconds=12),
+            max_attempts=99,
+        ).process_once(NOW)
+
+        self.assertEqual(NOW + timedelta(seconds=12), outcome.retry_at)
+
+    def test_a_turn_that_spends_its_budget_is_dead_lettered(self) -> None:
+        repository = _Repository(_Sealed(_snapshot(), attempt_count=5))
+
+        outcome = _failing_worker(repository, max_attempts=5).process_once(NOW)
+
+        self.assertEqual(RunLaunchTickDisposition.DEAD_LETTERED, outcome.disposition)
+        self.assertEqual("launch_budget_exhausted", outcome.reason_code)
+        self.assertEqual(5, outcome.attempt_count)
+        self.assertEqual(["launch_budget_exhausted"], repository.dead_letters)
+        # Retiring the turn replaces the retry; it does not follow one.
+        self.assertEqual([], repository.releases)
+
+    def test_a_dead_lettered_turn_produces_neither_a_run_nor_an_action(self) -> None:
+        repository = _Repository(_Sealed(_snapshot(), attempt_count=5))
+        outbox = _Outbox()
+
+        outcome = _failing_worker(
+            repository,
+            max_attempts=5,
+            pipeline=_pipeline(outbox),
+        ).process_once(NOW)
+
+        self.assertIsNone(outcome.run_id)
+        self.assertIsNone(outcome.action)
+        self.assertEqual(0, len(repository.runs))
+        self.assertEqual(0, len(outbox.commands))
+
+    def test_the_last_attempt_is_still_attempted(self) -> None:
+        # A budget of five means five real launches, not four and a retirement.
+        repository = _Repository(_Sealed(_snapshot(), attempt_count=5))
+
+        outcome = _worker(repository).process_once(NOW)
+
+        self.assertEqual(RunLaunchTickDisposition.RUN_COMPLETED, outcome.disposition)
+        self.assertEqual([], repository.dead_letters)
+
+    def test_a_turn_already_dead_lettered_is_refused(self) -> None:
+        sealed = _Sealed(_snapshot(), dead_lettered_at=NOW - timedelta(seconds=1))
+
+        class _RetiredTurn(_Repository):
+            def claim_sealed_turn(self, **kwargs: object) -> _Sealed:
+                sealed.lease_owner = "worker-1"
+                sealed.lease_until = NOW + LEASE
+                return sealed
+
+        with self.assertRaises(RunLaunchWorkerContractError):
+            _worker(_RetiredTurn(sealed)).process_once(NOW)
+
+    def test_a_retirement_the_store_did_not_apply_is_refused(self) -> None:
+        class _UnappliedDeadLetter(_Repository):
+            def dead_letter(self, **kwargs: object) -> _Sealed:
+                return _Sealed(_snapshot())
+
+        repository = _UnappliedDeadLetter(_Sealed(_snapshot(), attempt_count=5))
+
+        with self.assertRaises(RunLaunchWorkerContractError):
+            _failing_worker(repository, max_attempts=5).process_once(NOW)
 
 
 class RunAuditTests(unittest.TestCase):
@@ -396,7 +508,9 @@ class RunLaunchContractTests(unittest.TestCase):
     def test_worker_configuration_is_validated(self) -> None:
         for kwargs in (
             {"lease_duration": timedelta(0)},
-            {"retry_delay": timedelta(seconds=-1)},
+            {"base_retry_delay": timedelta(seconds=-1)},
+            {"max_retry_delay": timedelta(seconds=1), "base_retry_delay": timedelta(seconds=5)},
+            {"max_attempts": 0},
         ):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 RunLaunchWorker(
@@ -405,7 +519,7 @@ class RunLaunchContractTests(unittest.TestCase):
                     subjects=_Subjects(),
                     worker_id="worker-1",
                     language="ru",
-                    **kwargs,  # type: ignore[arg-type]
+                    **kwargs,
                 )
 
     def test_an_idle_tick_cannot_identify_work(self) -> None:

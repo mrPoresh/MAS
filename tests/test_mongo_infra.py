@@ -100,16 +100,42 @@ class MongoInfrastructureTests(unittest.TestCase):
             spec["options"]["name"]: spec for spec in self.manifest["turn_snapshots"]
         }
         runs = {spec["options"]["name"]: spec for spec in self.manifest["runs"]}
+        # A dead-lettered turn stays "never launched" forever, so it sits at the
+        # front of the due range. Indexing the stamp keeps the claim from walking
+        # past every retired turn on its way to the next real one.
         self.assertEqual(
-            {"tenant_id": 1, "run_id": 1, "available_at": 1, "lease_until": 1},
-            snapshots["ix_turn_snapshots_tenant_launch_lease"]["key"],
+            {
+                "tenant_id": 1,
+                "run_id": 1,
+                "dead_lettered_at": 1,
+                "available_at": 1,
+                "lease_until": 1,
+            },
+            snapshots["ix_turn_snapshots_tenant_launch_queue"]["key"],
         )
+        self.assertNotIn("ix_turn_snapshots_tenant_launch_lease", snapshots)
         # One run per sealed turn is what stops a redelivered turn from forking.
         self.assertTrue(runs["uq_runs_tenant_turn_id"]["options"]["unique"])
         self.assertEqual(
             {"tenant_id": 1, "turn_id": 1},
             runs["uq_runs_tenant_turn_id"]["key"],
         )
+
+    def test_bootstrap_retires_indexes_whose_key_changed(self) -> None:
+        bootstrap = (ROOT / "infra" / "mongo" / "bootstrap-indexes.js").read_text(
+            encoding="utf-8"
+        )
+        declared = {
+            spec["options"]["name"]
+            for specs in self.manifest.values()
+            for spec in specs
+        }
+        # createIndex refuses to redefine a name, so a renamed index has to be
+        # dropped first - and the name it is dropped under must be gone from the
+        # manifest, or bootstrap would drop what it just created.
+        self.assertIn("ix_turn_snapshots_tenant_launch_lease", bootstrap)
+        self.assertIn("dropIndex", bootstrap)
+        self.assertNotIn("ix_turn_snapshots_tenant_launch_lease", declared)
 
     def test_unique_indexes_are_tenant_scoped(self) -> None:
         for collection, specs in self.manifest.items():

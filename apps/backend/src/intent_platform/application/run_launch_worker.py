@@ -70,6 +70,9 @@ class SealedTurnView(Protocol):
     def available_at(self) -> datetime | None: ...
 
     @property
+    def dead_lettered_at(self) -> datetime | None: ...
+
+    @property
     def lease_owner(self) -> str | None: ...
 
     @property
@@ -114,12 +117,22 @@ class SealedTurnRepository(Protocol):
         reason_code: str,
     ) -> SealedTurnView: ...
 
+    def dead_letter(
+        self,
+        *,
+        turn_id: object,
+        worker_id: object,
+        now: datetime,
+        reason_code: str,
+    ) -> SealedTurnView: ...
+
 
 class RunLaunchTickDisposition(StrEnum):
     IDLE = "idle"
     RUN_COMPLETED = "run_completed"
     RUN_SUPERSEDED = "run_superseded"
     RETRY_SCHEDULED = "retry_scheduled"
+    DEAD_LETTERED = "dead_lettered"
 
 
 class RunLaunchTickOutcome(ContractModel):
@@ -160,6 +173,10 @@ class RunLaunchTickOutcome(ContractModel):
             return self
         if self.retry_at is not None:
             raise ValueError("only a retry carries a retry time")
+        if self.disposition == RunLaunchTickDisposition.DEAD_LETTERED:
+            if self.run_id is not None or self.action is not None:
+                raise ValueError("a dead-lettered turn never launched a run")
+            return self
         if self.run_id is None:
             raise ValueError("a launched run must identify itself")
         if self.disposition == RunLaunchTickDisposition.RUN_SUPERSEDED and self.action is not None:
@@ -175,6 +192,13 @@ class RunLaunchWorker:
     sealed but never launched, resolves its subject, runs the read-only core, and
     then drives the action path. A superseded run stops before the action path
     entirely, so a late fragment can never produce an action or a reply.
+
+    Retries are bounded. A turn the launcher cannot turn into a run - a poison
+    snapshot, a subject that never resolves, a provider that keeps refusing -
+    would otherwise be reclaimed forever, holding a worker slot and spending a
+    model budget on every pass. After max_attempts claims the turn is dead
+    lettered: it leaves the queue permanently, keeping the reason that put it
+    there, and produces neither a run nor a reply.
     """
 
     def __init__(
@@ -187,7 +211,9 @@ class RunLaunchWorker:
         worker_id: str,
         language: str,
         lease_duration: timedelta = timedelta(seconds=60),
-        retry_delay: timedelta = timedelta(seconds=5),
+        base_retry_delay: timedelta = timedelta(seconds=5),
+        max_retry_delay: timedelta = timedelta(seconds=300),
+        max_attempts: int = 5,
     ) -> None:
         self._repository = repository
         self._launcher = launcher
@@ -197,7 +223,21 @@ class RunLaunchWorker:
         self._worker_id = _validate_opaque_id(worker_id, field_name="worker_id")
         self._language = _validate_opaque_id(language, field_name="language")
         self._lease_duration = _validate_duration(lease_duration, field_name="lease_duration")
-        self._retry_delay = _validate_duration(retry_delay, field_name="retry_delay")
+        self._base_retry_delay = _validate_duration(
+            base_retry_delay,
+            field_name="base_retry_delay",
+        )
+        self._max_retry_delay = _validate_duration(
+            max_retry_delay,
+            field_name="max_retry_delay",
+        )
+        if self._max_retry_delay < self._base_retry_delay:
+            raise ValueError("max_retry_delay cannot precede base_retry_delay")
+        if not isinstance(max_attempts, int) or isinstance(max_attempts, bool):
+            raise TypeError("max_attempts must be an integer")
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be at least one")
+        self._max_attempts = max_attempts
 
     def process_once(self, now: datetime) -> RunLaunchTickOutcome:
         observed_at = _validate_datetime(now, field_name="now")
@@ -347,7 +387,17 @@ class RunLaunchWorker:
         observed_at: datetime,
         reason: ReasonCode,
     ) -> RunLaunchTickOutcome:
-        available_at = observed_at + self._retry_delay
+        # attempt_count is incremented by the claim itself, so it counts how many
+        # times this turn has been picked up, whatever went wrong afterwards. That
+        # is the right measure for a poison turn: the cause varies, the outcome -
+        # a turn that never becomes a run - does not.
+        if sealed.attempt_count >= self._max_attempts:
+            return self._dead_letter(
+                sealed,
+                observed_at=observed_at,
+                reason="launch_budget_exhausted",
+            )
+        available_at = observed_at + self._backoff(sealed.attempt_count)
         try:
             released = self._repository.release_for_retry(
                 turn_id=sealed.turn_id,
@@ -374,6 +424,38 @@ class RunLaunchWorker:
             retry_at=retry_at,
             reason_code=retry_reason,
         )
+
+    def _dead_letter(
+        self,
+        sealed: SealedTurnView,
+        *,
+        observed_at: datetime,
+        reason: ReasonCode,
+    ) -> RunLaunchTickOutcome:
+        try:
+            dead = self._repository.dead_letter(
+                turn_id=sealed.turn_id,
+                worker_id=self._worker_id,
+                now=observed_at,
+                reason_code=reason,
+            )
+        except RunLaunchRetryableError:
+            raise RunLaunchWorkerContractError("dead letter lost its lease") from None
+        if dead.dead_lettered_at is None:
+            raise RunLaunchWorkerContractError("dead-lettered turn did not leave the queue")
+        return RunLaunchTickOutcome(
+            disposition=RunLaunchTickDisposition.DEAD_LETTERED,
+            tenant_id=self._tenant_id,
+            conversation_id=sealed.conversation_id,
+            turn_id=sealed.turn_id,
+            attempt_count=sealed.attempt_count,
+            reason_code=reason,
+        )
+
+    def _backoff(self, attempt_count: int) -> timedelta:
+        exponent = max(attempt_count - 1, 0)
+        scaled: timedelta = self._base_retry_delay * (2**exponent)
+        return scaled if scaled < self._max_retry_delay else self._max_retry_delay
 
     def _idle(self) -> RunLaunchTickOutcome:
         return RunLaunchTickOutcome(
@@ -416,6 +498,8 @@ def _validate_sealed_turn(
         raise RunLaunchWorkerContractError("claimed turn envelope contradicts its turn id")
     if sealed.attempt_count < 1:
         raise RunLaunchWorkerContractError("claimed turn did not record its attempt")
+    if sealed.dead_lettered_at is not None:
+        raise RunLaunchWorkerContractError("claimed turn was already dead lettered")
     if sealed.available_at is not None:
         # A turn sealed before any launcher existed carries no dispatch state at
         # all, so an absent availability means "due now", not "never due".

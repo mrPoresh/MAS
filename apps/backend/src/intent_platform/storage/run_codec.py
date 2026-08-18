@@ -46,6 +46,7 @@ _DISPATCH_FIELDS = frozenset(
         "available_at",
         "lease_owner",
         "lease_until",
+        "dead_lettered_at",
         "last_reason_code",
     }
 )

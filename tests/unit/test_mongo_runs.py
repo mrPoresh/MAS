@@ -384,6 +384,41 @@ class RunRecordTests(unittest.TestCase):
             )
         )
 
+    def test_a_dead_lettered_turn_never_returns_to_the_queue(self) -> None:
+        database = _Database()
+        repository = self._claimed(database)
+
+        retired = repository.dead_letter(
+            turn_id="turn-1",
+            worker_id="worker-1",
+            now=NOW,
+            reason_code="launch_budget_exhausted",
+        )
+
+        self.assertIsNotNone(retired.dead_lettered_at)
+        self.assertIsNone(retired.lease_owner)
+        self.assertEqual("launch_budget_exhausted", retired.last_reason_code)
+        # It stays "never launched" forever, so only the stamp can hold it back.
+        self.assertIsNone(
+            repository.claim_sealed_turn(
+                worker_id="worker-2",
+                now=NOW + timedelta(days=1),
+                lease_until=NOW + timedelta(days=1, seconds=60),
+            )
+        )
+
+    def test_only_the_lease_holder_may_dead_letter(self) -> None:
+        database = _Database()
+        repository = self._claimed(database)
+
+        with self.assertRaises(SealedTurnLeaseConflict):
+            repository.dead_letter(
+                turn_id="turn-1",
+                worker_id="worker-2",
+                now=NOW,
+                reason_code="launch_budget_exhausted",
+            )
+
     def test_a_context_from_another_turn_or_tenant_is_refused(self) -> None:
         database = _Database()
         repository = self._claimed(database)
@@ -436,6 +471,25 @@ class SealedTurnContractTests(unittest.TestCase):
                 lease_owner="worker-1",
                 lease_until=NOW + LEASE,
             )
+
+    def test_a_dead_lettered_turn_holds_no_lease_and_no_run(self) -> None:
+        snapshot = _snapshot()
+        base: dict[str, Any] = {
+            "tenant_id": snapshot.tenant_id,
+            "conversation_id": snapshot.conversation_id,
+            "turn_id": snapshot.turn_id,
+            "snapshot": snapshot,
+            "dead_lettered_at": NOW,
+        }
+        for contradiction in (
+            {"lease_owner": "worker-1", "lease_until": NOW + LEASE, "attempt_count": 1},
+            {"run_id": "run-1"},
+        ):
+            with (
+                self.subTest(contradiction=contradiction),
+                self.assertRaises(ValidationError),
+            ):
+                SealedTurnRecord(**{**base, **contradiction})
 
     def test_lease_fields_move_together(self) -> None:
         snapshot = _snapshot()
