@@ -155,7 +155,18 @@ class MongoRunBudget:
 
     _MAX_CAS_ATTEMPTS = 16
 
+    #: The one collection a ledger may never live in. Run records claim a unique
+    #: (tenant_id, turn_id) there, and a ledger arriving first takes that slot -
+    #: so the record's insert fails as a duplicate and is discarded as a
+    #: redelivery, losing the run silently.
+    FORBIDDEN_COLLECTION = "runs"
+
     def __init__(self, collection: _Collection, *, tenant_id: str) -> None:
+        name = getattr(collection, "name", None)
+        if name == self.FORBIDDEN_COLLECTION:
+            raise RunBudgetContractError(
+                "a model-call ledger cannot share the runs collection"
+            )
         self._collection = collection
         self._tenant_id = require_tenant_id(tenant_id)
 

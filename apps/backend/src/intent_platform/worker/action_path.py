@@ -147,7 +147,7 @@ class ActingRuntimeFactory:
             )
         )
         budget = MongoRunBudget(
-            cast(Any, self._database["runs"]),
+            cast(Any, self._database["run_budgets"]),
             tenant_id=tenant_id,
         )
         return ReadOnlyIntentRuntime(
@@ -251,7 +251,7 @@ def build_run_launch_worker(
         launcher=launcher,
         conversations=MongoRunConversations(cast(Any, database), tenant_id=tenant_id),
         budgets=_LaunchRunBudget(
-            MongoRunBudget(cast(Any, database["runs"]), tenant_id=tenant_id)
+            MongoRunBudget(cast(Any, database["run_budgets"]), tenant_id=tenant_id)
         ),
         pipeline=pipeline,
         worker_id=worker_id,
