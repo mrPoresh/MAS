@@ -51,10 +51,6 @@ class WorkerSettings(BaseSettings):
         str,
         StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$"),
     ] = "gpt-5.6-luna"
-    worker_response_language: Annotated[
-        str,
-        StringConstraints(pattern=r"^[a-z]{2}(?:-[A-Z]{2})?$"),
-    ] = "ru"
     mongo_uri: SecretStr = SecretStr(
         "mongodb://localhost:27018/?replicaSet=rs0&directConnection=true"
     )

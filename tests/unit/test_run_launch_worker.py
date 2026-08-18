@@ -19,8 +19,10 @@ from intent_platform.application.policy_engine import (
     DenyByDefaultPolicyEngine,
     StaticEmergencyDeny,
 )
+from intent_platform.application.read_only_runtime import ReadOnlyIntentRuntime
 from intent_platform.application.run_audit import RunAudit
 from intent_platform.application.run_launch_worker import (
+    RunConversation,
     RunLaunchTickDisposition,
     RunLaunchTickOutcome,
     RunLaunchWorker,
@@ -142,18 +144,34 @@ def context_snapshot(context: RunContext) -> TurnSnapshot:
     return _snapshot()
 
 
-class _Subjects:
-    def __init__(self, *, revision: int = 7) -> None:
+class _Conversations:
+    def __init__(self, *, revision: int = 7, language: str = "ru") -> None:
         self._revision = revision
+        self._language = language
         self.calls: list[str] = []
 
-    def subject_for(self, *, tenant_id: str, conversation_id: str) -> RunSubject:
+    def conversation_for(self, *, tenant_id: str, conversation_id: str) -> RunConversation:
         self.calls.append(conversation_id)
-        return RunSubject(
-            tenant_id=tenant_id,
-            subject_id="user-1",
-            revision=self._revision,
+        return RunConversation(
+            subject=RunSubject(
+                tenant_id=tenant_id,
+                subject_id="user-1",
+                revision=self._revision,
+            ),
+            language=self._language,
         )
+
+
+class _LanguageRecordingFactory(_RuntimeFactory):
+    """Record the language the worker holds each run to."""
+
+    def __init__(self) -> None:
+        super().__init__(DefaultActingScenarioRepository())
+        self.languages: list[str] = []
+
+    def create(self, *, tenant_id: str, language: str) -> ReadOnlyIntentRuntime:
+        self.languages.append(language)
+        return super().create(tenant_id=tenant_id, language=language)
 
 
 def _launcher(revisions: _ScriptedRevisions) -> TurnRunLauncher:
@@ -187,19 +205,21 @@ def _worker(
     return RunLaunchWorker(
         repository,
         launcher=_launcher(revisions if revisions is not None else _ScriptedRevisions(2)),
-        subjects=_Subjects(),
+        conversations=_Conversations(),
         pipeline=pipeline,
         worker_id=worker_id,
-        language="ru",
         lease_duration=LEASE,
     )
 
 
-class _ForeignSubjects:
+class _ForeignConversations:
     """A subject from another tenant makes the launcher refuse the sealed turn."""
 
-    def subject_for(self, *, tenant_id: str, conversation_id: str) -> RunSubject:
-        return RunSubject(tenant_id="tenant-b", subject_id="user-1", revision=7)
+    def conversation_for(self, *, tenant_id: str, conversation_id: str) -> RunConversation:
+        return RunConversation(
+            subject=RunSubject(tenant_id="tenant-b", subject_id="user-1", revision=7),
+            language="ru",
+        )
 
 
 def _failing_worker(
@@ -211,10 +231,9 @@ def _failing_worker(
     return RunLaunchWorker(
         repository,
         launcher=_launcher(_ScriptedRevisions(2)),
-        subjects=_ForeignSubjects(),
+        conversations=_ForeignConversations(),
         pipeline=pipeline,
         worker_id="worker-1",
-        language="ru",
         lease_duration=LEASE,
         **kwargs,  # type: ignore[arg-type]
     )
@@ -290,19 +309,41 @@ class RunLaunchWorkerTests(unittest.TestCase):
         )
 
     def test_a_subject_lookup_uses_the_sealed_conversation(self) -> None:
-        subjects = _Subjects()
+        conversations = _Conversations()
         worker = RunLaunchWorker(
             _Repository(_Sealed(_snapshot())),
             launcher=_launcher(_ScriptedRevisions(2)),
-            subjects=subjects,
+            conversations=conversations,
             worker_id="worker-1",
-            language="ru",
             lease_duration=LEASE,
         )
 
         worker.process_once(NOW)
 
-        self.assertEqual([CONVERSATION], subjects.calls)
+        self.assertEqual([CONVERSATION], conversations.calls)
+
+    def test_the_run_is_held_to_the_language_the_conversation_chose(self) -> None:
+        # One worker serves every tenant and every conversation. A
+        # deployment-wide language would hold them all to the same one and
+        # refuse every conversation that chose another.
+        for language in ("ru", "pl", "de-DE"):
+            with self.subTest(language=language):
+                factory = _LanguageRecordingFactory()
+                worker = RunLaunchWorker(
+                    _Repository(_Sealed(_snapshot())),
+                    launcher=TurnRunLauncher(
+                        runtimes=factory,
+                        dependency_lock_factory=default_action_dependency_lock,
+                        revisions=_ScriptedRevisions(2),
+                    ),
+                    conversations=_Conversations(language=language),
+                    worker_id="worker-1",
+                    lease_duration=LEASE,
+                )
+
+                worker.process_once(NOW)
+
+                self.assertEqual([language], factory.languages)
 
     def test_a_launch_failure_is_released_for_retry(self) -> None:
         repository = _Repository(_Sealed(_snapshot()))
@@ -516,9 +557,8 @@ class RunLaunchContractTests(unittest.TestCase):
                 RunLaunchWorker(
                     _Repository(None),
                     launcher=_launcher(_ScriptedRevisions(2)),
-                    subjects=_Subjects(),
+                    conversations=_Conversations(),
                     worker_id="worker-1",
-                    language="ru",
                     **kwargs,
                 )
 

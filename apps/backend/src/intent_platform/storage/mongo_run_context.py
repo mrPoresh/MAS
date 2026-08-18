@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from intent_platform.application.action_commit import ActionCommitError, ActivationState
+from intent_platform.application.run_launch_worker import RunConversation
 from intent_platform.application.turn_run_launcher import RunSubject
 from intent_platform.domain.base import VersionedRef
 from intent_platform.domain.context import RunContext
@@ -20,6 +22,7 @@ from intent_platform.storage.tenant import (
     tenant_filter,
 )
 
+_LANGUAGE = re.compile(r"^[a-z]{2,3}(?:-[A-Z]{2})?$")
 _CONVERSATIONS = "conversations"
 _USERS = "users"
 
@@ -78,14 +81,19 @@ class MongoConversationRevisions:
         return document
 
 
-class MongoRunSubjects:
-    """Resolve the subject a sealed turn belongs to, from its conversation."""
+class MongoRunConversations:
+    """Resolve the subject and the chosen language of a sealed turn's conversation."""
 
     def __init__(self, database: _Database, *, tenant_id: str) -> None:
         self._database = database
         self._tenant_id = require_tenant_id(tenant_id)
 
-    def subject_for(self, *, tenant_id: str, conversation_id: str) -> RunSubject:
+    def conversation_for(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+    ) -> RunConversation:
         if require_tenant_id(tenant_id) != self._tenant_id:
             raise RepositoryContractError("subject lookup crossed the repository tenant")
         safe_conversation_id = require_opaque_lookup_id(
@@ -103,10 +111,19 @@ class MongoRunSubjects:
         )
         if user is None:
             raise RunContextUnavailable("conversation subject does not exist")
-        return RunSubject(
-            tenant_id=self._tenant_id,
-            subject_id=user_id,
-            revision=_revision_of(user, field="revision"),
+        language = conversation.get("preferred_language")
+        if not isinstance(language, str) or _LANGUAGE.fullmatch(language) is None:
+            # Ingress writes this on every message, in the same transaction as the
+            # message itself. Its absence means the record is corrupt, and guessing
+            # a language would answer someone in a language they never chose.
+            raise RunContextUnavailable("conversation records no usable language")
+        return RunConversation(
+            subject=RunSubject(
+                tenant_id=self._tenant_id,
+                subject_id=user_id,
+                revision=_revision_of(user, field="revision"),
+            ),
+            language=language,
         )
 
 

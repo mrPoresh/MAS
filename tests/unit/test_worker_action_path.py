@@ -129,7 +129,6 @@ class CompositionTests(unittest.TestCase):
             tenant_id="tenant-a",
             worker_id="worker-1",
             model_name="gpt-5.6-luna",
-            language="ru",
             lease_duration=timedelta(seconds=60),
             retry_delay=timedelta(seconds=5),
         )

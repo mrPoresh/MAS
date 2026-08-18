@@ -67,7 +67,7 @@ from intent_platform.storage.mongo_run_budget import MongoRunBudget
 from intent_platform.storage.mongo_run_context import (
     MongoActivation,
     MongoConversationRevisions,
-    MongoRunSubjects,
+    MongoRunConversations,
 )
 from intent_platform.storage.mongo_runs import MongoSealedTurnRepository
 
@@ -188,7 +188,6 @@ def build_run_launch_worker(
     tenant_id: str,
     worker_id: str,
     model_name: str,
-    language: str,
     lease_duration: timedelta,
     retry_delay: timedelta,
 ) -> RunLaunchWorker:
@@ -231,10 +230,9 @@ def build_run_launch_worker(
     return RunLaunchWorker(
         MongoSealedTurnRepository(cast(Any, database), tenant_id=tenant_id),
         launcher=launcher,
-        subjects=MongoRunSubjects(cast(Any, database), tenant_id=tenant_id),
+        conversations=MongoRunConversations(cast(Any, database), tenant_id=tenant_id),
         pipeline=pipeline,
         worker_id=worker_id,
-        language=language,
         lease_duration=lease_duration,
         base_retry_delay=retry_delay,
     )

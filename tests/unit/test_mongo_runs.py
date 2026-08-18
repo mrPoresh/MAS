@@ -7,6 +7,7 @@ from datetime import timedelta
 from typing import Any
 
 from intent_platform.application.run_launch_worker import (
+    RunConversation,
     RunLaunchTickDisposition,
     RunLaunchWorker,
 )
@@ -512,9 +513,21 @@ class WorkerOverMongoTests(unittest.TestCase):
         _seed(database)
         repository = _repository(database)
 
-        class _Subjects:
-            def subject_for(self, *, tenant_id: str, conversation_id: str) -> RunSubject:
-                return RunSubject(tenant_id=tenant_id, subject_id="user-1", revision=7)
+        class _Conversations:
+            def conversation_for(
+                self,
+                *,
+                tenant_id: str,
+                conversation_id: str,
+            ) -> RunConversation:
+                return RunConversation(
+                    subject=RunSubject(
+                        tenant_id=tenant_id,
+                        subject_id="user-1",
+                        revision=7,
+                    ),
+                    language="ru",
+                )
 
         worker = RunLaunchWorker(
             repository,
@@ -523,9 +536,8 @@ class WorkerOverMongoTests(unittest.TestCase):
                 dependency_lock_factory=_default_lock,
                 revisions=_ScriptedRevisions(2),
             ),
-            subjects=_Subjects(),
+            conversations=_Conversations(),
             worker_id="worker-1",
-            language="ru",
             lease_duration=LEASE,
         )
 

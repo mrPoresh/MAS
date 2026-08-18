@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, Protocol
 
-from pydantic import Field, TypeAdapter, model_validator
+from pydantic import Field, StringConstraints, TypeAdapter, model_validator
 
 from intent_platform.application.action_pipeline import (
     ActionPipeline,
@@ -79,8 +79,29 @@ class SealedTurnView(Protocol):
     def lease_until(self) -> datetime | None: ...
 
 
-class RunSubjectLookup(Protocol):
-    def subject_for(self, *, tenant_id: str, conversation_id: str) -> RunSubject: ...
+LanguageCode = Annotated[str, StringConstraints(pattern=r"^[a-z]{2,3}(?:-[A-Z]{2})?$")]
+
+
+class RunConversation(ContractModel):
+    """What the launcher needs to know about the conversation behind a turn.
+
+    Language belongs here rather than on the subject because it is a property of
+    the conversation, not of the person: the same subject may hold conversations
+    in different languages, and it is the conversation that records which one was
+    chosen.
+    """
+
+    subject: RunSubject
+    language: LanguageCode
+
+
+class RunConversationLookup(Protocol):
+    def conversation_for(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+    ) -> RunConversation: ...
 
 
 class SealedTurnRepository(Protocol):
@@ -193,6 +214,10 @@ class RunLaunchWorker:
     then drives the action path. A superseded run stops before the action path
     entirely, so a late fragment can never produce an action or a reply.
 
+    The reply language comes from the conversation, never from this process. One
+    worker serves every tenant, and a deployment-wide language would answer every
+    conversation in the same one - or refuse the ones that chose another.
+
     Retries are bounded. A turn the launcher cannot turn into a run - a poison
     snapshot, a subject that never resolves, a provider that keeps refusing -
     would otherwise be reclaimed forever, holding a worker slot and spending a
@@ -206,10 +231,9 @@ class RunLaunchWorker:
         repository: SealedTurnRepository,
         *,
         launcher: TurnRunLauncher,
-        subjects: RunSubjectLookup,
+        conversations: RunConversationLookup,
         pipeline: ActionPipeline | None = None,
         worker_id: str,
-        language: str,
         lease_duration: timedelta = timedelta(seconds=60),
         base_retry_delay: timedelta = timedelta(seconds=5),
         max_retry_delay: timedelta = timedelta(seconds=300),
@@ -217,11 +241,10 @@ class RunLaunchWorker:
     ) -> None:
         self._repository = repository
         self._launcher = launcher
-        self._subjects = subjects
+        self._conversations = conversations
         self._pipeline = pipeline
         self._tenant_id = _validate_opaque_id(repository.tenant_id, field_name="tenant_id")
         self._worker_id = _validate_opaque_id(worker_id, field_name="worker_id")
-        self._language = _validate_opaque_id(language, field_name="language")
         self._lease_duration = _validate_duration(lease_duration, field_name="lease_duration")
         self._base_retry_delay = _validate_duration(
             base_retry_delay,
@@ -266,19 +289,22 @@ class RunLaunchWorker:
         observed_at: datetime,
     ) -> RunLaunchTickOutcome:
         try:
-            subject = self._subjects.subject_for(
+            conversation = self._conversations.conversation_for(
                 tenant_id=sealed.tenant_id,
                 conversation_id=sealed.conversation_id,
             )
             prepared = self._launcher.prepare(
                 sealed.snapshot,
-                subject=subject,
+                subject=conversation.subject,
                 observed_at=observed_at,
             )
             launch = self._launcher.launch(
                 prepared,
                 model_input=sealed.snapshot.text,
-                language=self._language,
+                # The language the conversation recorded, not one this process was
+                # configured with: a single worker serves every tenant and every
+                # conversation, and each of them may have chosen a different one.
+                language=conversation.language,
             )
         except (RunLaunchError, ReadOnlyRuntimeError) as exc:
             return self._retry(sealed, observed_at=observed_at, reason=_reason_of(exc))

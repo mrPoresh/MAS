@@ -273,7 +273,6 @@ def _build_action_path_processors(
                     tenant_id=tenant_id,
                     worker_id=settings.worker_id,
                     model_name=settings.openai_model,
-                    language=settings.worker_response_language,
                     lease_duration=lease_duration,
                     retry_delay=retry_delay,
                 ),
