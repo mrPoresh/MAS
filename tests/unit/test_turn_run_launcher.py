@@ -74,8 +74,9 @@ def _handoff_response() -> StructuredModelResponse:
 class _RuntimeFactory:
     """Build one real read-only runtime per launch and count the launches."""
 
-    def __init__(self) -> None:
+    def __init__(self, scenarios: object | None = None) -> None:
         self.created = 0
+        self._scenarios = scenarios if scenarios is not None else DefaultScenarioRepository()
 
     def create(self, *, tenant_id: str, language: str) -> ReadOnlyIntentRuntime:
         self.created += 1
@@ -86,7 +87,7 @@ class _RuntimeFactory:
                 reservations=InMemoryModelCallReservations(),
                 clock=lambda: NOW,
             ),
-            resolver=ScenarioResolver(DefaultScenarioRepository()),
+            resolver=ScenarioResolver(self._scenarios),  # type: ignore[arg-type]
             planner=ReadPlanner(registry),
             executor=ReadExecutor(registry, _NoReadReservations()),  # type: ignore[arg-type]
             verifier=DeterministicReadOnlyVerifier(

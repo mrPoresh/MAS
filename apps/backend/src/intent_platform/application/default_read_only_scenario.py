@@ -140,47 +140,53 @@ def default_scenario(
         publication_status=ScenarioPublicationStatus.PUBLISHED,
         supported_intents=tuple(IntentId),
         dependency_lock=lock,
-        read_bindings=(
-            _binding(
-                "bonus-eligibility-profile",
-                IntentId.BONUS_ELIGIBILITY,
-                ACCOUNT_PROFILE_TOOL_REF,
-                f"read authoritative account profile for {IntentId.BONUS_ELIGIBILITY.value}",
-                ACCOUNT_PROFILE_INPUT_REF,
-                ACCOUNT_PROFILE_OUTPUT_REF,
-            ),
-            _binding(
-                "bonus-request-profile",
-                IntentId.BONUS_REQUEST,
-                ACCOUNT_PROFILE_TOOL_REF,
-                f"read authoritative account profile for {IntentId.BONUS_REQUEST.value}",
-                ACCOUNT_PROFILE_INPUT_REF,
-                ACCOUNT_PROFILE_OUTPUT_REF,
-            ),
-            _binding(
-                "eligible-promotions",
-                IntentId.PROMOTIONS,
-                PROMOTIONS_TOOL_REF,
-                "read promotions eligible for the exact account country and language",
-                PROMOTIONS_INPUT_REF,
-                PROMOTIONS_OUTPUT_REF,
-            ),
-            _binding(
-                "latest-payout",
-                IntentId.PAYOUT_STATUS,
-                PAYOUT_TOOL_REF,
-                "read the latest payout status for the exact account",
-                PAYOUT_INPUT_REF,
-                PAYOUT_OUTPUT_REF,
-            ),
-            _binding(
-                "document-statuses",
-                IntentId.DOCUMENT_STATUS,
-                DOCUMENTS_TOOL_REF,
-                "read current document statuses for the exact account",
-                DOCUMENTS_INPUT_REF,
-                DOCUMENTS_OUTPUT_REF,
-            ),
+        read_bindings=default_read_bindings(),
+    )
+
+
+def default_read_bindings() -> tuple[ScenarioReadBinding, ...]:
+    """The pinned reads shared by every scenario that answers these intents."""
+
+    return (
+        _binding(
+            "bonus-eligibility-profile",
+            IntentId.BONUS_ELIGIBILITY,
+            ACCOUNT_PROFILE_TOOL_REF,
+            f"read authoritative account profile for {IntentId.BONUS_ELIGIBILITY.value}",
+            ACCOUNT_PROFILE_INPUT_REF,
+            ACCOUNT_PROFILE_OUTPUT_REF,
+        ),
+        _binding(
+            "bonus-request-profile",
+            IntentId.BONUS_REQUEST,
+            ACCOUNT_PROFILE_TOOL_REF,
+            f"read authoritative account profile for {IntentId.BONUS_REQUEST.value}",
+            ACCOUNT_PROFILE_INPUT_REF,
+            ACCOUNT_PROFILE_OUTPUT_REF,
+        ),
+        _binding(
+            "eligible-promotions",
+            IntentId.PROMOTIONS,
+            PROMOTIONS_TOOL_REF,
+            "read promotions eligible for the exact account country and language",
+            PROMOTIONS_INPUT_REF,
+            PROMOTIONS_OUTPUT_REF,
+        ),
+        _binding(
+            "latest-payout",
+            IntentId.PAYOUT_STATUS,
+            PAYOUT_TOOL_REF,
+            "read the latest payout status for the exact account",
+            PAYOUT_INPUT_REF,
+            PAYOUT_OUTPUT_REF,
+        ),
+        _binding(
+            "document-statuses",
+            IntentId.DOCUMENT_STATUS,
+            DOCUMENTS_TOOL_REF,
+            "read current document statuses for the exact account",
+            DOCUMENTS_INPUT_REF,
+            DOCUMENTS_OUTPUT_REF,
         ),
     )
 

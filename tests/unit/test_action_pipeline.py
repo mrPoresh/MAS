@@ -220,7 +220,7 @@ class _Outbox:
         return type("_Entry", (), {"status": OutboxEntryStatus.PENDING})()
 
 
-def _active_run(*, status: RunStatus = RunStatus.AUTHORIZED) -> ActiveRunFence:
+def _active_run(*, status: RunStatus = RunStatus.VERIFIED) -> ActiveRunFence:
     return ActiveRunFence(
         tenant_id=TENANT,
         conversation_id=CONVERSATION,
@@ -620,6 +620,71 @@ class ActionPipelineTests(unittest.TestCase):
 
         assert outcome.command is not None
         self.assertLessEqual(outcome.command.deadline_at, context.deadline_at)
+
+
+class RunFenceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.context = _context()
+        self.outbox = _Outbox()
+
+    def test_the_pipeline_walks_the_run_status_machine_itself(self) -> None:
+        verification, evidence = _operator_case()
+
+        outcome = _pipeline(outbox=self.outbox).run(
+            self.context,
+            verification,
+            evidence,
+            active_run=_active_run(),
+            now=NOW,
+        )
+
+        self.assertEqual(RunStatus.COMMAND_READY, outcome.run_fence.status)
+        self.assertIsNotNone(outcome.run_fence.action_commit)
+        self.assertGreater(outcome.run_fence.run_revision, _active_run().run_revision)
+
+    def test_a_high_risk_run_waits_for_approval_on_its_fence(self) -> None:
+        verification, evidence = _bonus_case()
+
+        outcome = _pipeline(outbox=self.outbox).run(
+            self.context,
+            verification,
+            evidence,
+            active_run=_active_run(),
+            now=NOW,
+        )
+
+        self.assertEqual(RunStatus.AWAITING_APPROVAL, outcome.run_fence.status)
+        self.assertIsNone(outcome.run_fence.action_commit)
+
+    def test_a_run_with_no_action_keeps_its_fence_untouched(self) -> None:
+        item = _evidence(IntentId.PROMOTIONS)
+        verification = _verification(
+            (IntentId.PROMOTIONS, VerificationDecision.APPROVED),
+            evidence=(item,),
+        )
+
+        outcome = _pipeline(outbox=self.outbox).run(
+            self.context,
+            verification,
+            (item,),
+            active_run=_active_run(),
+            now=NOW,
+        )
+
+        self.assertEqual(_active_run(), outcome.run_fence)
+
+    def test_an_unverified_run_cannot_enter_the_action_path(self) -> None:
+        verification, evidence = _operator_case()
+
+        for status in (RunStatus.CREATED, RunStatus.RETRIEVING, RunStatus.EVIDENCE_READY):
+            with self.subTest(status=status), self.assertRaises(ActionPipelineError):
+                _pipeline(outbox=self.outbox).run(
+                    self.context,
+                    verification,
+                    evidence,
+                    active_run=_active_run(status=status),
+                    now=NOW,
+                )
 
 
 class ActionPipelineContractTests(unittest.TestCase):

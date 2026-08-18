@@ -7,12 +7,21 @@ from intent_platform.application.default_read_only_scenario import (
     DEFAULT_PROMPT_REF,
     DEFAULT_VERIFIER_REF,
     READ_TOOL_REFS,
+    default_read_bindings,
+    default_scenario,
+    default_scenario_ref,
     model_profile_ref,
 )
+from intent_platform.application.read_planner import ScenarioRepository
 from intent_platform.domain.base import VersionedRef, fingerprint_text
 from intent_platform.domain.context import ActionBindingLock, DependencyLock
 from intent_platform.domain.enums import ActionName, IntentId, RiskLevel
 from intent_platform.domain.policies import ActionGrant, ActionPolicy, ActionPolicyCatalog
+from intent_platform.domain.scenarios import (
+    ScenarioDefinition,
+    ScenarioLifecycleStatus,
+    ScenarioPublicationStatus,
+)
 
 
 def _ref(kind: str, definition_id: str, material: str) -> VersionedRef:
@@ -145,3 +154,55 @@ def default_action_dependency_lock(
         actions=tuple(_ACTION_REFS[action] for action in ActionName),
         action_bindings=tuple(_binding(action) for action in ActionName),
     )
+
+
+def default_action_scenario(
+    tenant_id: str,
+    model_name: str = DEFAULT_MODEL_NAME,
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+) -> ScenarioDefinition:
+    """The acting scenario answers the same reads but pins the action lock."""
+
+    lock = default_action_dependency_lock(model_name, max_output_tokens)
+    return ScenarioDefinition(
+        tenant_id=tenant_id,
+        scenario_ref=lock.scenario,
+        lifecycle_status=ScenarioLifecycleStatus.ACTIVE,
+        publication_status=ScenarioPublicationStatus.PUBLISHED,
+        supported_intents=tuple(IntentId),
+        dependency_lock=lock,
+        read_bindings=default_read_bindings(),
+    )
+
+
+class DefaultActingScenarioRepository(ScenarioRepository):
+    """Resolve both the pinned read-only scenario and the pinned acting one."""
+
+    def __init__(
+        self,
+        *,
+        model_name: str = DEFAULT_MODEL_NAME,
+        max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+    ) -> None:
+        self._model_name = model_name
+        self._max_output_tokens = max_output_tokens
+
+    def get_pinned(
+        self,
+        *,
+        tenant_id: str,
+        scenario_ref: VersionedRef,
+    ) -> ScenarioDefinition | None:
+        if scenario_ref == action_scenario_ref(self._model_name, self._max_output_tokens):
+            return default_action_scenario(
+                tenant_id,
+                self._model_name,
+                self._max_output_tokens,
+            )
+        if scenario_ref == default_scenario_ref(self._model_name, self._max_output_tokens):
+            return default_scenario(
+                tenant_id,
+                self._model_name,
+                self._max_output_tokens,
+            )
+        return None

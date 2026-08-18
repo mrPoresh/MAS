@@ -31,10 +31,11 @@ from intent_platform.domain.decisions import (
     AuthorizationRecord,
     VerificationResult,
 )
-from intent_platform.domain.enums import AuthorizationDecision
+from intent_platform.domain.enums import AuthorizationDecision, RunStatus
 from intent_platform.domain.evidence import EvidenceItem
 from intent_platform.domain.execution import ActionCommand
 from intent_platform.domain.invariants import expected_idempotency_key
+from intent_platform.domain.state_machine import InvalidRunTransition, assert_run_transition
 
 
 class ActionPipelineError(RuntimeError):
@@ -56,6 +57,7 @@ class ActionPipelineOutcome(ContractModel):
     reason_code: ReasonCode
     tenant_id: OpaqueId
     run_id: OpaqueId
+    run_fence: ActiveRunFence
     proposal: ActionProposal | None = None
     authorization: AuthorizationRecord | None = None
     commit: ActionCommitDecision | None = None
@@ -135,6 +137,8 @@ class ActionPipeline:
             raise ActionPipelineError("action pipeline clock must be timezone-aware")
         if verification.meta.run_id != context.run_id:
             raise ActionPipelineError("read-only verification belongs to another run")
+        if active_run.status != RunStatus.VERIFIED:
+            raise ActionPipelineError("action pipeline requires a verified run")
 
         proposed = self._proposer.propose(
             context,
@@ -148,9 +152,11 @@ class ActionPipeline:
                 reason_code=proposed.reason_code,
                 tenant_id=context.tenant_id,
                 run_id=context.run_id,
+                run_fence=active_run,
             )
         assert proposed.proposal is not None and proposed.verification is not None
         proposal = proposed.proposal
+        proposed_fence = _advance(active_run, RunStatus.PROPOSED)
 
         authorization = self._engine.authorize(
             context,
@@ -160,18 +166,29 @@ class ActionPipeline:
             approver_principal=approver_principal,
         )
         if authorization.decision != AuthorizationDecision.ALLOWED:
+            approval_required = (
+                authorization.decision == AuthorizationDecision.APPROVAL_REQUIRED
+            )
             return ActionPipelineOutcome(
                 disposition=(
                     ActionPipelineDisposition.APPROVAL_REQUIRED
-                    if authorization.decision == AuthorizationDecision.APPROVAL_REQUIRED
+                    if approval_required
                     else ActionPipelineDisposition.DENIED
                 ),
                 reason_code=authorization.reason_codes[0],
                 tenant_id=context.tenant_id,
                 run_id=context.run_id,
+                # A denied run leaves the active fence entirely, so only the
+                # waiting case advances; DENIED is terminal and carries no commit.
+                run_fence=(
+                    _advance(proposed_fence, RunStatus.AWAITING_APPROVAL)
+                    if approval_required
+                    else proposed_fence
+                ),
                 proposal=proposal,
                 authorization=authorization,
             )
+        authorized_fence = _advance(proposed_fence, RunStatus.AUTHORIZED)
 
         command = _build_command(
             context,
@@ -188,17 +205,19 @@ class ActionPipeline:
             approval=approval,
             approver_principal=approver_principal,
         )
-        commit = self._gate.commit(context, chain, active_run=active_run, now=now)
+        commit = self._gate.commit(context, chain, active_run=authorized_fence, now=now)
         if commit.disposition != ActionCommitDisposition.COMMITTED:
             return ActionPipelineOutcome(
                 disposition=ActionPipelineDisposition.COMMIT_REFUSED,
                 reason_code=commit.reason_code,
                 tenant_id=context.tenant_id,
                 run_id=context.run_id,
+                run_fence=authorized_fence,
                 proposal=proposal,
                 authorization=authorization,
                 commit=commit,
             )
+        assert commit.committed_fence is not None
 
         entry = self._outbox.enqueue(
             command,
@@ -219,11 +238,24 @@ class ActionPipeline:
             reason_code=commit.reason_code,
             tenant_id=context.tenant_id,
             run_id=context.run_id,
+            run_fence=commit.committed_fence,
             proposal=proposal,
             authorization=authorization,
             commit=commit,
             command=command,
         )
+
+
+def _advance(fence: ActiveRunFence, target: RunStatus) -> ActiveRunFence:
+    """Walk the run status machine rather than assuming the caller pre-set it."""
+
+    try:
+        assert_run_transition(fence.status, target)
+    except InvalidRunTransition as exc:
+        raise ActionPipelineError(str(exc)) from exc
+    return fence.model_copy(
+        update={"status": target, "run_revision": fence.run_revision + 1}
+    )
 
 
 def _build_command(

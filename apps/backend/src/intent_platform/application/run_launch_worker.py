@@ -1,0 +1,425 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from enum import StrEnum
+from typing import Annotated, Protocol
+
+from pydantic import Field, TypeAdapter, model_validator
+
+from intent_platform.application.action_pipeline import (
+    ActionPipeline,
+    ActionPipelineDisposition,
+    ActionPipelineOutcome,
+)
+from intent_platform.application.read_only_runtime import (
+    ReadOnlyRuntimeCompleted,
+    ReadOnlyRuntimeError,
+)
+from intent_platform.application.turn_run_launcher import (
+    RunLaunchDisposition,
+    RunLaunchError,
+    RunSubject,
+    TurnRunLauncher,
+)
+from intent_platform.domain.assembly import ActiveRunFence
+from intent_platform.domain.base import ContractModel, OpaqueId, ReasonCode, UtcDateTime
+from intent_platform.domain.context import RunContext, TurnSnapshot
+from intent_platform.domain.enums import RunStatus
+from intent_platform.domain.state_machine import InvalidRunTransition, assert_run_transition
+
+_OPAQUE_ID_ADAPTER = TypeAdapter(OpaqueId)
+_UTC_DATETIME_ADAPTER = TypeAdapter(UtcDateTime)
+
+# A sealed turn that has produced a verification has walked this far already;
+# the launcher records the fence at CREATED, so the worker replays the states
+# the read-only runtime actually passed through rather than inventing a jump.
+_READ_ONLY_PROGRESSION = (
+    RunStatus.INFERRED,
+    RunStatus.RETRIEVING,
+    RunStatus.EVIDENCE_READY,
+    RunStatus.VERIFIED,
+)
+
+
+class RunLaunchRetryableError(RuntimeError):
+    """Provider-neutral lease or write conflict which is safe to retry."""
+
+
+class RunLaunchWorkerContractError(ValueError):
+    """A repository result crossed a scope, lease, or snapshot contract."""
+
+
+class SealedTurnView(Protocol):
+    @property
+    def tenant_id(self) -> str: ...
+
+    @property
+    def conversation_id(self) -> str: ...
+
+    @property
+    def turn_id(self) -> str: ...
+
+    @property
+    def snapshot(self) -> TurnSnapshot: ...
+
+    @property
+    def attempt_count(self) -> int: ...
+
+    @property
+    def available_at(self) -> datetime: ...
+
+    @property
+    def lease_owner(self) -> str | None: ...
+
+    @property
+    def lease_until(self) -> datetime | None: ...
+
+
+class RunSubjectLookup(Protocol):
+    def subject_for(self, *, tenant_id: str, conversation_id: str) -> RunSubject: ...
+
+
+class SealedTurnRepository(Protocol):
+    @property
+    def tenant_id(self) -> str: ...
+
+    def claim_sealed_turn(
+        self,
+        *,
+        worker_id: object,
+        now: datetime,
+        lease_until: datetime,
+    ) -> SealedTurnView | None: ...
+
+    def record_run(
+        self,
+        *,
+        turn_id: object,
+        worker_id: object,
+        context: RunContext,
+        fence: ActiveRunFence,
+        reason_code: str,
+        now: datetime,
+    ) -> SealedTurnView: ...
+
+    def release_for_retry(
+        self,
+        *,
+        turn_id: object,
+        worker_id: object,
+        now: datetime,
+        available_at: datetime,
+        reason_code: str,
+    ) -> SealedTurnView: ...
+
+
+class RunLaunchTickDisposition(StrEnum):
+    IDLE = "idle"
+    RUN_COMPLETED = "run_completed"
+    RUN_SUPERSEDED = "run_superseded"
+    RETRY_SCHEDULED = "retry_scheduled"
+
+
+class RunLaunchTickOutcome(ContractModel):
+    disposition: RunLaunchTickDisposition
+    tenant_id: OpaqueId
+    conversation_id: OpaqueId | None = None
+    turn_id: OpaqueId | None = None
+    run_id: OpaqueId | None = None
+    attempt_count: Annotated[int, Field(ge=0)] | None = None
+    action: ActionPipelineDisposition | None = None
+    reason_code: ReasonCode | None = None
+    retry_at: UtcDateTime | None = None
+
+    @model_validator(mode="after")
+    def validate_outcome(self) -> RunLaunchTickOutcome:
+        if self.disposition == RunLaunchTickDisposition.IDLE:
+            if any(
+                value is not None
+                for value in (
+                    self.conversation_id,
+                    self.turn_id,
+                    self.run_id,
+                    self.attempt_count,
+                    self.action,
+                    self.reason_code,
+                    self.retry_at,
+                )
+            ):
+                raise ValueError("idle tick cannot identify work")
+            return self
+        if self.conversation_id is None or self.turn_id is None:
+            raise ValueError("a claimed tick must identify its conversation and turn")
+        if self.reason_code is None:
+            raise ValueError("a claimed tick must record its reason")
+        if self.disposition == RunLaunchTickDisposition.RETRY_SCHEDULED:
+            if self.retry_at is None or self.action is not None:
+                raise ValueError("a retry carries a retry time and no action disposition")
+            return self
+        if self.retry_at is not None:
+            raise ValueError("only a retry carries a retry time")
+        if self.run_id is None:
+            raise ValueError("a launched run must identify itself")
+        if self.disposition == RunLaunchTickDisposition.RUN_SUPERSEDED and self.action is not None:
+            raise ValueError("a superseded run cannot report an action disposition")
+        return self
+
+
+class RunLaunchWorker:
+    """One deterministic tick that turns a persisted sealed turn into a run.
+
+    Assembly and run execution are separate ticks on purpose: a model call must
+    never happen under an assembly lease. This worker claims a turn that has been
+    sealed but never launched, resolves its subject, runs the read-only core, and
+    then drives the action path. A superseded run stops before the action path
+    entirely, so a late fragment can never produce an action or a reply.
+    """
+
+    def __init__(
+        self,
+        repository: SealedTurnRepository,
+        *,
+        launcher: TurnRunLauncher,
+        subjects: RunSubjectLookup,
+        pipeline: ActionPipeline | None = None,
+        worker_id: str,
+        language: str,
+        lease_duration: timedelta = timedelta(seconds=60),
+        retry_delay: timedelta = timedelta(seconds=5),
+    ) -> None:
+        self._repository = repository
+        self._launcher = launcher
+        self._subjects = subjects
+        self._pipeline = pipeline
+        self._tenant_id = _validate_opaque_id(repository.tenant_id, field_name="tenant_id")
+        self._worker_id = _validate_opaque_id(worker_id, field_name="worker_id")
+        self._language = _validate_opaque_id(language, field_name="language")
+        self._lease_duration = _validate_duration(lease_duration, field_name="lease_duration")
+        self._retry_delay = _validate_duration(retry_delay, field_name="retry_delay")
+
+    def process_once(self, now: datetime) -> RunLaunchTickOutcome:
+        observed_at = _validate_datetime(now, field_name="now")
+        try:
+            sealed = self._repository.claim_sealed_turn(
+                worker_id=self._worker_id,
+                now=observed_at,
+                lease_until=observed_at + self._lease_duration,
+            )
+        except RunLaunchRetryableError:
+            return self._idle()
+        if sealed is None:
+            return self._idle()
+        _validate_sealed_turn(
+            sealed,
+            tenant_id=self._tenant_id,
+            worker_id=self._worker_id,
+            observed_at=observed_at,
+        )
+        return self._launch(sealed, observed_at=observed_at)
+
+    def _launch(
+        self,
+        sealed: SealedTurnView,
+        *,
+        observed_at: datetime,
+    ) -> RunLaunchTickOutcome:
+        try:
+            subject = self._subjects.subject_for(
+                tenant_id=sealed.tenant_id,
+                conversation_id=sealed.conversation_id,
+            )
+            prepared = self._launcher.prepare(
+                sealed.snapshot,
+                subject=subject,
+                observed_at=observed_at,
+            )
+            launch = self._launcher.launch(
+                prepared,
+                model_input=sealed.snapshot.text,
+                language=self._language,
+            )
+        except (RunLaunchError, ReadOnlyRuntimeError) as exc:
+            return self._retry(sealed, observed_at=observed_at, reason=_reason_of(exc))
+
+        if launch.disposition == RunLaunchDisposition.SUPERSEDED:
+            return self._record(
+                sealed,
+                prepared.context,
+                prepared.fence,
+                disposition=RunLaunchTickDisposition.RUN_SUPERSEDED,
+                reason=launch.reason_code,
+                observed_at=observed_at,
+            )
+
+        runtime = launch.runtime
+        if not isinstance(runtime, ReadOnlyRuntimeCompleted):
+            return self._record(
+                sealed,
+                prepared.context,
+                prepared.fence,
+                disposition=RunLaunchTickDisposition.RUN_COMPLETED,
+                reason="read_only_runtime_failed_closed",
+                observed_at=observed_at,
+            )
+
+        verified = _advance(prepared.fence, *_READ_ONLY_PROGRESSION)
+        action: ActionPipelineOutcome | None = None
+        if self._pipeline is not None:
+            action = self._pipeline.run(
+                prepared.context,
+                runtime.outcome.verification,
+                (
+                    runtime.read_execution.evidence_items
+                    if runtime.read_execution is not None
+                    else ()
+                ),
+                active_run=verified,
+                now=observed_at,
+            )
+        return self._record(
+            sealed,
+            prepared.context,
+            action.run_fence if action is not None else verified,
+            disposition=RunLaunchTickDisposition.RUN_COMPLETED,
+            reason=action.reason_code if action is not None else "read_only_run_completed",
+            observed_at=observed_at,
+            action=action.disposition if action is not None else None,
+        )
+
+    def _record(
+        self,
+        sealed: SealedTurnView,
+        context: RunContext,
+        fence: ActiveRunFence,
+        *,
+        disposition: RunLaunchTickDisposition,
+        reason: ReasonCode,
+        observed_at: datetime,
+        action: ActionPipelineDisposition | None = None,
+    ) -> RunLaunchTickOutcome:
+        try:
+            self._repository.record_run(
+                turn_id=sealed.turn_id,
+                worker_id=self._worker_id,
+                context=context,
+                fence=fence,
+                reason_code=reason,
+                now=observed_at,
+            )
+        except RunLaunchRetryableError:
+            return self._retry(sealed, observed_at=observed_at, reason="run_write_conflict")
+        return RunLaunchTickOutcome(
+            disposition=disposition,
+            tenant_id=self._tenant_id,
+            conversation_id=sealed.conversation_id,
+            turn_id=sealed.turn_id,
+            run_id=context.run_id,
+            attempt_count=sealed.attempt_count,
+            action=action,
+            reason_code=reason,
+        )
+
+    def _retry(
+        self,
+        sealed: SealedTurnView,
+        *,
+        observed_at: datetime,
+        reason: ReasonCode,
+    ) -> RunLaunchTickOutcome:
+        available_at = observed_at + self._retry_delay
+        try:
+            released = self._repository.release_for_retry(
+                turn_id=sealed.turn_id,
+                worker_id=self._worker_id,
+                now=observed_at,
+                available_at=available_at,
+                reason_code=reason,
+            )
+            retry_at = released.available_at
+            retry_reason = reason
+        except RunLaunchRetryableError:
+            if sealed.lease_until is None:
+                raise RunLaunchWorkerContractError(
+                    "claimed turn lost its lease deadline"
+                ) from None
+            retry_at = sealed.lease_until
+            retry_reason = "lease_race"
+        return RunLaunchTickOutcome(
+            disposition=RunLaunchTickDisposition.RETRY_SCHEDULED,
+            tenant_id=self._tenant_id,
+            conversation_id=sealed.conversation_id,
+            turn_id=sealed.turn_id,
+            attempt_count=sealed.attempt_count,
+            retry_at=retry_at,
+            reason_code=retry_reason,
+        )
+
+    def _idle(self) -> RunLaunchTickOutcome:
+        return RunLaunchTickOutcome(
+            disposition=RunLaunchTickDisposition.IDLE,
+            tenant_id=self._tenant_id,
+        )
+
+
+def _advance(fence: ActiveRunFence, *targets: RunStatus) -> ActiveRunFence:
+    current = fence
+    for target in targets:
+        try:
+            assert_run_transition(current.status, target)
+        except InvalidRunTransition as exc:
+            raise RunLaunchWorkerContractError(str(exc)) from exc
+        current = current.model_copy(
+            update={"status": target, "run_revision": current.run_revision + 1}
+        )
+    return current
+
+
+def _reason_of(exc: Exception) -> ReasonCode:
+    if isinstance(exc, ReadOnlyRuntimeError):
+        return "read_only_runtime_error"
+    return "run_launch_error"
+
+
+def _validate_sealed_turn(
+    sealed: SealedTurnView,
+    *,
+    tenant_id: str,
+    worker_id: str,
+    observed_at: datetime,
+) -> None:
+    if sealed.tenant_id != tenant_id or sealed.snapshot.tenant_id != tenant_id:
+        raise RunLaunchWorkerContractError("claimed turn crossed tenant scope")
+    if sealed.snapshot.conversation_id != sealed.conversation_id:
+        raise RunLaunchWorkerContractError("claimed turn envelope contradicts its snapshot")
+    if sealed.snapshot.turn_id != sealed.turn_id:
+        raise RunLaunchWorkerContractError("claimed turn envelope contradicts its turn id")
+    if sealed.attempt_count < 1:
+        raise RunLaunchWorkerContractError("claimed turn did not record its attempt")
+    available_at = _validate_datetime(sealed.available_at, field_name="sealed.available_at")
+    if available_at > observed_at:
+        raise RunLaunchWorkerContractError("claimed turn is not due")
+    if sealed.lease_owner != worker_id or sealed.lease_until is None:
+        raise RunLaunchWorkerContractError("claimed turn is not leased by this worker")
+    lease_until = _validate_datetime(sealed.lease_until, field_name="sealed.lease_until")
+    if lease_until <= observed_at:
+        raise RunLaunchWorkerContractError("claimed turn lease is already expired")
+
+
+def _validate_opaque_id(value: object, *, field_name: str) -> str:
+    try:
+        return _OPAQUE_ID_ADAPTER.validate_python(value, strict=True)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} must be a strict opaque id") from exc
+
+
+def _validate_datetime(value: object, *, field_name: str) -> datetime:
+    try:
+        return _UTC_DATETIME_ADAPTER.validate_python(value, strict=True)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} must be a timezone-aware datetime") from exc
+
+
+def _validate_duration(value: object, *, field_name: str) -> timedelta:
+    if not isinstance(value, timedelta) or value <= timedelta(0):
+        raise ValueError(f"{field_name} must be a positive timedelta")
+    return value

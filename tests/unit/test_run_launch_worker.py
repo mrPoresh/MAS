@@ -1,0 +1,371 @@
+from __future__ import annotations
+
+import unittest
+from datetime import datetime, timedelta
+
+from intent_platform.application.action_commit import ActionCommitGate
+from intent_platform.application.action_pipeline import (
+    ActionPipeline,
+    ActionPipelineDisposition,
+)
+from intent_platform.application.action_proposer import ActionProposer
+from intent_platform.application.default_action_policies import (
+    DENY_BY_DEFAULT_POLICY_REF,
+    DefaultActingScenarioRepository,
+    default_action_dependency_lock,
+    default_action_policy_catalog,
+)
+from intent_platform.application.policy_engine import (
+    DenyByDefaultPolicyEngine,
+    StaticEmergencyDeny,
+)
+from intent_platform.application.run_launch_worker import (
+    RunLaunchTickDisposition,
+    RunLaunchTickOutcome,
+    RunLaunchWorker,
+    RunLaunchWorkerContractError,
+)
+from intent_platform.application.turn_run_launcher import RunSubject, TurnRunLauncher
+from intent_platform.domain.assembly import ActiveRunFence
+from intent_platform.domain.context import RunContext, TurnSnapshot
+from intent_platform.domain.enums import RunStatus
+from pydantic import ValidationError
+
+from tests.unit.test_action_pipeline import TENANT, _Activation, _activation, _Outbox
+from tests.unit.test_turn_run_launcher import (
+    NOW,
+    _RuntimeFactory,
+    _ScriptedRevisions,
+    _snapshot,
+)
+
+LEASE = timedelta(seconds=60)
+CONVERSATION = "conversation-1"
+
+
+class _Sealed:
+    def __init__(
+        self,
+        snapshot: TurnSnapshot,
+        *,
+        attempt_count: int = 1,
+        available_at: datetime = NOW,
+        lease_owner: str | None = "worker-1",
+        lease_until: datetime | None = None,
+    ) -> None:
+        self.tenant_id = snapshot.tenant_id
+        self.conversation_id = snapshot.conversation_id
+        self.turn_id = snapshot.turn_id
+        self.snapshot = snapshot
+        self.attempt_count = attempt_count
+        self.available_at = available_at
+        self.lease_owner = lease_owner
+        self.lease_until = lease_until if lease_until is not None else NOW + LEASE
+
+
+class _Repository:
+    def __init__(self, sealed: _Sealed | None) -> None:
+        self.tenant_id = TENANT
+        self._sealed = sealed
+        self.runs: list[tuple[RunContext, ActiveRunFence, str]] = []
+        self.releases: list[str] = []
+
+    def claim_sealed_turn(
+        self,
+        *,
+        worker_id: object,
+        now: datetime,
+        lease_until: datetime,
+    ) -> _Sealed | None:
+        if self._sealed is None:
+            return None
+        claimed = self._sealed
+        self._sealed = None
+        claimed.lease_owner = str(worker_id)
+        claimed.lease_until = lease_until
+        return claimed
+
+    def record_run(
+        self,
+        *,
+        turn_id: object,
+        worker_id: object,
+        context: RunContext,
+        fence: ActiveRunFence,
+        reason_code: str,
+        now: datetime,
+    ) -> _Sealed:
+        self.runs.append((context, fence, reason_code))
+        return _Sealed(context_snapshot(context))
+
+    def release_for_retry(
+        self,
+        *,
+        turn_id: object,
+        worker_id: object,
+        now: datetime,
+        available_at: datetime,
+        reason_code: str,
+    ) -> _Sealed:
+        self.releases.append(reason_code)
+        sealed = _Sealed(_snapshot(), available_at=available_at)
+        sealed.lease_owner = None
+        return sealed
+
+
+def context_snapshot(context: RunContext) -> TurnSnapshot:
+    return _snapshot()
+
+
+class _Subjects:
+    def __init__(self, *, revision: int = 7) -> None:
+        self._revision = revision
+        self.calls: list[str] = []
+
+    def subject_for(self, *, tenant_id: str, conversation_id: str) -> RunSubject:
+        self.calls.append(conversation_id)
+        return RunSubject(
+            tenant_id=tenant_id,
+            subject_id="user-1",
+            revision=self._revision,
+        )
+
+
+def _launcher(revisions: _ScriptedRevisions) -> TurnRunLauncher:
+    return TurnRunLauncher(
+        runtimes=_RuntimeFactory(DefaultActingScenarioRepository()),
+        dependency_lock_factory=default_action_dependency_lock,
+        revisions=revisions,
+    )
+
+
+def _pipeline(outbox: _Outbox) -> ActionPipeline:
+    return ActionPipeline(
+        proposer=ActionProposer(catalog=default_action_policy_catalog(TENANT)),
+        engine=DenyByDefaultPolicyEngine(
+            deny_by_default_ref=DENY_BY_DEFAULT_POLICY_REF,
+            catalog=default_action_policy_catalog(TENANT),
+            emergency=StaticEmergencyDeny(),
+        ),
+        gate=ActionCommitGate(activation=_Activation(_activation(conversation_revision=2))),
+        outbox=outbox,
+    )
+
+
+def _worker(
+    repository: _Repository,
+    *,
+    revisions: _ScriptedRevisions | None = None,
+    pipeline: ActionPipeline | None = None,
+    worker_id: str = "worker-1",
+) -> RunLaunchWorker:
+    return RunLaunchWorker(
+        repository,
+        launcher=_launcher(revisions if revisions is not None else _ScriptedRevisions(2)),
+        subjects=_Subjects(),
+        pipeline=pipeline,
+        worker_id=worker_id,
+        language="ru",
+        lease_duration=LEASE,
+    )
+
+
+class RunLaunchWorkerTests(unittest.TestCase):
+    def test_an_empty_queue_is_idle(self) -> None:
+        outcome = _worker(_Repository(None)).process_once(NOW)
+
+        self.assertEqual(RunLaunchTickDisposition.IDLE, outcome.disposition)
+        self.assertIsNone(outcome.turn_id)
+
+    def test_a_sealed_turn_becomes_a_recorded_run(self) -> None:
+        repository = _Repository(_Sealed(_snapshot()))
+
+        outcome = _worker(repository).process_once(NOW)
+
+        self.assertEqual(RunLaunchTickDisposition.RUN_COMPLETED, outcome.disposition)
+        self.assertEqual("turn-1", outcome.turn_id)
+        self.assertEqual(CONVERSATION, outcome.conversation_id)
+        self.assertIsNotNone(outcome.run_id)
+        self.assertEqual(1, len(repository.runs))
+
+    def test_the_recorded_run_carries_the_sealed_revision(self) -> None:
+        repository = _Repository(_Sealed(_snapshot(sequences=(1, 2, 3))))
+
+        _worker(repository, revisions=_ScriptedRevisions(3)).process_once(NOW)
+
+        context, fence, _ = repository.runs[0]
+        self.assertEqual(3, context.conversation_revision)
+        self.assertEqual(7, context.subject_revision)
+        self.assertEqual(3, fence.turn_high_watermark)
+
+    def test_a_read_only_run_reaches_verified_without_a_pipeline(self) -> None:
+        repository = _Repository(_Sealed(_snapshot()))
+
+        outcome = _worker(repository).process_once(NOW)
+
+        _, fence, reason = repository.runs[0]
+        self.assertEqual(RunStatus.VERIFIED, fence.status)
+        self.assertEqual("read_only_run_completed", reason)
+        self.assertIsNone(outcome.action)
+
+    def test_a_superseded_turn_never_reaches_the_action_path(self) -> None:
+        repository = _Repository(_Sealed(_snapshot()))
+        outbox = _Outbox()
+
+        outcome = _worker(
+            repository,
+            revisions=_ScriptedRevisions(9),
+            pipeline=_pipeline(outbox),
+        ).process_once(NOW)
+
+        self.assertEqual(RunLaunchTickDisposition.RUN_SUPERSEDED, outcome.disposition)
+        self.assertEqual("late_fragment_before_action_commit", outcome.reason_code)
+        self.assertIsNone(outcome.action)
+        self.assertEqual(0, len(outbox.commands))
+        _, fence, _ = repository.runs[0]
+        self.assertEqual(RunStatus.CREATED, fence.status)
+
+    def test_a_handoff_run_drives_the_action_path(self) -> None:
+        repository = _Repository(_Sealed(_snapshot()))
+        outbox = _Outbox()
+
+        outcome = _worker(repository, pipeline=_pipeline(outbox)).process_once(NOW)
+
+        self.assertEqual(RunLaunchTickDisposition.RUN_COMPLETED, outcome.disposition)
+        self.assertIsNotNone(outcome.action)
+        _, fence, _ = repository.runs[0]
+        self.assertIn(
+            fence.status,
+            {RunStatus.VERIFIED, RunStatus.PROPOSED, RunStatus.COMMAND_READY},
+        )
+
+    def test_a_subject_lookup_uses_the_sealed_conversation(self) -> None:
+        subjects = _Subjects()
+        worker = RunLaunchWorker(
+            _Repository(_Sealed(_snapshot())),
+            launcher=_launcher(_ScriptedRevisions(2)),
+            subjects=subjects,
+            worker_id="worker-1",
+            language="ru",
+            lease_duration=LEASE,
+        )
+
+        worker.process_once(NOW)
+
+        self.assertEqual([CONVERSATION], subjects.calls)
+
+    def test_a_launch_failure_is_released_for_retry(self) -> None:
+        # A subject from another tenant makes the launcher refuse the sealed turn.
+        class _ForeignSubjects:
+            def subject_for(self, *, tenant_id: str, conversation_id: str) -> RunSubject:
+                return RunSubject(
+                    tenant_id="tenant-b",
+                    subject_id="user-1",
+                    revision=7,
+                )
+
+        repository = _Repository(_Sealed(_snapshot()))
+        worker = RunLaunchWorker(
+            repository,
+            launcher=_launcher(_ScriptedRevisions(2)),
+            subjects=_ForeignSubjects(),
+            worker_id="worker-1",
+            language="ru",
+            lease_duration=LEASE,
+            retry_delay=timedelta(seconds=5),
+        )
+
+        outcome = worker.process_once(NOW)
+
+        self.assertEqual(RunLaunchTickDisposition.RETRY_SCHEDULED, outcome.disposition)
+        self.assertEqual("run_launch_error", outcome.reason_code)
+        self.assertEqual(NOW + timedelta(seconds=5), outcome.retry_at)
+        self.assertEqual(["run_launch_error"], repository.releases)
+        self.assertEqual(0, len(repository.runs))
+
+
+class RunLaunchContractTests(unittest.TestCase):
+    def test_a_turn_leased_by_another_worker_is_refused(self) -> None:
+        sealed = _Sealed(_snapshot())
+
+        class _ForeignLease(_Repository):
+            def claim_sealed_turn(self, **kwargs: object) -> _Sealed:
+                sealed.lease_owner = "worker-9"
+                return sealed
+
+        with self.assertRaises(RunLaunchWorkerContractError):
+            _worker(_ForeignLease(sealed)).process_once(NOW)
+
+    def test_a_turn_that_is_not_due_is_refused(self) -> None:
+        sealed = _Sealed(_snapshot(), available_at=NOW + timedelta(seconds=30))
+
+        class _EarlyTurn(_Repository):
+            def claim_sealed_turn(self, **kwargs: object) -> _Sealed:
+                return sealed
+
+        with self.assertRaises(RunLaunchWorkerContractError):
+            _worker(_EarlyTurn(sealed)).process_once(NOW)
+
+    def test_a_cross_tenant_snapshot_is_refused(self) -> None:
+        sealed = _Sealed(_snapshot())
+        sealed.tenant_id = "tenant-b"
+
+        class _ForeignTurn(_Repository):
+            def claim_sealed_turn(self, **kwargs: object) -> _Sealed:
+                sealed.lease_owner = "worker-1"
+                sealed.lease_until = NOW + LEASE
+                return sealed
+
+        with self.assertRaises(RunLaunchWorkerContractError):
+            _worker(_ForeignTurn(sealed)).process_once(NOW)
+
+    def test_worker_configuration_is_validated(self) -> None:
+        for kwargs in (
+            {"lease_duration": timedelta(0)},
+            {"retry_delay": timedelta(seconds=-1)},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                RunLaunchWorker(
+                    _Repository(None),
+                    launcher=_launcher(_ScriptedRevisions(2)),
+                    subjects=_Subjects(),
+                    worker_id="worker-1",
+                    language="ru",
+                    **kwargs,  # type: ignore[arg-type]
+                )
+
+    def test_an_idle_tick_cannot_identify_work(self) -> None:
+        with self.assertRaises(ValidationError):
+            RunLaunchTickOutcome(
+                disposition=RunLaunchTickDisposition.IDLE,
+                tenant_id=TENANT,
+                turn_id="turn-1",
+            )
+
+    def test_a_superseded_run_cannot_report_an_action(self) -> None:
+        with self.assertRaises(ValidationError):
+            RunLaunchTickOutcome(
+                disposition=RunLaunchTickDisposition.RUN_SUPERSEDED,
+                tenant_id=TENANT,
+                conversation_id=CONVERSATION,
+                turn_id="turn-1",
+                run_id="run-1",
+                reason_code="late_fragment_before_action_commit",
+                action=ActionPipelineDisposition.ENQUEUED,
+            )
+
+    def test_only_a_retry_carries_a_retry_time(self) -> None:
+        with self.assertRaises(ValidationError):
+            RunLaunchTickOutcome(
+                disposition=RunLaunchTickDisposition.RUN_COMPLETED,
+                tenant_id=TENANT,
+                conversation_id=CONVERSATION,
+                turn_id="turn-1",
+                run_id="run-1",
+                reason_code="read_only_run_completed",
+                retry_at=NOW,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
