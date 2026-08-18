@@ -72,6 +72,8 @@ Start and verify the dedicated MongoDB 8 replica set. The host port is `27018` s
 powershell -ExecutionPolicy Bypass -File scripts\mongo-config-check.ps1
 powershell -ExecutionPolicy Bypass -File scripts\mongo-bootstrap.ps1
 powershell -ExecutionPolicy Bypass -File scripts\mongo-seed.ps1 -PythonPath .\.venv\Scripts\python.exe
+# One-off, only for a database that ran the action path before run_budgets existed.
+powershell -ExecutionPolicy Bypass -File scripts\mongo-migrate-run-budgets.ps1
 powershell -ExecutionPolicy Bypass -File scripts\mongo-smoke.ps1
 ```
 
