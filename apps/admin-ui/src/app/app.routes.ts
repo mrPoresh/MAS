@@ -15,6 +15,12 @@ export const routes: Routes = [
       import('./pages/users.page').then((module) => module.UsersPage),
   },
   {
+    path: 'catalogs',
+    title: 'Catalogs · Intent Platform Lab',
+    loadComponent: () =>
+      import('./pages/catalogs.page').then((module) => module.CatalogsPage),
+  },
+  {
     path: 'simulator',
     title: 'Simulator · Intent Platform Lab',
     loadComponent: () =>

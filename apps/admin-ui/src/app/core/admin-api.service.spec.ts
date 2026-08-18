@@ -37,6 +37,36 @@ describe('AdminApiService', () => {
     request.flush({ tenant_id: 'tenant-a', items: [], next_after_user_id: null });
   });
 
+  it('uses the backend keyset names for promotion pages', () => {
+    api.listPromotions('promo-a', 25).subscribe();
+
+    const request = http.expectOne(
+      '/api/v1/admin/promotions?limit=25&after_promotion_id=promo-a',
+    );
+    expect(request.request.method).toBe('GET');
+    request.flush({ tenant_id: 'tenant-a', items: [], next_after_promotion_id: null });
+  });
+
+  it('escapes the promotion id in the enable path', () => {
+    api.setPromotionEnabled('promo/../admin', false).subscribe();
+
+    const request = http.expectOne(
+      '/api/v1/admin/promotions/promo%2F..%2Fadmin/enabled',
+    );
+    expect(request.request.method).toBe('POST');
+    expect(request.request.body).toEqual({ enabled: false });
+    request.flush({
+      tenant_id: 'tenant-a',
+      promotion_id: 'promo/../admin',
+      eligible_countries: ['PL'],
+      presentations: [{ language: 'ru', name: 'A', description: 'B' }],
+      enabled: false,
+      active_from: '2026-08-17T12:00:00Z',
+      active_until: null,
+      revision: 2,
+    });
+  });
+
   it('keeps trusted identity context in simulator headers', () => {
     const payload = {
       simulation_id: 'simulation-1',

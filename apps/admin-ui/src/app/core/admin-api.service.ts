@@ -3,12 +3,16 @@ import { inject, Injectable } from '@angular/core';
 import { Observable } from 'rxjs';
 
 import {
+  AdminPromotion,
+  AdminPromotionPage,
   AdminUser,
   AdminUserPage,
+  CreateAdminPromotionRequest,
   CreateAdminUserRequest,
   CreateSimulatorRunRequest,
   HealthResponse,
   PublicConfigResponse,
+  SetAdminPromotionEnabledRequest,
   SimulatorRunResponse,
 } from './api.models';
 import { RUNTIME_CONFIG } from './runtime-config';
@@ -38,6 +42,37 @@ export class AdminApiService {
 
   createUser(payload: CreateAdminUserRequest): Observable<AdminUser> {
     return this.http.post<AdminUser>(`${this.baseUrl}/v1/admin/users`, payload);
+  }
+
+  listPromotions(
+    afterPromotionId: string | null,
+    limit = 25,
+  ): Observable<AdminPromotionPage> {
+    let params = new HttpParams().set('limit', limit);
+    if (afterPromotionId) {
+      params = params.set('after_promotion_id', afterPromotionId);
+    }
+    return this.http.get<AdminPromotionPage>(`${this.baseUrl}/v1/admin/promotions`, {
+      params,
+    });
+  }
+
+  createPromotion(payload: CreateAdminPromotionRequest): Observable<AdminPromotion> {
+    return this.http.post<AdminPromotion>(
+      `${this.baseUrl}/v1/admin/promotions`,
+      payload,
+    );
+  }
+
+  setPromotionEnabled(
+    promotionId: string,
+    enabled: boolean,
+  ): Observable<AdminPromotion> {
+    const payload: SetAdminPromotionEnabledRequest = { enabled };
+    return this.http.post<AdminPromotion>(
+      `${this.baseUrl}/v1/admin/promotions/${encodeURIComponent(promotionId)}/enabled`,
+      payload,
+    );
   }
 
   createSimulatorRun(

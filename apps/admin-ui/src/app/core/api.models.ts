@@ -46,6 +46,42 @@ export interface CreateAdminUserRequest {
   readonly is_active: boolean;
 }
 
+export interface AdminPromotionPresentation {
+  readonly language: string;
+  readonly name: string;
+  readonly description: string;
+}
+
+export interface AdminPromotion {
+  readonly tenant_id: string;
+  readonly promotion_id: string;
+  readonly eligible_countries: readonly string[];
+  readonly presentations: readonly AdminPromotionPresentation[];
+  readonly enabled: boolean;
+  readonly active_from: string;
+  readonly active_until: string | null;
+  readonly revision: number;
+}
+
+export interface AdminPromotionPage {
+  readonly tenant_id: string;
+  readonly items: readonly AdminPromotion[];
+  readonly next_after_promotion_id: string | null;
+}
+
+export interface CreateAdminPromotionRequest {
+  readonly promotion_id: string;
+  readonly eligible_countries: readonly string[];
+  readonly presentations: readonly AdminPromotionPresentation[];
+  readonly enabled: boolean;
+  readonly active_from: string;
+  readonly active_until: string | null;
+}
+
+export interface SetAdminPromotionEnabledRequest {
+  readonly enabled: boolean;
+}
+
 export type SimulatorMessageRole = 'user' | 'assistant';
 
 export interface SimulatorHistoryMessage {
