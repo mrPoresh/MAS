@@ -54,7 +54,7 @@ def load_frozen_suite(suite_dir: Path) -> FrozenSuite:
         path = suite_dir / pin.file_name
         if not path.is_file():
             raise SuiteLoadError(SuiteLoadErrorCode.FILE_MISSING, pin.file_name)
-        if hashlib.sha256(path.read_bytes()).hexdigest() != pin.sha256:
+        if _text_file_sha256(path) != pin.sha256:
             raise SuiteLoadError(SuiteLoadErrorCode.HASH_MISMATCH, pin.file_name)
         artifact_paths[pin.name] = path
 
@@ -86,6 +86,12 @@ def load_candidate_observations(path: Path) -> tuple[CandidateObservation, ...]:
     if len(case_ids) != len(set(case_ids)):
         raise SuiteLoadError(SuiteLoadErrorCode.DUPLICATE_ID, path.name)
     return observations
+
+
+def _text_file_sha256(path: Path) -> str:
+    """Hash text artifacts with platform-independent newline semantics."""
+    payload = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _load_manifest(path: Path) -> FrozenSuiteManifest:
@@ -295,6 +301,6 @@ def _validate_dependencies(manifest: FrozenSuiteManifest) -> None:
         if (
             pin.version != version
             or not path.is_file()
-            or hashlib.sha256(path.read_bytes()).hexdigest() != pin.fingerprint
+            or _text_file_sha256(path) != pin.fingerprint
         ):
             raise SuiteLoadError(SuiteLoadErrorCode.DEPENDENCY_MISMATCH, name)

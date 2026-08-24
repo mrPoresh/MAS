@@ -514,6 +514,20 @@ class FrozenEvaluationSuiteTests(unittest.TestCase):
                 load_frozen_suite(copied)
         self.assertEqual(raised.exception.code, SuiteLoadErrorCode.HASH_MISMATCH)
 
+    def test_frozen_artifact_hashes_are_stable_across_crlf_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            copied = Path(directory) / "p6"
+            shutil.copytree(SUITE_DIR, copied)
+            for name in ("cases.jsonl", "trajectories.json", "baseline-observations.jsonl"):
+                artifact_path = copied / name
+                payload = artifact_path.read_bytes().replace(b"\r\n", b"\n")
+                artifact_path.write_bytes(payload.replace(b"\n", b"\r\n"))
+
+            suite = load_frozen_suite(copied)
+
+        self.assertEqual(140, len(suite.cases))
+        self.assertEqual(140, len(suite.observations))
+
     def test_direct_production_dependency_pin_change_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             copied = Path(directory) / "p6"
