@@ -6,7 +6,13 @@ from decimal import Decimal
 
 from bson import BSON
 from bson.codec_options import CodecOptions
+from intent_platform.domain.assembly import ClarificationEpisodeState
+from intent_platform.domain.enums import (
+    ClarificationEpisodeStatus,
+    ClarificationQuestionType,
+)
 from intent_platform.storage.business_codec import (
+    LegacyClarificationMigrationRequired,
     business_document_payload,
     conversation_from_document,
     document_from_document,
@@ -387,6 +393,89 @@ class BusinessBsonCodecTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             payout_from_document(decoded)
 
+    def test_active_clarification_episode_round_trips_through_bson(self) -> None:
+        record = _conversation(
+            revision=3,
+            clarification_episode=ClarificationEpisodeState(
+                episode_id="clarification-1",
+                consecutive_unresolved_turns=2,
+                last_counted_revision=3,
+                last_question_type=ClarificationQuestionType.SPECIFIC_DETAILS,
+                started_at=NOW - timedelta(minutes=1),
+                status=ClarificationEpisodeStatus.ACTIVE,
+            ),
+        )
+        payload = business_document_payload(record)
+        restored = conversation_from_document(
+            BSON.encode(payload).decode(codec_options=CodecOptions(tz_aware=True, tzinfo=UTC))
+        )
+
+        self.assertEqual(record, restored)
+        self.assertEqual(
+            ClarificationEpisodeStatus.ACTIVE,
+            restored.clarification_episode.status,
+        )
+        self.assertEqual(
+            NOW - timedelta(minutes=1),
+            restored.clarification_episode.started_at,
+        )
+
+    def test_missing_or_zero_legacy_clarification_state_decodes_as_idle(self) -> None:
+        for legacy in (None, 0):
+            with self.subTest(legacy=legacy):
+                payload = business_document_payload(_conversation())
+                payload.pop("clarification_episode")
+                if legacy is not None:
+                    payload["clarification_attempts"] = legacy
+
+                restored = conversation_from_document(payload)
+
+                self.assertEqual(
+                    ClarificationEpisodeState(),
+                    restored.clarification_episode,
+                )
+
+    def test_nonzero_legacy_clarification_state_requires_migration(self) -> None:
+        payload = business_document_payload(_conversation())
+        payload.pop("clarification_episode")
+        payload["clarification_attempts"] = 2
+
+        with self.assertRaises(LegacyClarificationMigrationRequired):
+            conversation_from_document(payload)
+
+    def test_dual_clarification_state_authorities_are_rejected(self) -> None:
+        payload = business_document_payload(_conversation())
+        payload["clarification_attempts"] = 0
+
+        with self.assertRaisesRegex(ValueError, "two clarification state authorities"):
+            conversation_from_document(payload)
+
+    def test_clarification_episode_bson_scalars_are_decoded_strictly(self) -> None:
+        record = _conversation(
+            revision=1,
+            clarification_episode=ClarificationEpisodeState(
+                episode_id="clarification-1",
+                consecutive_unresolved_turns=1,
+                last_counted_revision=1,
+                last_question_type=ClarificationQuestionType.REPHRASE,
+                started_at=NOW - timedelta(minutes=1),
+                status=ClarificationEpisodeStatus.ACTIVE,
+            ),
+        )
+        invalid_status = business_document_payload(record)
+        status_episode = invalid_status["clarification_episode"]
+        assert isinstance(status_episode, dict)
+        status_episode["status"] = "provider-private-state"
+        with self.assertRaises(ValueError):
+            conversation_from_document(invalid_status)
+
+        invalid_datetime = business_document_payload(record)
+        datetime_episode = invalid_datetime["clarification_episode"]
+        assert isinstance(datetime_episode, dict)
+        datetime_episode["started_at"] = "2026-08-17T11:59:00Z"
+        with self.assertRaises(TypeError):
+            conversation_from_document(invalid_datetime)
+
 
 class ConversationContractTests(unittest.TestCase):
     def test_inbound_message_requires_source_event_identity(self) -> None:
@@ -427,6 +516,36 @@ class ConversationContractTests(unittest.TestCase):
                 created_at=NOW,
                 updated_at=NOW - timedelta(seconds=1),
             )
+
+    def test_clarification_watermark_cannot_exceed_conversation_revision(self) -> None:
+        with self.assertRaises(ValidationError):
+            _conversation(
+                revision=1,
+                clarification_episode=ClarificationEpisodeState(last_counted_revision=2),
+            )
+
+    def test_closed_or_operator_owned_conversation_cannot_keep_active_episode(self) -> None:
+        episode = ClarificationEpisodeState(
+            episode_id="clarification-1",
+            consecutive_unresolved_turns=1,
+            last_counted_revision=1,
+            last_question_type=ClarificationQuestionType.REPHRASE,
+            started_at=NOW - timedelta(minutes=1),
+            status=ClarificationEpisodeStatus.ACTIVE,
+        )
+        closed = _conversation(clarification_episode=episode).model_dump(mode="python")
+        closed["closed_at"] = NOW
+        with self.assertRaises(ValidationError):
+            ConversationRecord.model_validate(closed)
+        operator_owned = _conversation(clarification_episode=episode).model_dump(mode="python")
+        operator_owned.update(
+            {
+                "requires_operator": True,
+                "operator_required_at": NOW,
+            }
+        )
+        with self.assertRaises(ValidationError):
+            ConversationRecord.model_validate(operator_owned)
 
 
 class DeterministicFixtureTests(unittest.TestCase):
@@ -580,6 +699,23 @@ def _document(
         safe_reason=safe_reason,
         revision=1,
         submitted_at=NOW - timedelta(minutes=1),
+        updated_at=NOW,
+    )
+
+
+def _conversation(
+    *,
+    revision: int = 1,
+    clarification_episode: ClarificationEpisodeState | None = None,
+) -> ConversationRecord:
+    return ConversationRecord(
+        tenant_id="tenant-a",
+        conversation_id="conversation-1",
+        user_id="user-1",
+        preferred_language="en",
+        revision=revision,
+        clarification_episode=clarification_episode or ClarificationEpisodeState(),
+        created_at=NOW - timedelta(minutes=5),
         updated_at=NOW,
     )
 

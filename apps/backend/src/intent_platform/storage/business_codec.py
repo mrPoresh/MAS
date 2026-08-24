@@ -4,6 +4,11 @@ from collections.abc import Mapping
 from datetime import datetime
 from enum import Enum
 
+from intent_platform.domain.assembly import ClarificationEpisodeState
+from intent_platform.domain.enums import (
+    ClarificationEpisodeStatus,
+    ClarificationQuestionType,
+)
 from intent_platform.storage.business_models import (
     BusinessMessageRecord,
     ConversationRecord,
@@ -17,6 +22,8 @@ from intent_platform.storage.business_models import (
     SafeStatusReason,
 )
 
+_MISSING = object()
+
 type BusinessRecord = (
     PromotionRecord
     | PayoutRecord
@@ -24,6 +31,10 @@ type BusinessRecord = (
     | ConversationRecord
     | BusinessMessageRecord
 )
+
+
+class LegacyClarificationMigrationRequired(ValueError):
+    """A non-empty scalar episode cannot be reconstructed without guessing."""
 
 
 def business_document_payload(record: BusinessRecord) -> dict[str, object]:
@@ -83,7 +94,23 @@ def document_from_document(payload: Mapping[str, object]) -> DocumentRecord:
 
 
 def conversation_from_document(payload: Mapping[str, object]) -> ConversationRecord:
-    return ConversationRecord.model_validate(_document_without_mongo_id(payload))
+    values = _document_without_mongo_id(payload)
+    legacy_attempts = values.pop("clarification_attempts", _MISSING)
+    nested = values.get("clarification_episode", _MISSING)
+    if nested is _MISSING:
+        if legacy_attempts is not _MISSING:
+            if not isinstance(legacy_attempts, int) or isinstance(legacy_attempts, bool):
+                raise TypeError("stored clarification_attempts must be an integer")
+            if legacy_attempts != 0:
+                raise LegacyClarificationMigrationRequired(
+                    "nonzero legacy clarification state requires migration"
+                )
+        values["clarification_episode"] = ClarificationEpisodeState()
+    elif legacy_attempts is not _MISSING:
+        raise ValueError("conversation has two clarification state authorities")
+    else:
+        values["clarification_episode"] = _clarification_episode_from_value(nested)
+    return ConversationRecord.model_validate(values)
 
 
 def message_from_document(payload: Mapping[str, object]) -> BusinessMessageRecord:
@@ -128,6 +155,33 @@ def _safe_reason_from_value(value: object) -> SafeStatusReason | None:
     if not isinstance(value, Mapping):
         raise TypeError("stored safe reason must be a document or null")
     return SafeStatusReason.model_validate(dict(value))
+
+
+def _clarification_episode_from_value(value: object) -> ClarificationEpisodeState:
+    if isinstance(value, ClarificationEpisodeState):
+        return value
+    if not isinstance(value, Mapping):
+        raise TypeError("stored clarification_episode must be a document")
+    if any(not isinstance(key, str) for key in value):
+        raise TypeError("stored clarification_episode keys must be strings")
+    values = dict(value)
+    if "status" in values:
+        values["status"] = _enum_field(
+            values["status"],
+            enum_type=ClarificationEpisodeStatus,
+            field_name="clarification_episode.status",
+        )
+    question_type = values.get("last_question_type")
+    if question_type is not None:
+        values["last_question_type"] = _enum_field(
+            question_type,
+            enum_type=ClarificationQuestionType,
+            field_name="clarification_episode.last_question_type",
+        )
+    started_at = values.get("started_at")
+    if started_at is not None and not isinstance(started_at, datetime):
+        raise TypeError("stored clarification_episode.started_at must be a datetime")
+    return ClarificationEpisodeState.model_validate(values)
 
 
 def _enum_field[

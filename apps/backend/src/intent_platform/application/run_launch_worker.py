@@ -22,10 +22,22 @@ from intent_platform.application.turn_run_launcher import (
     RunSubject,
     TurnRunLauncher,
 )
-from intent_platform.domain.assembly import ActiveRunFence
+from intent_platform.domain.assembly import (
+    ActiveRunFence,
+    ClarificationEpisodeState,
+    ClarificationEpisodeTransition,
+    commit_clarification_transition,
+    commit_resolution_transition,
+)
 from intent_platform.domain.base import ContractModel, OpaqueId, ReasonCode, UtcDateTime
 from intent_platform.domain.context import RunContext, TurnSnapshot
-from intent_platform.domain.enums import RunStatus
+from intent_platform.domain.decisions import VerificationResult
+from intent_platform.domain.enums import (
+    ClarificationEpisodeStatus,
+    IntentId,
+    RunStatus,
+    VerificationDecision,
+)
 from intent_platform.domain.state_machine import InvalidRunTransition, assert_run_transition
 
 _OPAQUE_ID_ADAPTER = TypeAdapter(OpaqueId)
@@ -93,6 +105,7 @@ class RunConversation(ContractModel):
 
     subject: RunSubject
     language: LanguageCode
+    clarification_episode: ClarificationEpisodeState
 
 
 class RunBudgetOpener(Protocol):
@@ -137,6 +150,7 @@ class SealedTurnRepository(Protocol):
         fence: ActiveRunFence,
         reason_code: str,
         audit: RunAudit | None,
+        clarification: ClarificationEpisodeTransition | None,
         now: datetime,
     ) -> SealedTurnView: ...
 
@@ -359,11 +373,62 @@ class RunLaunchWorker:
             )
 
         verified = _advance(prepared.fence, *_READ_ONLY_PROGRESSION)
+        verification = runtime.outcome.verification
+        if not _turn_was_understood(verification):
+            if (
+                conversation.clarification_episode.status
+                == ClarificationEpisodeStatus.HANDOFF_COMMITTED
+            ):
+                reason = "clarification_handoff_already_committed"
+                return self._record(
+                    sealed,
+                    prepared.context,
+                    _advance(verified, RunStatus.HANDOFF),
+                    disposition=RunLaunchTickDisposition.RUN_COMPLETED,
+                    reason=reason,
+                    observed_at=observed_at,
+                    audit=build_run_audit(
+                        raw_input=sealed.snapshot.text,
+                        reason_code=reason,
+                        runtime=runtime,
+                    ),
+                )
+            clarification_decision, clarification = commit_clarification_transition(
+                tenant_id=prepared.context.tenant_id,
+                conversation_id=prepared.context.conversation_id,
+                turn_id=prepared.context.turn_id,
+                counted_revision=prepared.context.conversation_revision,
+                current=conversation.clarification_episode,
+                started_at=observed_at,
+            )
+            reason = clarification_decision.reason_code
+            return self._record(
+                sealed,
+                prepared.context,
+                _advance(verified, clarification_decision.target_status),
+                disposition=RunLaunchTickDisposition.RUN_COMPLETED,
+                reason=reason,
+                observed_at=observed_at,
+                clarification=clarification,
+                audit=build_run_audit(
+                    raw_input=sealed.snapshot.text,
+                    reason_code=reason,
+                    runtime=runtime,
+                ),
+            )
+
+        clarification = commit_resolution_transition(
+            tenant_id=prepared.context.tenant_id,
+            conversation_id=prepared.context.conversation_id,
+            turn_id=prepared.context.turn_id,
+            counted_revision=prepared.context.conversation_revision,
+            current=conversation.clarification_episode,
+        )
         action: ActionPipelineOutcome | None = None
         if self._pipeline is not None:
             action = self._pipeline.run(
                 prepared.context,
-                runtime.outcome.verification,
+                verification,
                 (
                     runtime.read_execution.evidence_items
                     if runtime.read_execution is not None
@@ -380,6 +445,7 @@ class RunLaunchWorker:
             disposition=RunLaunchTickDisposition.RUN_COMPLETED,
             reason=reason,
             observed_at=observed_at,
+            clarification=clarification,
             action=action.disposition if action is not None else None,
             audit=build_run_audit(
                 raw_input=sealed.snapshot.text,
@@ -398,6 +464,7 @@ class RunLaunchWorker:
         disposition: RunLaunchTickDisposition,
         reason: ReasonCode,
         observed_at: datetime,
+        clarification: ClarificationEpisodeTransition | None = None,
         action: ActionPipelineDisposition | None = None,
         audit: RunAudit | None = None,
     ) -> RunLaunchTickOutcome:
@@ -409,6 +476,7 @@ class RunLaunchWorker:
                 fence=fence,
                 reason_code=reason,
                 audit=audit,
+                clarification=clarification,
                 now=observed_at,
             )
         except RunLaunchRetryableError:
@@ -519,6 +587,20 @@ def _advance(fence: ActiveRunFence, *targets: RunStatus) -> ActiveRunFence:
             update={"status": target, "run_revision": current.run_revision + 1}
         )
     return current
+
+
+def _turn_was_understood(verification: VerificationResult) -> bool:
+    """Whether this turn resolved into something the system could answer.
+
+    Resolved is not the same as favourable. A blocked bonus and a handoff are
+    both answers: the system knew what was asked and said so, and section 49
+    ends the episode on either. Only a turn that produced nothing but a request
+    to rephrase, or nothing but the unknown intent, is unresolved.
+    """
+
+    if verification.aggregate_decision == VerificationDecision.NEEDS_CLARIFICATION:
+        return False
+    return any(result.intent_id != IntentId.UNKNOWN for result in verification.intent_results)
 
 
 def _reason_of(exc: Exception) -> ReasonCode:

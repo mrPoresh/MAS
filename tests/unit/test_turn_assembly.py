@@ -518,8 +518,10 @@ class LateFragmentTests(unittest.TestCase):
         self.assertEqual("commit-1", resolution.action_commit_id)
 
     def test_terminal_uncommitted_run_is_not_an_active_supersession_target(self) -> None:
-        with self.assertRaises(ValidationError):
-            self.active_run(status=RunStatus.NEEDS_CLARIFICATION)
+        terminal = self.active_run(status=RunStatus.NEEDS_CLARIFICATION)
+
+        with self.assertRaises(LateFragmentViolation):
+            resolve_late_fragment(terminal, message(5, "late"))
 
     def test_command_ready_or_later_requires_explicit_commit_boundary(self) -> None:
         for status in (
@@ -626,6 +628,30 @@ class RunContinuationTests(unittest.TestCase):
 
         self.assertEqual(RunContinuationDisposition.AUDIT_ONLY, continuation.disposition)
         self.assertEqual("late_fragment_after_action_commit", continuation.reason_code)
+        self.assertEqual("commit-1", continuation.action_commit_id)
+
+    def test_terminal_uncommitted_run_cannot_be_superseded(self) -> None:
+        terminal = self.active_run(status=RunStatus.NEEDS_CLARIFICATION)
+
+        with self.assertRaises(AssemblyRevisionConflict):
+            resolve_run_continuation(
+                terminal,
+                observed_conversation_revision=5,
+            )
+
+    def test_moved_committed_terminal_run_remains_audit_only(self) -> None:
+        terminal = self.active_run(
+            status=RunStatus.COMPLETED,
+            action_commit=self.commit(),
+            run_revision=6,
+        )
+
+        continuation = resolve_run_continuation(
+            terminal,
+            observed_conversation_revision=5,
+        )
+
+        self.assertEqual(RunContinuationDisposition.AUDIT_ONLY, continuation.disposition)
         self.assertEqual("commit-1", continuation.action_commit_id)
 
     def test_revision_below_the_turn_watermark_fails_closed(self) -> None:

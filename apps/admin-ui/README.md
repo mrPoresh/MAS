@@ -1,11 +1,14 @@
 # Intent Platform Admin UI
 
-Angular 21 standalone control room for the experimental intent-to-action core. This first slice
+Angular 21 standalone control room for the experimental intent-to-action core. The current slice
 contains:
 
 - a responsive application shell and tenant switcher;
 - environment/session setup plus public health and configuration signals;
 - tenant-scoped, keyset-paginated test-user list and create form;
+- tenant-scoped promotion catalog create/list/enable controls;
+- persist-first live chat and conversation/turn inspection;
+- a bounded run inspector for verification, authorization, commands, and receipts;
 - a read-only message/history simulator with an allowlisted trace view.
 
 The visual hierarchy follows the useful parts of `C:\Work\auto-support\admin-ui`, but this app does
@@ -14,12 +17,12 @@ raw scenario/policy editor.
 
 ## Local setup
 
-Requirements: Node.js 20.19+, 22.12+, or 24.x and pnpm 11.
+Requirements: Node.js 20.19+, 22.12+, or 24.x. The repository pins pnpm 10.34.5 through Corepack.
 
 ```powershell
 cd C:\Work\mas\apps\admin-ui
-pnpm install --frozen-lockfile=false
-pnpm start
+corepack pnpm install --frozen-lockfile
+corepack pnpm start
 ```
 
 The development server reads `public/runtime-config.json`. Its default API base is `/api`, which the
@@ -38,7 +41,8 @@ On the Environment page, enter:
 The bearer is kept only in `sessionStorage` and is attached only to URLs below the configured API
 base. The tenant is sent as `X-MAS-Tenant-ID`. Simulator identity is sent separately in the trusted
 `X-MAS-Trusted-Email` and `X-MAS-Source-Language` headers; neither value is accepted from the JSON
-body.
+body. The backend must list the tenant in `MAS_TENANTS`; an unserved tenant receives `403` before
+any application service is called.
 
 ## Backend contracts
 
@@ -46,21 +50,30 @@ body.
 - `GET /health/config`
 - `GET /v1/admin/users?limit=25&after_user_id=...`
 - `POST /v1/admin/users`
+- `GET /v1/admin/promotions?limit=25&after_promotion_id=...`
+- `POST /v1/admin/promotions`
+- `POST /v1/admin/promotions/{promotion_id}/enabled`
+- `GET /v1/admin/conversations?limit=25&after_conversation_id=...`
+- `GET /v1/admin/conversations/{conversation_id}`
+- `GET /v1/admin/runs/{run_id}`
 - `POST /v1/admin/simulator/runs`
+- `POST /v1/ingress/messages`
 
 User amounts are decimal strings. IDs, tenant scope, revisions, and timestamps are server-owned.
 The simulator request carries stable simulation/conversation/message IDs, up to ten history items,
 and one to ten current-turn fragments. Its inspector renders only the explicit safe response DTO;
 it never dumps arbitrary provider or repository payloads.
 
-The simulator is deliberately unavailable in the backend's production environment.
+The simulator is deliberately unavailable in the backend's production environment. The UI has no
+raw scenario/policy editor, arbitrary endpoint runner, or secret-bearing configuration surface.
 
 ## Verification
 
 ```powershell
-pnpm test
-pnpm build
+corepack pnpm test
+corepack pnpm build
 ```
 
 Tests cover runtime configuration, session-only credential storage, header isolation, exact API
-query/header contracts, user payload parsing, and simulator message ceilings.
+query/header contracts, tenant mismatch handling, page state, payload parsing, and simulator and
+ingress ceilings.

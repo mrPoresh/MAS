@@ -13,6 +13,8 @@ class RuntimeScriptTests(unittest.TestCase):
         self.assertIn('[string]$BindHost = "127.0.0.1"', script)
         self.assertIn("intent_platform.api.runtime:create_runtime_app", script)
         self.assertIn("--factory", script)
+        self.assertIn("--env-file $EnvironmentFile", script)
+        self.assertIn('Join-Path $RepositoryRoot ".env"', script)
 
     def test_worker_script_runs_the_standalone_runtime_and_supports_one_tick(self) -> None:
         script = (ROOT / "scripts" / "run-worker.ps1").read_text(encoding="utf-8")
@@ -20,6 +22,8 @@ class RuntimeScriptTests(unittest.TestCase):
         self.assertIn("intent_platform.worker.runtime", script)
         self.assertIn('[switch]$Once', script)
         self.assertIn('$Arguments += "--once"', script)
+        self.assertIn('"--env-file"', script)
+        self.assertIn('$EnvironmentFile', script)
 
     def test_example_environment_has_no_real_secret_and_explicit_tenants(self) -> None:
         example = (ROOT / ".env.example").read_text(encoding="utf-8")
@@ -28,6 +32,7 @@ class RuntimeScriptTests(unittest.TestCase):
             "MAS_LOCAL_INGRESS_TOKEN=replace-with-a-random-token-of-at-least-32-characters",
             example,
         )
+        self.assertIn("MAS_TENANTS=tenant-a,tenant-b", example)
         self.assertIn("MAS_WORKER_TENANTS=tenant-a,tenant-b", example)
         self.assertIn("MAS_OPENAI_API_KEY=\n", example)
 

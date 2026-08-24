@@ -4,7 +4,15 @@ from enum import StrEnum
 from typing import Annotated, Literal
 
 from pydantic import Field, SecretStr, StringConstraints, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+# Deliberately duplicated from the worker's settings rather than imported: the
+# API must not depend on the worker package. Both processes constrain a tenant
+# the same way because it is the same identifier, not because they share code.
+TenantId = Annotated[
+    str,
+    StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$"),
+]
 
 
 class RuntimeEnvironment(StrEnum):
@@ -19,8 +27,6 @@ class AppSettings(BaseSettings):
 
     model_config = SettingsConfigDict(
         env_prefix="MAS_",
-        env_file=".env",
-        env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
         frozen=True,
@@ -28,6 +34,11 @@ class AppSettings(BaseSettings):
 
     env: RuntimeEnvironment = RuntimeEnvironment.LOCAL
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    # Which brands this deployment serves. Required, and deliberately without a
+    # default: a tenant is a security boundary, and a boundary that falls back
+    # to "whatever the caller typed" when unset is not one. Until this existed a
+    # header typo minted a brand - `tenat-a` silently owned three users.
+    tenants: Annotated[tuple[TenantId, ...], NoDecode]
     mongo_uri: SecretStr = SecretStr(
         "mongodb://localhost:27018/?replicaSet=rs0&directConnection=true"
     )
@@ -63,12 +74,42 @@ class AppSettings(BaseSettings):
         Field(ge=393_216, le=1_048_576),
     ] = 393_216
 
+    @field_validator("tenants", mode="before")
+    @classmethod
+    def parse_tenant_allowlist(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        parts = value.split(",")
+        if not parts or any(not part.strip() for part in parts):
+            raise ValueError("MAS_TENANTS must be a non-empty CSV allowlist")
+        return tuple(part.strip() for part in parts)
+
     @field_validator("openai_api_key", "local_ingress_token", mode="before")
     @classmethod
     def empty_secret_is_unset(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @model_validator(mode="after")
+    def validate_tenant_allowlist(self) -> AppSettings:
+        if not self.tenants:
+            raise ValueError("MAS_TENANTS cannot be empty")
+        if len(self.tenants) > 64:
+            raise ValueError("MAS_TENANTS cannot contain more than 64 tenants")
+        if len(self.tenants) != len(set(self.tenants)):
+            raise ValueError("MAS_TENANTS cannot contain duplicates")
+        return self
+
+    def serves_tenant(self, tenant_id: str) -> bool:
+        """Exact membership. A tenant is never matched loosely or case-folded.
+
+        Case folding here would make `Tenant-A` and `tenant-a` the same brand at
+        the boundary while staying different strings in every index, cache key
+        and idempotency key downstream.
+        """
+
+        return tenant_id in self.tenants
 
     @model_validator(mode="after")
     def require_safe_local_ingress_token(self) -> AppSettings:

@@ -2,8 +2,13 @@ from __future__ import annotations
 
 import unittest
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from typing import Any
 
+from intent_platform.domain.assembly import (
+    ClarificationEpisodeState,
+    commit_clarification_transition,
+)
 from intent_platform.storage.errors import RepositoryContractError
 from intent_platform.storage.mongo_run_context import (
     MongoRunConversations,
@@ -13,6 +18,7 @@ from intent_platform.storage.mongo_run_context import (
 TENANT = "tenant-a"
 CONVERSATION = "conversation-1"
 USER = "user-1"
+NOW = datetime(2026, 8, 18, 12, 0, tzinfo=UTC)
 
 
 class _Collection:
@@ -45,6 +51,12 @@ def _seeded(*, language: object = "pl") -> _Database:
         "conversation_id": CONVERSATION,
         "user_id": USER,
         "revision": 4,
+        "last_message_sequence": 4,
+        "requires_operator": False,
+        "operator_required_at": None,
+        "created_at": NOW,
+        "updated_at": NOW,
+        "closed_at": None,
     }
     if language is not None:
         conversation["preferred_language"] = language
@@ -71,6 +83,38 @@ class RunConversationLookupTests(unittest.TestCase):
         self.assertEqual("pl", resolved.language)
         self.assertEqual(USER, resolved.subject.subject_id)
         self.assertEqual(7, resolved.subject.revision)
+        self.assertEqual(ClarificationEpisodeState(), resolved.clarification_episode)
+
+    def test_the_authoritative_nested_episode_is_returned_with_the_context(self) -> None:
+        database = _seeded()
+        _, transition = commit_clarification_transition(
+            tenant_id=TENANT,
+            conversation_id=CONVERSATION,
+            turn_id="turn-4",
+            counted_revision=4,
+            current=ClarificationEpisodeState(),
+            started_at=NOW,
+        )
+        database["conversations"].documents[0]["clarification_episode"] = (
+            transition.after.model_dump(mode="python")
+        )
+
+        resolved = _lookup(database).conversation_for(
+            tenant_id=TENANT,
+            conversation_id=CONVERSATION,
+        )
+
+        self.assertEqual(transition.after, resolved.clarification_episode)
+
+    def test_a_nonzero_legacy_episode_fails_closed_until_migrated(self) -> None:
+        database = _seeded()
+        database["conversations"].documents[0]["clarification_attempts"] = 2
+
+        with self.assertRaises(RunContextUnavailable):
+            _lookup(database).conversation_for(
+                tenant_id=TENANT,
+                conversation_id=CONVERSATION,
+            )
 
     def test_two_conversations_answer_in_their_own_languages(self) -> None:
         database = _seeded(language="pl")
@@ -80,7 +124,13 @@ class RunConversationLookupTests(unittest.TestCase):
                 "conversation_id": "conversation-2",
                 "user_id": USER,
                 "revision": 1,
+                "last_message_sequence": 0,
                 "preferred_language": "ru",
+                "requires_operator": False,
+                "operator_required_at": None,
+                "created_at": NOW,
+                "updated_at": NOW,
+                "closed_at": None,
             }
         )
         lookup = _lookup(database)

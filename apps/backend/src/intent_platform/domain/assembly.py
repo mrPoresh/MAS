@@ -5,10 +5,20 @@ from typing import Annotated, ClassVar
 
 from pydantic import Field, TypeAdapter, model_validator
 
-from .base import ContractModel, OpaqueId, ReasonCode, UtcDateTime
+from .base import (
+    ContractModel,
+    OpaqueId,
+    ReasonCode,
+    SchemaVersion,
+    UtcDateTime,
+    fingerprint_text,
+)
 from .context import MessageRecord, TurnSnapshot
 from .enums import (
+    ClarificationEpisodeStatus,
     ClarificationOutcome,
+    ClarificationQuestionType,
+    ClarificationTransitionDisposition,
     LateFragmentDisposition,
     MessageAssemblyDisposition,
     RunContinuationDisposition,
@@ -20,6 +30,7 @@ from .limits import ExecutionLimits
 from .state_machine import TERMINAL_STATUSES
 
 _UTC_DATETIME_ADAPTER = TypeAdapter(UtcDateTime)
+_OPAQUE_ID_ADAPTER = TypeAdapter(OpaqueId)
 
 
 class AssemblyInvariantViolation(ValueError):
@@ -555,8 +566,6 @@ class ActiveRunFence(ContractModel):
     def validate_active_fence(self) -> ActiveRunFence:
         if self.turn_high_watermark != self.conversation_revision:
             raise ValueError("active run must pin the exact turn revision")
-        if self.status in TERMINAL_STATUSES and self.action_commit is None:
-            raise ValueError("terminal run requires an action commit audit boundary")
         if self.status in {
             RunStatus.COMMAND_READY,
             RunStatus.EXECUTING,
@@ -614,6 +623,10 @@ def resolve_late_fragment(
         raise AssemblyScopeViolation("late fragment conversation does not match active run")
     if message.sequence <= active_run.turn_high_watermark:
         raise LateFragmentViolation("message is not newer than the active turn snapshot")
+    if active_run.status in TERMINAL_STATUSES and active_run.action_commit is None:
+        raise LateFragmentViolation(
+            "a terminal uncommitted run is not an active supersession target"
+        )
 
     if active_run.action_commit is None:
         return LateFragmentResolution(
@@ -678,6 +691,10 @@ def resolve_run_continuation(
         observed_conversation_revision, int
     ):
         raise TypeError("observed conversation revision must be an integer")
+    if active_run.status in TERMINAL_STATUSES and active_run.action_commit is None:
+        raise AssemblyRevisionConflict(
+            "a terminal uncommitted run cannot continue or be superseded"
+        )
     if observed_conversation_revision < active_run.turn_high_watermark:
         raise AssemblyRevisionConflict(
             "conversation revision moved below the active turn watermark"
@@ -757,4 +774,231 @@ def next_clarification(attempts_so_far: int) -> ClarificationPolicyDecision:
         outcome=ClarificationOutcome.HANDOFF,
         target_status=RunStatus.HANDOFF,
         reason_code="clarification_attempts_exhausted",
+    )
+
+
+class ClarificationEpisodeState(ContractModel):
+    """The one authoritative clarification episode stored on a conversation."""
+
+    schema_version: SchemaVersion = "1.0"
+    episode_id: OpaqueId | None = None
+    consecutive_unresolved_turns: Annotated[int, Field(ge=0, le=3)] = 0
+    last_counted_revision: Annotated[int, Field(ge=1)] | None = None
+    last_question_type: ClarificationQuestionType | None = None
+    started_at: UtcDateTime | None = None
+    status: ClarificationEpisodeStatus = ClarificationEpisodeStatus.IDLE
+
+    @model_validator(mode="after")
+    def validate_episode(self) -> ClarificationEpisodeState:
+        # The watermark deliberately is not active-episode metadata. A resolved
+        # turn closes the episode but retains the revision it consumed, so a
+        # replay of that revision cannot open a new episode.
+        metadata = (self.episode_id, self.last_question_type, self.started_at)
+        if self.status == ClarificationEpisodeStatus.IDLE:
+            if self.consecutive_unresolved_turns != 0 or any(
+                value is not None for value in metadata
+            ):
+                raise ValueError("an idle clarification episode has no active metadata")
+            return self
+        if any(value is None for value in metadata) or self.last_counted_revision is None:
+            raise ValueError("an active clarification episode requires complete metadata")
+        if self.status == ClarificationEpisodeStatus.ACTIVE:
+            if self.consecutive_unresolved_turns not in (1, 2):
+                raise ValueError("an active clarification episode is attempt one or two")
+            expected_question = (
+                ClarificationQuestionType.REPHRASE
+                if self.consecutive_unresolved_turns == 1
+                else ClarificationQuestionType.SPECIFIC_DETAILS
+            )
+            if self.last_question_type != expected_question:
+                raise ValueError("clarification question type contradicts its attempt")
+            return self
+        if self.consecutive_unresolved_turns != 3:
+            raise ValueError("a committed handoff is exactly the third unresolved turn")
+        if self.last_question_type != ClarificationQuestionType.SPECIFIC_DETAILS:
+            raise ValueError("handoff must preserve the second clarification question type")
+        return self
+
+
+class ClarificationEpisodeTransition(ContractModel):
+    """One idempotent episode transition pinned to an immutable sealed revision."""
+
+    tenant_id: OpaqueId
+    conversation_id: OpaqueId
+    turn_id: OpaqueId
+    counted_revision: Annotated[int, Field(ge=1)]
+    disposition: ClarificationTransitionDisposition
+    before: ClarificationEpisodeState
+    after: ClarificationEpisodeState
+
+    @model_validator(mode="after")
+    def validate_transition(self) -> ClarificationEpisodeTransition:
+        if self.before.last_counted_revision is not None and (
+            self.before.last_counted_revision >= self.counted_revision
+        ):
+            raise ValueError("a clarification transition must advance its revision watermark")
+        if self.after.last_counted_revision != self.counted_revision:
+            raise ValueError("clarification target must count the pinned revision")
+        if self.disposition == ClarificationTransitionDisposition.RESOLUTION_COMMITTED:
+            if self.after.status != ClarificationEpisodeStatus.IDLE:
+                raise ValueError("a committed resolution must close the episode")
+            return self
+        expected_attempt = self.before.consecutive_unresolved_turns + 1
+        if self.after.consecutive_unresolved_turns != expected_attempt:
+            raise ValueError("an unresolved turn must advance the episode exactly once")
+        if self.before.status == ClarificationEpisodeStatus.HANDOFF_COMMITTED:
+            raise ValueError("a committed handoff cannot ask a fourth question")
+        if self.before.status == ClarificationEpisodeStatus.IDLE:
+            if self.after.episode_id != _clarification_episode_id(
+                tenant_id=self.tenant_id,
+                conversation_id=self.conversation_id,
+                counted_revision=self.counted_revision,
+            ):
+                raise ValueError("the first clarification must open its deterministic episode")
+        else:
+            if self.after.episode_id != self.before.episode_id:
+                raise ValueError("one clarification episode cannot change identity")
+            if self.after.started_at != self.before.started_at:
+                raise ValueError("one clarification episode cannot change its start time")
+        if self.disposition == ClarificationTransitionDisposition.CLARIFICATION_COMMITTED:
+            if self.after.status != ClarificationEpisodeStatus.ACTIVE:
+                raise ValueError("a clarification transition must remain active")
+        elif self.after.status != ClarificationEpisodeStatus.HANDOFF_COMMITTED:
+            raise ValueError("the third unresolved turn must commit a handoff")
+        return self
+
+
+def commit_clarification_transition(
+    *,
+    tenant_id: str,
+    conversation_id: str,
+    turn_id: str,
+    counted_revision: int,
+    current: ClarificationEpisodeState,
+    started_at: datetime,
+) -> tuple[ClarificationPolicyDecision, ClarificationEpisodeTransition]:
+    """Choose attempt 1/2/3 and build the exact durable state it must commit."""
+
+    safe_tenant, safe_conversation, safe_turn, safe_revision = (
+        _validate_clarification_transition_scope(
+            tenant_id=tenant_id,
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            counted_revision=counted_revision,
+        )
+    )
+    if not isinstance(current, ClarificationEpisodeState):
+        raise TypeError("current must be a strict ClarificationEpisodeState")
+    observed_at = _UTC_DATETIME_ADAPTER.validate_python(started_at, strict=True)
+    _require_newer_clarification_revision(current, safe_revision)
+    decision = next_clarification(current.consecutive_unresolved_turns)
+    episode_id = current.episode_id or (
+        _clarification_episode_id(
+            tenant_id=safe_tenant,
+            conversation_id=safe_conversation,
+            counted_revision=safe_revision,
+        )
+    )
+    opened_at = current.started_at or observed_at
+    question_type = (
+        ClarificationQuestionType.REPHRASE
+        if decision.attempt_number == 1
+        else ClarificationQuestionType.SPECIFIC_DETAILS
+    )
+    target = ClarificationEpisodeState(
+        episode_id=episode_id,
+        consecutive_unresolved_turns=decision.attempt_number,
+        last_counted_revision=safe_revision,
+        last_question_type=question_type,
+        started_at=opened_at,
+        status=(
+            ClarificationEpisodeStatus.ACTIVE
+            if decision.outcome == ClarificationOutcome.CLARIFY
+            else ClarificationEpisodeStatus.HANDOFF_COMMITTED
+        ),
+    )
+    return decision, ClarificationEpisodeTransition(
+        tenant_id=safe_tenant,
+        conversation_id=safe_conversation,
+        turn_id=safe_turn,
+        counted_revision=safe_revision,
+        disposition=(
+            ClarificationTransitionDisposition.CLARIFICATION_COMMITTED
+            if decision.outcome == ClarificationOutcome.CLARIFY
+            else ClarificationTransitionDisposition.HANDOFF_COMMITTED
+        ),
+        before=current,
+        after=target,
+    )
+
+
+def commit_resolution_transition(
+    *,
+    tenant_id: str,
+    conversation_id: str,
+    turn_id: str,
+    counted_revision: int,
+    current: ClarificationEpisodeState,
+) -> ClarificationEpisodeTransition:
+    safe_tenant, safe_conversation, safe_turn, safe_revision = (
+        _validate_clarification_transition_scope(
+            tenant_id=tenant_id,
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            counted_revision=counted_revision,
+        )
+    )
+    if not isinstance(current, ClarificationEpisodeState):
+        raise TypeError("current must be a strict ClarificationEpisodeState")
+    _require_newer_clarification_revision(current, safe_revision)
+    return ClarificationEpisodeTransition(
+        tenant_id=safe_tenant,
+        conversation_id=safe_conversation,
+        turn_id=safe_turn,
+        counted_revision=safe_revision,
+        disposition=ClarificationTransitionDisposition.RESOLUTION_COMMITTED,
+        before=current,
+        after=ClarificationEpisodeState(last_counted_revision=safe_revision),
+    )
+
+
+def _validate_clarification_transition_scope(
+    *,
+    tenant_id: object,
+    conversation_id: object,
+    turn_id: object,
+    counted_revision: object,
+) -> tuple[str, str, str, int]:
+    safe_tenant = _OPAQUE_ID_ADAPTER.validate_python(tenant_id, strict=True)
+    safe_conversation = _OPAQUE_ID_ADAPTER.validate_python(conversation_id, strict=True)
+    safe_turn = _OPAQUE_ID_ADAPTER.validate_python(turn_id, strict=True)
+    if not isinstance(counted_revision, int) or isinstance(counted_revision, bool):
+        raise TypeError("counted_revision must be an integer")
+    if counted_revision < 1:
+        raise AssemblyRevisionConflict("counted_revision must be positive")
+    return safe_tenant, safe_conversation, safe_turn, counted_revision
+
+
+def _require_newer_clarification_revision(
+    current: ClarificationEpisodeState,
+    counted_revision: int,
+) -> None:
+    if (
+        current.last_counted_revision is not None
+        and counted_revision <= current.last_counted_revision
+    ):
+        raise AssemblyRevisionConflict(
+            "clarification outcome revision must advance its durable watermark"
+        )
+
+
+def _clarification_episode_id(
+    *,
+    tenant_id: str,
+    conversation_id: str,
+    counted_revision: int,
+) -> str:
+    return (
+        "clarification-"
+        + fingerprint_text("\x1f".join((tenant_id, conversation_id, str(counted_revision))))[:32]
     )

@@ -42,8 +42,11 @@ accepted from the same JSON body that contains user text.
   assembled characters.
 - A fragment received before the explicit `ActionCommit` fence supersedes the active run.
   After that fence it is audit-only for that run and starts or joins later work instead.
-- Clarification attempts are stored on the canonical conversation. Attempts one and two
-  request clarification; the third produces a handoff decision.
+- Clarification progress is stored as one versioned episode on the canonical conversation.
+  Attempts one and two request clarification; the third produces a handoff decision and a
+  persisted revision watermark prevents a replay from counting the same sealed turn twice.
+  The run record, episode compare-and-swap, and sealed-turn stamp share one MongoDB transaction;
+  superseded and failed-closed runs do not change the episode.
 - API and worker remain separate processes over the same domain contracts and MongoDB
   state. FastAPI background tasks are not a durable scheduling mechanism.
 - `Conversation.revision` and message `sequence` use the successful MongoDB CAS/transaction

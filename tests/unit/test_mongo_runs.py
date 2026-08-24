@@ -3,8 +3,9 @@ from __future__ import annotations
 import copy
 import unittest
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from datetime import timedelta
-from typing import Any
+from typing import Any, Self
 
 from intent_platform.application.run_launch_worker import (
     RunConversation,
@@ -12,7 +13,12 @@ from intent_platform.application.run_launch_worker import (
     RunLaunchWorker,
 )
 from intent_platform.application.turn_run_launcher import RunSubject, TurnRunLauncher
-from intent_platform.domain.assembly import ActiveRunFence
+from intent_platform.domain.assembly import (
+    ActiveRunFence,
+    ClarificationEpisodeState,
+    ClarificationEpisodeTransition,
+    commit_clarification_transition,
+)
 from intent_platform.domain.context import RunContext, TurnSnapshot
 from intent_platform.domain.enums import RunStatus
 from intent_platform.storage.errors import RepositoryContractError
@@ -21,7 +27,10 @@ from intent_platform.storage.mongo_run_budget import (
     MongoRunBudget,
     RunBudgetContractError,
 )
-from intent_platform.storage.mongo_runs import MongoSealedTurnRepository
+from intent_platform.storage.mongo_runs import (
+    MongoSealedTurnRepository,
+    RunCommitConflict,
+)
 from intent_platform.storage.run_models import (
     MalformedRunStorage,
     SealedTurnLeaseConflict,
@@ -51,11 +60,26 @@ class _Collection:
         self.name = name
         self.unique = unique
         self.documents: list[dict[str, Any]] = []
+        self.fail_insert = False
+        self.fail_update = False
+        self.miss_update = False
 
-    def find_one(self, query: Mapping[str, Any]) -> dict[str, Any] | None:
+    def find_one(
+        self,
+        query: Mapping[str, Any],
+        *,
+        session: object | None = None,
+    ) -> dict[str, Any] | None:
         return next((item for item in self.documents if _matches(item, query)), None)
 
-    def insert_one(self, document: Mapping[str, Any]) -> object:
+    def insert_one(
+        self,
+        document: Mapping[str, Any],
+        *,
+        session: object | None = None,
+    ) -> object:
+        if self.fail_insert:
+            raise RuntimeError(f"injected {self.name} insert failure")
         candidate = copy.deepcopy(dict(document))
         for fields in self.unique:
             key = tuple(_field(candidate, field) for field in fields)
@@ -74,7 +98,12 @@ class _Collection:
         *,
         sort: list[tuple[str, int]] | None = None,
         return_document: bool = False,
+        session: object | None = None,
     ) -> dict[str, Any] | None:
+        if self.fail_update:
+            raise RuntimeError(f"injected {self.name} update failure")
+        if self.miss_update:
+            return None
         matches = [item for item in self.documents if _matches(item, query)]
         if sort:
             for field, direction in reversed(sort):
@@ -101,10 +130,70 @@ class _Database:
                 "run_budgets",
                 (("tenant_id", "run_id"),),
             ),
+            "conversations": _Collection(
+                "conversations",
+                (("tenant_id", "conversation_id"),),
+            ),
         }
 
     def __getitem__(self, name: str) -> _Collection:
         return self.collections[name]
+
+    def snapshot(self) -> dict[str, list[dict[str, Any]]]:
+        return {
+            name: copy.deepcopy(collection.documents)
+            for name, collection in self.collections.items()
+        }
+
+    def restore(self, snapshot: Mapping[str, list[dict[str, Any]]]) -> None:
+        for name, documents in snapshot.items():
+            self.collections[name].documents = copy.deepcopy(documents)
+
+
+class _Transaction(AbstractContextManager[object]):
+    def __init__(self, database: _Database) -> None:
+        self._database = database
+        self._before: dict[str, list[dict[str, Any]]] | None = None
+
+    def __enter__(self) -> object:
+        self._before = self._database.snapshot()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: object,
+        exc_value: object,
+        traceback: object,
+    ) -> None:
+        if exc_type is not None and self._before is not None:
+            self._database.restore(self._before)
+
+
+class _Session(AbstractContextManager["_Session"]):
+    def __init__(self, database: _Database) -> None:
+        self._database = database
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: object,
+        exc_value: object,
+        traceback: object,
+    ) -> None:
+        return None
+
+    def start_transaction(self) -> _Transaction:
+        return _Transaction(self._database)
+
+
+class _Client:
+    def __init__(self, database: _Database) -> None:
+        self._database = database
+
+    def start_session(self) -> _Session:
+        return _Session(self._database)
 
 
 def _field(document: Mapping[str, Any], path: str) -> Any:
@@ -144,15 +233,43 @@ def _seed(database: _Database, snapshot: TurnSnapshot | None = None) -> TurnSnap
     document = turn_snapshot_document_payload(sealed)
     document["_id"] = {"tenant_id": sealed.tenant_id, "turn_id": sealed.turn_id}
     database["turn_snapshots"].insert_one(document)
+    database["conversations"].insert_one(
+        {
+            "tenant_id": sealed.tenant_id,
+            "conversation_id": sealed.conversation_id,
+            "user_id": "user-1",
+            "preferred_language": "ru",
+            "revision": sealed.conversation_revision,
+            "last_message_sequence": sealed.high_watermark,
+            "clarification_episode": ClarificationEpisodeState().model_dump(
+                mode="python"
+            ),
+            "requires_operator": False,
+            "operator_required_at": None,
+            "created_at": NOW - timedelta(minutes=1),
+            "updated_at": NOW - timedelta(seconds=1),
+            "closed_at": None,
+        }
+    )
     return sealed
 
 
 def _repository(database: _Database, *, tenant_id: str = TENANT) -> MongoSealedTurnRepository:
-    return MongoSealedTurnRepository(database, tenant_id=tenant_id)  # type: ignore[arg-type]
+    return MongoSealedTurnRepository(  # type: ignore[arg-type]
+        database,
+        _Client(database),
+        tenant_id=tenant_id,
+    )
 
 
 def _prepared() -> tuple[RunContext, ActiveRunFence]:
-    context = _context()
+    snapshot = _snapshot()
+    context = _context().model_copy(
+        update={
+            "conversation_revision": snapshot.conversation_revision,
+            "turn_fingerprint": snapshot.canonical_fingerprint(),
+        }
+    )
     fence = ActiveRunFence(
         tenant_id=TENANT,
         conversation_id=context.conversation_id,
@@ -164,6 +281,22 @@ def _prepared() -> tuple[RunContext, ActiveRunFence]:
         status=RunStatus.CREATED,
     )
     return context, fence
+
+
+def _clarification(
+    context: RunContext,
+    *,
+    current: ClarificationEpisodeState | None = None,
+) -> ClarificationEpisodeTransition:
+    _, transition = commit_clarification_transition(
+        tenant_id=context.tenant_id,
+        conversation_id=context.conversation_id,
+        turn_id=context.turn_id,
+        counted_revision=context.conversation_revision,
+        current=current if current is not None else ClarificationEpisodeState(),
+        started_at=NOW,
+    )
+    return transition
 
 
 class SealedTurnClaimTests(unittest.TestCase):
@@ -289,6 +422,229 @@ class RunRecordTests(unittest.TestCase):
         self.assertEqual(context, stored.context)
         self.assertEqual(fence, stored.fence)
         self.assertEqual("read_only_run_completed", stored.reason_code)
+
+    def test_clarification_run_episode_and_stamp_commit_atomically(self) -> None:
+        database = _Database()
+        repository = self._claimed(database)
+        context, fence = _prepared()
+        transition = _clarification(context)
+
+        stamped = repository.record_run(
+            turn_id=context.turn_id,
+            worker_id="worker-1",
+            context=context,
+            fence=fence,
+            reason_code="clarification_required",
+            clarification=transition,
+            now=NOW,
+        )
+
+        self.assertEqual(context.run_id, stamped.run_id)
+        self.assertEqual(1, len(database["runs"].documents))
+        self.assertEqual(
+            transition.after.model_dump(mode="python"),
+            database["conversations"].documents[0]["clarification_episode"],
+        )
+        self.assertEqual(
+            context.conversation_revision,
+            database["conversations"].documents[0]["revision"],
+        )
+        self.assertEqual(NOW, database["conversations"].documents[0]["updated_at"])
+        self.assertEqual(
+            transition.canonical_fingerprint(),
+            database["turn_snapshots"].documents[0][
+                "clarification_transition_fingerprint"
+            ],
+        )
+
+    def test_exact_clarification_replay_is_idempotent(self) -> None:
+        database = _Database()
+        repository = self._claimed(database)
+        context, fence = _prepared()
+        transition = _clarification(context)
+        repository.record_run(
+            turn_id=context.turn_id,
+            worker_id="worker-1",
+            context=context,
+            fence=fence,
+            reason_code="clarification_required",
+            clarification=transition,
+            now=NOW,
+        )
+        committed = database.snapshot()
+
+        replayed = repository.record_run(
+            turn_id=context.turn_id,
+            worker_id="worker-9",
+            context=context,
+            fence=fence,
+            reason_code="clarification_required",
+            clarification=transition,
+            now=NOW + timedelta(seconds=1),
+        )
+
+        self.assertEqual(context.run_id, replayed.run_id)
+        self.assertEqual(committed, database.snapshot())
+
+    def test_replay_cannot_change_run_or_clarification_payload(self) -> None:
+        database = _Database()
+        repository = self._claimed(database)
+        context, fence = _prepared()
+        transition = _clarification(context)
+        repository.record_run(
+            turn_id=context.turn_id,
+            worker_id="worker-1",
+            context=context,
+            fence=fence,
+            reason_code="clarification_required",
+            clarification=transition,
+            now=NOW,
+        )
+        committed = database.snapshot()
+
+        with self.assertRaises(RunCommitConflict):
+            repository.record_run(
+                turn_id=context.turn_id,
+                worker_id="worker-1",
+                context=context,
+                fence=fence,
+                reason_code="different_reason",
+                clarification=transition,
+                now=NOW + timedelta(seconds=1),
+            )
+        with self.assertRaises(RunCommitConflict):
+            repository.record_run(
+                turn_id=context.turn_id,
+                worker_id="worker-1",
+                context=context,
+                fence=fence,
+                reason_code="clarification_required",
+                clarification=None,
+                now=NOW + timedelta(seconds=1),
+            )
+
+        self.assertEqual(committed, database.snapshot())
+
+    def test_stale_conversation_or_episode_is_a_retryable_conflict(self) -> None:
+        for stale in ("revision", "episode"):
+            with self.subTest(stale=stale):
+                database = _Database()
+                repository = self._claimed(database)
+                context, fence = _prepared()
+                transition = _clarification(context)
+                conversation = database["conversations"].documents[0]
+                if stale == "revision":
+                    conversation["revision"] = context.conversation_revision + 1
+                else:
+                    _, prior = commit_clarification_transition(
+                        tenant_id=context.tenant_id,
+                        conversation_id=context.conversation_id,
+                        turn_id="turn-prior",
+                        counted_revision=context.conversation_revision - 1,
+                        current=ClarificationEpisodeState(),
+                        started_at=NOW - timedelta(seconds=1),
+                    )
+                    conversation["clarification_episode"] = prior.after.model_dump(
+                        mode="python"
+                    )
+                before = database.snapshot()
+
+                with self.assertRaises(RunCommitConflict):
+                    repository.record_run(
+                        turn_id=context.turn_id,
+                        worker_id="worker-1",
+                        context=context,
+                        fence=fence,
+                        reason_code="clarification_required",
+                        clarification=transition,
+                        now=NOW,
+                    )
+
+                self.assertEqual(before, database.snapshot())
+
+    def test_snapshot_revision_must_match_the_pinned_context(self) -> None:
+        database = _Database()
+        repository = self._claimed(database)
+        context, fence = _prepared()
+        database["turn_snapshots"].documents[0]["conversation_revision"] = (
+            context.conversation_revision + 1
+        )
+        before = database.snapshot()
+
+        with self.assertRaises(RepositoryContractError):
+            repository.record_run(
+                turn_id=context.turn_id,
+                worker_id="worker-1",
+                context=context,
+                fence=fence,
+                reason_code="read_only_run_completed",
+                now=NOW,
+            )
+
+        self.assertEqual(before, database.snapshot())
+
+    def test_clarification_cas_race_rolls_back_without_partial_run(self) -> None:
+        database = _Database()
+        repository = self._claimed(database)
+        context, fence = _prepared()
+        transition = _clarification(context)
+        before = database.snapshot()
+        database["conversations"].miss_update = True
+
+        with self.assertRaises(RunCommitConflict):
+            repository.record_run(
+                turn_id=context.turn_id,
+                worker_id="worker-1",
+                context=context,
+                fence=fence,
+                reason_code="clarification_required",
+                clarification=transition,
+                now=NOW,
+            )
+
+        self.assertEqual(before, database.snapshot())
+
+    def test_run_insert_failure_rolls_back_episode_and_stamp(self) -> None:
+        database = _Database()
+        repository = self._claimed(database)
+        context, fence = _prepared()
+        transition = _clarification(context)
+        before = database.snapshot()
+        database["runs"].fail_insert = True
+
+        with self.assertRaises(RuntimeError):
+            repository.record_run(
+                turn_id=context.turn_id,
+                worker_id="worker-1",
+                context=context,
+                fence=fence,
+                reason_code="clarification_required",
+                clarification=transition,
+                now=NOW,
+            )
+
+        self.assertEqual(before, database.snapshot())
+
+    def test_stamp_failure_rolls_back_run_and_episode(self) -> None:
+        database = _Database()
+        repository = self._claimed(database)
+        context, fence = _prepared()
+        transition = _clarification(context)
+        before = database.snapshot()
+        database["turn_snapshots"].fail_update = True
+
+        with self.assertRaises(RuntimeError):
+            repository.record_run(
+                turn_id=context.turn_id,
+                worker_id="worker-1",
+                context=context,
+                fence=fence,
+                reason_code="clarification_required",
+                clarification=transition,
+                now=NOW,
+            )
+
+        self.assertEqual(before, database.snapshot())
 
     def test_a_ledger_is_refused_the_collection_that_holds_run_records(self) -> None:
         # The ledger is opened before the run starts; the record is written at
@@ -569,6 +925,7 @@ class WorkerOverMongoTests(unittest.TestCase):
                         revision=7,
                     ),
                     language="ru",
+                    clarification_episode=ClarificationEpisodeState(),
                 )
 
         worker = RunLaunchWorker(

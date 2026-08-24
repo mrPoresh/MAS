@@ -121,6 +121,7 @@ class AdminPromotionsApiTests(unittest.TestCase):
         settings = AppSettings.model_validate(
             {
                 "env": RuntimeEnvironment.TEST,
+                "tenants": ("tenant-a", "tenant-b"),
                 "local_ingress_token": TOKEN,
             }
         )
@@ -269,6 +270,7 @@ class AdminPromotionsApiTests(unittest.TestCase):
         settings = AppSettings.model_validate(
             {
                 "env": RuntimeEnvironment.TEST,
+                "tenants": ("tenant-a", "tenant-b"),
                 "local_ingress_token": TOKEN,
             }
         )
@@ -288,6 +290,7 @@ class AdminPromotionsApiTests(unittest.TestCase):
         settings = AppSettings.model_validate(
             {
                 "env": RuntimeEnvironment.TEST,
+                "tenants": ("tenant-a", "tenant-b"),
                 "local_ingress_token": TOKEN,
             }
         )

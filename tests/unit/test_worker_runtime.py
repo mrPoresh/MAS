@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import logging
 import os
+import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
 from io import StringIO
+from pathlib import Path
 from typing import Never, cast
 from unittest.mock import patch
 
@@ -170,6 +172,20 @@ class WorkerSettingsTests(unittest.TestCase):
         self.assertEqual(0.5, settings.worker_poll_seconds)
         self.assertNotIn(SECRET_URI, repr(settings))
         self.assertNotIn("worker-password", repr(settings))
+
+    def test_dotenv_is_loaded_only_when_its_path_is_explicit(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            dotenv = Path(directory) / "worker.env"
+            dotenv.write_text(
+                "MAS_WORKER_TENANTS=tenant-file\n"
+                "MAS_WORKER_ID=worker-file-1\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {}, clear=True):
+                settings = WorkerSettings(_env_file=dotenv)
+
+        self.assertEqual(("tenant-file",), settings.worker_tenants)
+        self.assertEqual("worker-file-1", settings.worker_id)
 
     def test_missing_wildcard_duplicate_or_empty_tenants_are_rejected(self) -> None:
         invalid_values: tuple[object, ...] = (
@@ -537,7 +553,11 @@ class WorkerCliTests(unittest.TestCase):
 
         runtime = _FakeRuntime()
         with (
-            patch.object(worker_runtime, "WorkerSettings", return_value=settings),
+            patch.object(
+                worker_runtime,
+                "WorkerSettings",
+                return_value=settings,
+            ) as settings_factory,
             patch.object(
                 worker_runtime,
                 "_configure_process_logging",
@@ -549,10 +569,13 @@ class WorkerCliTests(unittest.TestCase):
                 return_value=runtime,
             ) as create_runtime,
         ):
-            result = worker_runtime.main(["--once"])
+            result = worker_runtime.main(
+                ["--once", "--env-file", "C:/runtime/worker.env"]
+            )
 
         self.assertEqual(0, result)
         self.assertEqual([True], runtime.once_values)
+        settings_factory.assert_called_once_with(_env_file="C:/runtime/worker.env")
         configure_logging.assert_called_once_with(settings.log_level)
         create_runtime.assert_called_once_with(settings=settings, logger=logger)
 

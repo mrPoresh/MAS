@@ -349,6 +349,13 @@ def _load_mongo_client_factory() -> MongoClientFactory:
 def _argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run the turn-assembly worker.")
     parser.add_argument(
+        "--env-file",
+        help=(
+            "Explicit dotenv file for this process. Settings constructors never "
+            "discover a local file implicitly."
+        ),
+    )
+    parser.add_argument(
         "--once",
         action="store_true",
         help="Process one tick for every allowlisted tenant, then exit.",
@@ -390,7 +397,7 @@ def _configure_process_logging(
 
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = _argument_parser().parse_args(argv)
-    settings = WorkerSettings()
+    settings = WorkerSettings(_env_file=arguments.env_file)
     logger = _configure_process_logging(settings.log_level)
     runtime = create_worker_runtime(settings=settings, logger=logger)
     return runtime.run(once=arguments.once)

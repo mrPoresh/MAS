@@ -20,6 +20,17 @@ if (-not $PythonPath) {
 }
 
 $PreviousPythonPath = $env:PYTHONPATH
+$PreviousMasEnvironment = @{}
+foreach ($Entry in Get-ChildItem Env:) {
+    if ($Entry.Name.StartsWith("MAS_", [StringComparison]::OrdinalIgnoreCase)) {
+        $PreviousMasEnvironment[$Entry.Name] = $Entry.Value
+        [Environment]::SetEnvironmentVariable(
+            $Entry.Name,
+            $null,
+            [EnvironmentVariableTarget]::Process
+        )
+    }
+}
 $env:PYTHONPATH = Join-Path $RepositoryRoot "apps\backend\src"
 try {
     & $PythonPath -m unittest discover `
@@ -33,4 +44,11 @@ try {
 }
 finally {
     $env:PYTHONPATH = $PreviousPythonPath
+    foreach ($Entry in $PreviousMasEnvironment.GetEnumerator()) {
+        [Environment]::SetEnvironmentVariable(
+            $Entry.Key,
+            [string]$Entry.Value,
+            [EnvironmentVariableTarget]::Process
+        )
+    }
 }

@@ -139,6 +139,7 @@ def get_public_configuration(
         },
         status.HTTP_400_BAD_REQUEST: {"model": ApiErrorResponse},
         status.HTTP_401_UNAUTHORIZED: {"model": ApiErrorResponse},
+        status.HTTP_403_FORBIDDEN: {"model": ApiErrorResponse},
         status.HTTP_409_CONFLICT: {"model": ApiErrorResponse},
         413: {"model": ApiErrorResponse},
         422: {"model": ApiErrorResponse},

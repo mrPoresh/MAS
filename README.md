@@ -7,11 +7,13 @@ assemble -> understand -> resolve -> retrieve -> verify
          -> propose -> authorize -> execute -> compose/store
 ```
 
-The current milestone is **Phase 3: read-only intent runtime and experiment UI**. Persist-first
-ingress and restart-safe turn assembly remain intact, while a second bounded path now performs
-structured GPT understanding, resolves an exact published scenario, reads tenant-scoped MongoDB
-Evidence in parallel, verifies it deterministically, and composes a safe response. Phase 3 never
-changes user roles or claims that an action ran.
+The current milestone is **stabilization after the Phase 4 action runtime and a partial Phase 5
+operator UI**. Persist-first ingress and restart-safe turn assembly remain intact. The bounded run
+path performs structured GPT understanding, resolves an exact published scenario, reads
+tenant-scoped MongoDB Evidence in parallel, verifies it deterministically, and composes a safe
+response. An opt-in worker path can additionally authorize, enqueue, execute, and receipt the two
+currently reachable business mutations. The admin UI now covers environment setup, users,
+promotion catalogs, live ingress, conversations, run inspection, and the read-only simulator.
 
 ## Technology direction
 
@@ -47,7 +49,9 @@ python -m venv .venv
 ```
 
 Create the local configuration file and replace the ingress token with a random value. Keep
-`.env` local; it is intentionally excluded from Git.
+`.env` local; it is intentionally excluded from Git. Settings classes never discover this file on
+their own. The local API and worker scripts pass its path explicitly at their process boundaries,
+while tests and reusable constructors remain independent of a developer's checkout.
 
 ```powershell
 Copy-Item .env.example .env
@@ -59,8 +63,11 @@ $tokenGenerator.Dispose()
 $token
 ```
 
-Put the printed value after `MAS_LOCAL_INGRESS_TOKEN=` in `.env`. To exercise the real semantic
-simulator, also put your key after `MAS_OPENAI_API_KEY=`. Keep it empty when you only need Mongo,
+Put the printed value after `MAS_LOCAL_INGRESS_TOKEN=` in `.env`. Keep `MAS_TENANTS` and
+`MAS_WORKER_TENANTS` aligned: the former is the API allowlist and the latter is the worker
+allowlist. A syntactically valid tenant header outside `MAS_TENANTS` is rejected with `403` before
+any tenant-scoped service or repository is called. To exercise the real semantic simulator, also
+put your key after `MAS_OPENAI_API_KEY=`. Keep it empty when you only need Mongo,
 ingress, users, or the deterministic test suite; the simulator then returns a safe `503` and no
 external model call is attempted. `MAS_OPENAI_MODEL` defaults to the exact pinned `gpt-5.6-luna`
 profile and can be changed without editing code. The model name feeds the scenario fingerprint, so
@@ -89,7 +96,7 @@ mongodb://localhost:27018/?replicaSet=rs0&directConnection=true
 The database is `intent_platform`. It is a single local MongoDB member configured as replica set
 `rs0`, which is enough for the transactions used by the prototype.
 
-## Run Phase 3
+## Run the current stack
 
 Start the API and worker in two separate terminals:
 
@@ -102,8 +109,9 @@ powershell -ExecutionPolicy Bypass -File scripts\run-worker.ps1
 ```
 
 The API is available at `http://127.0.0.1:8000`; its interactive OpenAPI page is `/docs`. Admin
-users and the simulator use the API process. The worker is still required for persist-first ingress
-and processes only the explicit comma-separated tenant allowlist in `MAS_WORKER_TENANTS`.
+features, ingress, and the simulator use the API process. The API accepts only the explicit
+comma-separated allowlist in `MAS_TENANTS`. The worker is required for persist-first turn assembly
+and processes only the explicit comma-separated allowlist in `MAS_WORKER_TENANTS`.
 The local HTTP contract linearizes overlapping requests by their committed conversation sequence,
 not by client wall-clock timestamps. Send the next fragment after the previous `202` response;
 production channel adapters that need a stronger guarantee will supply trusted source ordering.
@@ -145,16 +153,38 @@ By default the worker only assembles turns: the platform is read-only under
 
 Setting `MAS_WORKER_ACTION_PATH_ENABLED=true` adds two more ticks per tenant. The first claims a
 sealed turn, runs the read-only core against the acting scenario, and drives propose → authorize →
-commit → enqueue. The second dispatches the durable outbox into the three published actions.
+commit → enqueue. The second dispatches durable commands into their pinned executors.
 
-That switch lets the worker **change user roles and write conversation replies**, so it stays off
+That switch lets the worker **change user roles or flag a conversation for an operator**, so it stays off
 unless an operator turns it on, and the process refuses to start without `MAS_OPENAI_API_KEY`
 because launching a run makes a model call.
 
-All three published actions execute. `request_bonus` awards nothing: it adds the `bonus_req` role,
-which records that the subject is worth reviewing, and the back office reacts to that role change on
-its own. A `bonus_blocked` role is refused at verification, so no action is even proposed, and the
-role grant is conditional inside MongoDB so a blocked or already-requested account is never mutated.
+Two mutations are currently reachable from published intents. `request_bonus` awards nothing: it
+adds the `bonus_req` role, which records that the subject is worth reviewing, and the back office
+reacts to that role change on its own. A `bonus_blocked` role is refused at verification, so no
+action is even proposed, and the role grant is conditional inside MongoDB so a blocked or
+already-requested account is never mutated. `mark_operator_required` revision-fences and flags the
+conversation for a human. The `store_reply` executor is implemented and bound, but no intent or
+composer proposes it yet; durable reply delivery remains tracked as M-05.
+
+Clarification progress is part of the same durable run commit, not a best-effort write after it.
+The conversation stores one versioned episode with a sealed-revision watermark: unresolved turns
+one and two finish as `needs_clarification`, the third finishes as `handoff`, and no fourth question
+can be produced. A superseded run or a runtime that failed closed changes neither the counter nor
+the episode. A recognized result closes the episode while retaining the last-counted revision for
+idempotent replay checks. The run record, episode CAS, and sealed-turn stamp commit in one MongoDB
+transaction, so a race rolls all three back and retries the turn.
+
+Existing local databases must be migrated with the API and workers stopped before the updated
+worker is enabled:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/mongo-migrate-clarification-episodes.ps1
+```
+
+Missing and zero legacy counters migrate automatically. A nonzero counter cannot prove which
+sealed revision produced it or whether its reply/handoff committed, so the script leaves it intact,
+reports remediation required, and exits nonzero instead of inventing history.
 
 Because no published action moves value, none of them is high risk and none requires an in-band
 approval. `approval_roles`, `ApproverPrincipal`, and the pinned authenticator stay in the dependency
@@ -183,12 +213,14 @@ corepack pnpm start
 anything not on that list is installed without executing code.
 
 Open `http://localhost:4200`. On **Environment**, enter `tenant-a` and the same local bearer token
-from `.env`. **Test users** exposes tenant-scoped keyset list/create. **Simulator** accepts optional
-history plus 1–10 current-turn fragments and renders only the allowlisted understanding/read/
-verification trace. For the seeded combined example, use `shared@example.test`, language `ru`, and
-two fragments: `Когда моя выплата?` and `И могу ли я получить бонус?`. Generate a new
-`simulation_id` for each experiment; reuse is rejected with `409` until durable result replay is
-implemented.
+from `.env`. **Test users** exposes tenant-scoped keyset list/create. **Catalogs** manages the
+tenant's promotion catalog. **Live chat** sends real persist-first ingress messages;
+**Conversations** and **Run inspector** expose stored turns, bounded audit stages, durable commands,
+and receipts without raw provider payloads. **Simulator** accepts optional history plus 1–10
+current-turn fragments and renders only the allowlisted understanding/read/verification trace. For
+the seeded combined example, use `shared@example.test`, language `ru`, and two fragments:
+`Когда моя выплата?` and `И могу ли я получить бонус?`. Generate a new `simulation_id` for each
+experiment; reuse is rejected with `409` until durable result replay is implemented.
 
 The development UI reads `apps/admin-ui/public/runtime-config.json`. Its `/api` base is proxied to
 `http://127.0.0.1:8000`; no backend CORS relaxation is required. The bearer is stored only in the
@@ -228,8 +260,9 @@ $env:MAS_RUN_LIVE_MONGO_TESTS = "1"
 | Quiet / hard turn window | 2s / 8s |
 | Messages / characters per turn | 10 / 12000 |
 
-The Phase 3 admin slice includes shell, tenant selection, environment health, test-user management,
-and the read-only simulator. Conversation/run persistence views, approvals, action receipts, and
-the bounded Scenario Editor remain later phases. `docs/adr/0005-read-only-runtime-scope.md` records
-what Phase 3 deliberately did not build and what each omission blocks. The normative specification,
-implementation plan, and task statuses are maintained in Notion.
+The current admin slice includes shell, tenant selection, environment health, test-user and
+promotion management, live ingress chat, conversation/run persistence views, command/receipt
+inspection, and the read-only simulator. A bounded Scenario Editor, durable scenario lifecycle,
+an operator approval workspace, and durable reply delivery remain open work. The normative
+specification, implementation plan, current task statuses, and stabilization snapshots are
+maintained in Notion; repository code and executable tests remain the delivery evidence.

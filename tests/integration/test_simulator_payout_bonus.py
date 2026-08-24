@@ -270,6 +270,7 @@ def _settings(environment: RuntimeEnvironment = RuntimeEnvironment.TEST) -> AppS
     return AppSettings(
         _env_file=None,
         env=environment,
+        tenants=("tenant-a", "tenant-b"),
         local_ingress_token=SecretStr(TOKEN),
     )
 

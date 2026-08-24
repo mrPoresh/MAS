@@ -247,7 +247,11 @@ def build_run_launch_worker(
         ),
     )
     return RunLaunchWorker(
-        MongoSealedTurnRepository(cast(Any, database), tenant_id=tenant_id),
+        MongoSealedTurnRepository(
+            cast(Any, database),
+            cast(Any, shared_client),
+            tenant_id=tenant_id,
+        ),
         launcher=launcher,
         conversations=MongoRunConversations(cast(Any, database), tenant_id=tenant_id),
         budgets=_LaunchRunBudget(

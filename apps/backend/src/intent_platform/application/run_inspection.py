@@ -204,6 +204,8 @@ class RunInspectionRepository(Protocol):
 
     def get_run(self, *, run_id: str) -> RunInspection | None: ...
 
+    def run_was_launched(self, *, run_id: str) -> bool: ...
+
 
 class RunInspectionServiceError(RuntimeError):
     """Base error exposed by the read-only inspection boundary."""
@@ -215,6 +217,22 @@ class RunInspectionRejected(RunInspectionServiceError):
 
 class RunInspectionMissing(RunInspectionServiceError):
     """The conversation or run does not exist in this tenant."""
+
+
+class RunInspectionLost(RunInspectionMissing):
+    """A sealed turn names this run, but no run record was ever written for it.
+
+    Runs launched before the model-call ledger moved out of the runs collection
+    could lose their record: the ledger claimed the unique (tenant_id, turn_id)
+    slot first, the record's insert came back as a duplicate key, and record_run
+    read that as a redelivery and dropped it. The migration moved the ledgers out;
+    it cannot recreate a record that was never written.
+
+    This is a subclass of RunInspectionMissing so a caller that only knows the
+    general case still behaves correctly. It exists so the operator reading the
+    inspector is told the difference between "no such run" and "this run ran, and
+    its trace is gone".
+    """
 
 
 class RunInspectionUnavailable(RunInspectionServiceError):
@@ -287,8 +305,11 @@ class RunInspectionApplicationService:
 
     def get_run(self, *, tenant_id: str, run_id: str) -> RunInspection:
         with _translated_failures("run inspection"):
-            inspection = self._scoped(tenant_id).get_run(run_id=run_id)
+            repository = self._scoped(tenant_id)
+            inspection = repository.get_run(run_id=run_id)
             if inspection is None:
+                if repository.run_was_launched(run_id=run_id):
+                    raise RunInspectionLost("run record was never written")
                 raise RunInspectionMissing("run does not exist")
             if inspection.tenant_id != tenant_id:
                 raise RunInspectionUnavailable(

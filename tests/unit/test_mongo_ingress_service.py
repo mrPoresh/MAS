@@ -479,6 +479,7 @@ class RuntimeCompositionTests(unittest.TestCase):
         settings = AppSettings.model_validate(
             {
                 "env": RuntimeEnvironment.TEST,
+                "tenants": ("tenant-a", "tenant-b"),
                 "local_ingress_token": SecretStr(TOKEN),
                 "mongo_uri": SecretStr("mongodb://runtime-host:27018/"),
                 "mongo_database": "runtime_database",
@@ -559,6 +560,7 @@ class RuntimeCompositionTests(unittest.TestCase):
         output = StringIO()
         environment = {
             "MAS_ENV": "local",
+            "MAS_TENANTS": "tenant-a,tenant-b",
             "MAS_LOCAL_INGRESS_TOKEN": secret_token,
             "MAS_MONGO_URI": secret_uri,
             "MAS_MONGO_DATABASE": "runtime_database",
@@ -587,6 +589,7 @@ class RuntimeCompositionTests(unittest.TestCase):
         settings = AppSettings.model_validate(
             {
                 "env": RuntimeEnvironment.TEST,
+                "tenants": ("tenant-a", "tenant-b"),
                 "local_ingress_token": SecretStr(TOKEN),
                 "mongo_uri": SecretStr(secret_uri),
             }

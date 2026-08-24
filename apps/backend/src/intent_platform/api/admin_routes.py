@@ -25,6 +25,7 @@ from intent_platform.application.run_inspection import (
     ConversationDetail,
     ConversationPage,
     RunInspection,
+    RunInspectionLost,
     RunInspectionMissing,
     RunInspectionRejected,
     RunInspectionService,
@@ -263,6 +264,7 @@ def _documented_error_responses(
     responses: dict[int | str, dict[str, object]] = {
         status.HTTP_400_BAD_REQUEST: {"model": ApiErrorResponse},
         status.HTTP_401_UNAUTHORIZED: {"model": ApiErrorResponse},
+        status.HTTP_403_FORBIDDEN: {"model": ApiErrorResponse},
         413: {"model": ApiErrorResponse},
         422: {"model": ApiErrorResponse},
         status.HTTP_500_INTERNAL_SERVER_ERROR: {"model": ApiErrorResponse},
@@ -276,6 +278,17 @@ def _documented_error_responses(
 
 
 def _admin_error_response(exc: Exception) -> JSONResponse:
+    # Checked before the general case, which it subclasses.
+    if isinstance(exc, RunInspectionLost):
+        return _error_response(
+            status_code=status.HTTP_404_NOT_FOUND,
+            code="inspection_run_record_lost",
+            detail=(
+                "this run was launched, but its record was lost before the "
+                "model-call ledger was moved out of the runs collection; no "
+                "trace was ever written for it"
+            ),
+        )
     if isinstance(exc, RunInspectionMissing):
         return _error_response(
             status_code=status.HTTP_404_NOT_FOUND,

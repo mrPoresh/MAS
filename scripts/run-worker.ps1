@@ -1,10 +1,18 @@
 param(
     [string]$PythonPath = "",
+    [string]$EnvironmentFile = "",
     [switch]$Once
 )
 
 $ErrorActionPreference = "Stop"
 $RepositoryRoot = Split-Path -Parent $PSScriptRoot
+
+if (-not $EnvironmentFile) {
+    $EnvironmentFile = Join-Path $RepositoryRoot ".env"
+}
+if (-not (Test-Path -LiteralPath $EnvironmentFile -PathType Leaf)) {
+    throw "Environment file was not found: $EnvironmentFile"
+}
 
 if (-not $PythonPath) {
     $LocalPython = Join-Path $RepositoryRoot ".venv\Scripts\python.exe"
@@ -20,7 +28,12 @@ if (-not $PythonPath) {
     }
 }
 
-$Arguments = @("-m", "intent_platform.worker.runtime")
+$Arguments = @(
+    "-m",
+    "intent_platform.worker.runtime",
+    "--env-file",
+    $EnvironmentFile
+)
 if ($Once) {
     $Arguments += "--once"
 }

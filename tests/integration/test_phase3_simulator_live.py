@@ -116,7 +116,7 @@ class LivePhase3SimulatorTests(unittest.TestCase):
             after = identity_repository.get_active_by_email("shared@example.test")
             self.assertEqual(before, after)
 
-            budget = database["runs"].find_one(
+            budget = database["run_budgets"].find_one(
                 {"tenant_id": "tenant-a", "run_id": run_id}
             )
             self.assertIsNotNone(budget)
@@ -126,7 +126,7 @@ class LivePhase3SimulatorTests(unittest.TestCase):
             self.assertEqual(2, budget["read_reservations"][0]["read_tool_calls"])
         finally:
             if run_id is not None:
-                database["runs"].delete_one(
+                database["run_budgets"].delete_one(
                     {"tenant_id": "tenant-a", "run_id": run_id}
                 )
             client.close()
@@ -147,6 +147,7 @@ class LivePhase3SimulatorTests(unittest.TestCase):
         settings = AppSettings.model_validate(
             {
                 "env": RuntimeEnvironment.TEST,
+                "tenants": ("tenant-a", "tenant-b"),
                 "mongo_uri": uri,
                 "mongo_database": database_name,
                 "local_ingress_token": token,

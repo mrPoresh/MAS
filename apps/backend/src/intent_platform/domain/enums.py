@@ -58,6 +58,23 @@ class ClarificationOutcome(StrEnum):
     HANDOFF = "handoff"
 
 
+class ClarificationEpisodeStatus(StrEnum):
+    IDLE = "idle"
+    ACTIVE = "active"
+    HANDOFF_COMMITTED = "handoff_committed"
+
+
+class ClarificationQuestionType(StrEnum):
+    REPHRASE = "rephrase"
+    SPECIFIC_DETAILS = "specific_details"
+
+
+class ClarificationTransitionDisposition(StrEnum):
+    CLARIFICATION_COMMITTED = "clarification_committed"
+    RESOLUTION_COMMITTED = "resolution_committed"
+    HANDOFF_COMMITTED = "handoff_committed"
+
+
 class ReadCallStatus(StrEnum):
     PLANNED = "planned"
     RUNNING = "running"

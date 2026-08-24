@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -15,6 +14,7 @@ from intent_platform.domain.scenarios import (
     ScenarioLifecycleStatus,
     ScenarioPublicationStatus,
 )
+from intent_platform.storage.business_codec import conversation_from_document
 from intent_platform.storage.errors import RepositoryContractError
 from intent_platform.storage.tenant import (
     require_opaque_lookup_id,
@@ -22,7 +22,6 @@ from intent_platform.storage.tenant import (
     tenant_filter,
 )
 
-_LANGUAGE = re.compile(r"^[a-z]{2,3}(?:-[A-Z]{2})?$")
 _CONVERSATIONS = "conversations"
 _USERS = "users"
 
@@ -105,25 +104,24 @@ class MongoRunConversations:
         )
         if conversation is None:
             raise RunContextUnavailable("conversation does not exist")
-        user_id = _string_of(conversation, field="user_id")
+        try:
+            record = conversation_from_document(conversation)
+        except (TypeError, ValueError) as exc:
+            raise RunContextUnavailable("conversation record is invalid") from exc
+        user_id = record.user_id
         user = self._database[_USERS].find_one(
             tenant_filter(self._tenant_id, {"user_id": user_id})
         )
         if user is None:
             raise RunContextUnavailable("conversation subject does not exist")
-        language = conversation.get("preferred_language")
-        if not isinstance(language, str) or _LANGUAGE.fullmatch(language) is None:
-            # Ingress writes this on every message, in the same transaction as the
-            # message itself. Its absence means the record is corrupt, and guessing
-            # a language would answer someone in a language they never chose.
-            raise RunContextUnavailable("conversation records no usable language")
         return RunConversation(
             subject=RunSubject(
                 tenant_id=self._tenant_id,
                 subject_id=user_id,
                 revision=_revision_of(user, field="revision"),
             ),
-            language=language,
+            language=record.preferred_language,
+            clarification_episode=record.clarification_episode,
         )
 
 
@@ -204,10 +202,3 @@ def _revision_of(document: Mapping[str, Any], *, field: str) -> int:
     if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
         raise RunContextUnavailable(f"stored record has no usable {field}")
     return revision
-
-
-def _string_of(document: Mapping[str, Any], *, field: str) -> str:
-    value = document.get(field)
-    if not isinstance(value, str) or not value:
-        raise RunContextUnavailable(f"stored record has no usable {field}")
-    return value

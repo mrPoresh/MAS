@@ -936,35 +936,6 @@ class MongoIngressTests(unittest.TestCase):
                 due_at=BASE + timedelta(seconds=1),
             )
 
-    def test_clarification_counter_is_bounded_resettable_and_revision_cas(self) -> None:
-        persisted = self.repository.persist(request())
-        first = self.repository.record_clarification_outcome(
-            conversation_id=persisted.conversation_id,
-            expected_revision=1,
-            expected_attempts=0,
-            understood=False,
-            observed_at=BASE + timedelta(seconds=1),
-        )
-        self.assertEqual(1, first.clarification_attempts)
-        self.assertEqual(1, first.revision)
-        with self.assertRaises(IngressConcurrencyError):
-            self.repository.record_clarification_outcome(
-                conversation_id=persisted.conversation_id,
-                expected_revision=1,
-                expected_attempts=0,
-                understood=False,
-                observed_at=BASE + timedelta(seconds=2),
-            )
-        reset = self.repository.record_clarification_outcome(
-            conversation_id=persisted.conversation_id,
-            expected_revision=1,
-            expected_attempts=1,
-            understood=True,
-            observed_at=BASE + timedelta(seconds=2),
-        )
-        self.assertEqual(0, reset.clarification_attempts)
-        self.assertEqual(1, reset.revision)
-
     def test_authoritative_ingress_codecs_round_trip_real_bson(self) -> None:
         self.repository.persist(request())
         decoders = {

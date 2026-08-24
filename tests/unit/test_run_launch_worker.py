@@ -23,27 +23,49 @@ from intent_platform.application.read_only_runtime import ReadOnlyIntentRuntime
 from intent_platform.application.run_audit import RunAudit
 from intent_platform.application.run_launch_worker import (
     RunConversation,
+    RunLaunchRetryableError,
     RunLaunchTickDisposition,
     RunLaunchTickOutcome,
     RunLaunchWorker,
     RunLaunchWorkerContractError,
+    _turn_was_understood,
 )
 from intent_platform.application.turn_run_launcher import (
+    ReadOnlyRuntimeFactory,
     RunLaunchError,
     RunSubject,
     TurnRunLauncher,
 )
-from intent_platform.domain.assembly import ActiveRunFence
+from intent_platform.domain.assembly import (
+    ActiveRunFence,
+    ClarificationEpisodeState,
+    ClarificationEpisodeTransition,
+    commit_clarification_transition,
+)
 from intent_platform.domain.context import RunContext, TurnSnapshot
 from intent_platform.domain.enums import (
     ActionName,
+    ClarificationTransitionDisposition,
     IntentId,
     RunStatus,
     VerificationDecision,
 )
 from pydantic import ValidationError
 
-from tests.unit.test_action_pipeline import TENANT, _Activation, _activation, _Outbox
+from tests.unit.test_action_pipeline import (
+    TENANT,
+    _Activation,
+    _activation,
+    _evidence,
+    _Outbox,
+    _verification,
+)
+from tests.unit.test_read_only_runtime import (
+    _response as _read_only_response,
+)
+from tests.unit.test_read_only_runtime import (
+    _runtime as _read_only_runtime,
+)
 from tests.unit.test_turn_run_launcher import (
     NOW,
     _RuntimeFactory,
@@ -78,11 +100,18 @@ class _Sealed:
 
 
 class _Repository:
-    def __init__(self, sealed: _Sealed | None) -> None:
+    def __init__(
+        self,
+        sealed: _Sealed | None,
+        *,
+        record_error: RunLaunchRetryableError | None = None,
+    ) -> None:
         self.tenant_id = TENANT
         self._sealed = sealed
+        self._record_error = record_error
         self.runs: list[tuple[RunContext, ActiveRunFence, str]] = []
         self.audits: list[RunAudit | None] = []
+        self.clarifications: list[ClarificationEpisodeTransition | None] = []
         self.releases: list[str] = []
         self.dead_letters: list[str] = []
 
@@ -110,10 +139,14 @@ class _Repository:
         fence: ActiveRunFence,
         reason_code: str,
         audit: RunAudit | None = None,
+        clarification: ClarificationEpisodeTransition | None,
         now: datetime,
     ) -> _Sealed:
+        if self._record_error is not None:
+            raise self._record_error
         self.runs.append((context, fence, reason_code))
         self.audits.append(audit)
+        self.clarifications.append(clarification)
         return _Sealed(context_snapshot(context))
 
     def release_for_retry(
@@ -149,9 +182,16 @@ def context_snapshot(context: RunContext) -> TurnSnapshot:
 
 
 class _Conversations:
-    def __init__(self, *, revision: int = 7, language: str = "ru") -> None:
+    def __init__(
+        self,
+        *,
+        revision: int = 7,
+        language: str = "ru",
+        clarification_episode: ClarificationEpisodeState | None = None,
+    ) -> None:
         self._revision = revision
         self._language = language
+        self._clarification_episode = clarification_episode or ClarificationEpisodeState()
         self.calls: list[str] = []
 
     def conversation_for(self, *, tenant_id: str, conversation_id: str) -> RunConversation:
@@ -163,6 +203,7 @@ class _Conversations:
                 revision=self._revision,
             ),
             language=self._language,
+            clarification_episode=self._clarification_episode,
         )
 
 
@@ -178,9 +219,13 @@ class _LanguageRecordingFactory(_RuntimeFactory):
         return super().create(tenant_id=tenant_id, language=language)
 
 
-def _launcher(revisions: _ScriptedRevisions) -> TurnRunLauncher:
+def _launcher(
+    revisions: _ScriptedRevisions,
+    *,
+    runtimes: ReadOnlyRuntimeFactory | None = None,
+) -> TurnRunLauncher:
     return TurnRunLauncher(
-        runtimes=_RuntimeFactory(DefaultActingScenarioRepository()),
+        runtimes=runtimes or _RuntimeFactory(DefaultActingScenarioRepository()),
         dependency_lock_factory=default_action_dependency_lock,
         revisions=revisions,
     )
@@ -199,17 +244,50 @@ def _pipeline(outbox: _Outbox) -> ActionPipeline:
     )
 
 
+class _StaticRuntimeFactory:
+    def __init__(self, *, failed_closed: bool = False) -> None:
+        response = _read_only_response(human=False)
+        self._response = (
+            response.model_copy(update={"output_json": "{}"})
+            if failed_closed
+            else response
+        )
+
+    def create(self, *, tenant_id: str, language: str) -> ReadOnlyIntentRuntime:
+        return _read_only_runtime(self._response)
+
+
+def _episode_after(attempts: int) -> ClarificationEpisodeState:
+    current = ClarificationEpisodeState()
+    for revision in range(1, attempts + 1):
+        _, transition = commit_clarification_transition(
+            tenant_id=TENANT,
+            conversation_id=CONVERSATION,
+            turn_id=f"turn-{revision}",
+            counted_revision=revision,
+            current=current,
+            started_at=NOW,
+        )
+        current = transition.after
+    return current
+
+
 def _worker(
     repository: _Repository,
     *,
     revisions: _ScriptedRevisions | None = None,
     pipeline: ActionPipeline | None = None,
+    conversations: _Conversations | None = None,
+    runtimes: ReadOnlyRuntimeFactory | None = None,
     worker_id: str = "worker-1",
 ) -> RunLaunchWorker:
     return RunLaunchWorker(
         repository,
-        launcher=_launcher(revisions if revisions is not None else _ScriptedRevisions(2)),
-        conversations=_Conversations(),
+        launcher=_launcher(
+            revisions if revisions is not None else _ScriptedRevisions(2),
+            runtimes=runtimes,
+        ),
+        conversations=conversations or _Conversations(),
         budgets=_Budgets(),
         pipeline=pipeline,
         worker_id=worker_id,
@@ -237,6 +315,7 @@ class _ForeignConversations:
         return RunConversation(
             subject=RunSubject(tenant_id="tenant-b", subject_id="user-1", revision=7),
             language="ru",
+            clarification_episode=ClarificationEpisodeState(),
         )
 
 
@@ -312,6 +391,140 @@ class RunLaunchWorkerTests(unittest.TestCase):
         self.assertEqual(0, len(outbox.commands))
         _, fence, _ = repository.runs[0]
         self.assertEqual(RunStatus.CREATED, fence.status)
+
+    def test_unresolved_turns_commit_two_clarifications_then_one_handoff(self) -> None:
+        expectations = (
+            (
+                0,
+                RunStatus.NEEDS_CLARIFICATION,
+                ClarificationTransitionDisposition.CLARIFICATION_COMMITTED,
+                "clarification_required",
+            ),
+            (
+                1,
+                RunStatus.NEEDS_CLARIFICATION,
+                ClarificationTransitionDisposition.CLARIFICATION_COMMITTED,
+                "clarification_required",
+            ),
+            (
+                2,
+                RunStatus.HANDOFF,
+                ClarificationTransitionDisposition.HANDOFF_COMMITTED,
+                "clarification_attempts_exhausted",
+            ),
+        )
+        for prior_attempts, expected_status, expected_disposition, expected_reason in expectations:
+            with self.subTest(prior_attempts=prior_attempts):
+                revision = prior_attempts + 1
+                snapshot = _snapshot(sequences=tuple(range(1, revision + 1)))
+                repository = _Repository(_Sealed(snapshot))
+                episode = _episode_after(prior_attempts)
+
+                outcome = _worker(
+                    repository,
+                    revisions=_ScriptedRevisions(revision),
+                    conversations=_Conversations(clarification_episode=episode),
+                    runtimes=_StaticRuntimeFactory(),
+                ).process_once(NOW)
+
+                self.assertEqual(RunLaunchTickDisposition.RUN_COMPLETED, outcome.disposition)
+                self.assertEqual(expected_reason, outcome.reason_code)
+                _, fence, recorded_reason = repository.runs[0]
+                self.assertEqual(expected_status, fence.status)
+                self.assertEqual(expected_reason, recorded_reason)
+                transition = repository.clarifications[0]
+                assert transition is not None
+                self.assertEqual(expected_disposition, transition.disposition)
+                self.assertEqual(prior_attempts, transition.before.consecutive_unresolved_turns)
+                self.assertEqual(
+                    prior_attempts + 1,
+                    transition.after.consecutive_unresolved_turns,
+                )
+                self.assertEqual(revision, transition.counted_revision)
+
+    def test_a_fourth_unresolved_turn_preserves_the_committed_handoff(self) -> None:
+        episode = _episode_after(3)
+        repository = _Repository(_Sealed(_snapshot(sequences=(1, 2, 3, 4))))
+
+        outcome = _worker(
+            repository,
+            revisions=_ScriptedRevisions(4),
+            conversations=_Conversations(clarification_episode=episode),
+            runtimes=_StaticRuntimeFactory(),
+        ).process_once(NOW)
+
+        self.assertEqual(RunLaunchTickDisposition.RUN_COMPLETED, outcome.disposition)
+        self.assertEqual(
+            "clarification_handoff_already_committed",
+            outcome.reason_code,
+        )
+        _, fence, recorded_reason = repository.runs[0]
+        self.assertEqual(RunStatus.HANDOFF, fence.status)
+        self.assertEqual(outcome.reason_code, recorded_reason)
+        self.assertEqual([None], repository.clarifications)
+
+    def test_a_resolved_turn_resets_the_episode_in_the_run_commit(self) -> None:
+        episode = _episode_after(2)
+        repository = _Repository(_Sealed(_snapshot(sequences=(1, 2, 3))))
+
+        _worker(
+            repository,
+            revisions=_ScriptedRevisions(3),
+            conversations=_Conversations(clarification_episode=episode),
+        ).process_once(NOW)
+
+        transition = repository.clarifications[0]
+        assert transition is not None
+        self.assertEqual(
+            ClarificationTransitionDisposition.RESOLUTION_COMMITTED,
+            transition.disposition,
+        )
+        self.assertEqual(episode, transition.before)
+        self.assertEqual(0, transition.after.consecutive_unresolved_turns)
+        self.assertEqual(3, transition.after.last_counted_revision)
+
+    def test_a_superseded_turn_moves_the_episode_in_neither_direction(self) -> None:
+        """A turn replaced before it could commit resolved nothing and failed nothing."""
+
+        episode = _episode_after(2)
+        repository = _Repository(_Sealed(_snapshot(sequences=(1, 2, 3))))
+
+        outcome = _worker(
+            repository,
+            revisions=_ScriptedRevisions(9),
+            conversations=_Conversations(clarification_episode=episode),
+        ).process_once(NOW)
+
+        self.assertEqual(RunLaunchTickDisposition.RUN_SUPERSEDED, outcome.disposition)
+        self.assertEqual([None], repository.clarifications)
+
+    def test_a_failed_closed_runtime_moves_the_episode_in_neither_direction(self) -> None:
+        episode = _episode_after(2)
+        repository = _Repository(_Sealed(_snapshot(sequences=(1, 2, 3))))
+
+        outcome = _worker(
+            repository,
+            revisions=_ScriptedRevisions(3),
+            conversations=_Conversations(clarification_episode=episode),
+            runtimes=_StaticRuntimeFactory(failed_closed=True),
+        ).process_once(NOW)
+
+        self.assertEqual(RunLaunchTickDisposition.RUN_COMPLETED, outcome.disposition)
+        self.assertEqual("read_only_runtime_failed_closed", outcome.reason_code)
+        self.assertEqual([None], repository.clarifications)
+
+    def test_an_episode_commit_conflict_retries_the_whole_run(self) -> None:
+        repository = _Repository(
+            _Sealed(_snapshot()),
+            record_error=RunLaunchRetryableError("clarification state moved"),
+        )
+
+        outcome = _worker(repository).process_once(NOW)
+
+        self.assertEqual(RunLaunchTickDisposition.RETRY_SCHEDULED, outcome.disposition)
+        self.assertEqual("run_write_conflict", outcome.reason_code)
+        self.assertEqual([], repository.runs)
+        self.assertEqual([], repository.clarifications)
 
     def test_a_handoff_run_drives_the_action_path(self) -> None:
         repository = _Repository(_Sealed(_snapshot()))
@@ -568,6 +781,50 @@ class RunAuditTests(unittest.TestCase):
                 ActionName.MARK_OPERATOR_REQUIRED,
                 audit.authorization.action,
             )
+
+
+class TurnUnderstoodTests(unittest.TestCase):
+    """Resolved is not the same as favourable, and the counter follows resolved."""
+
+    def test_an_answered_intent_resolves_the_turn(self) -> None:
+        item = _evidence(IntentId.BONUS_REQUEST)
+        verification = _verification(
+            (IntentId.BONUS_REQUEST, VerificationDecision.APPROVED),
+            evidence=(item,),
+        )
+
+        self.assertTrue(_turn_was_understood(verification))
+
+    def test_a_handoff_still_resolves_the_turn(self) -> None:
+        """The system knew what was asked and routed it. Section 49 ends the episode."""
+
+        item = _evidence(IntentId.HUMAN_OPERATOR)
+        verification = _verification(
+            (IntentId.HUMAN_OPERATOR, VerificationDecision.HANDOFF),
+            evidence=(item,),
+        )
+
+        self.assertTrue(_turn_was_understood(verification))
+
+    def test_a_turn_sent_back_for_rephrasing_is_unresolved(self) -> None:
+        # Built by copy rather than by the shared helper: the helper derives the
+        # aggregate from the lattice, and this test needs to state it directly.
+        item = _evidence(IntentId.BONUS_REQUEST)
+        verification = _verification(
+            (IntentId.BONUS_REQUEST, VerificationDecision.APPROVED),
+            evidence=(item,),
+        ).model_copy(update={"aggregate_decision": VerificationDecision.NEEDS_CLARIFICATION})
+
+        self.assertFalse(_turn_was_understood(verification))
+
+    def test_a_turn_carrying_only_the_unknown_intent_is_unresolved(self) -> None:
+        item = _evidence(IntentId.UNKNOWN)
+        verification = _verification(
+            (IntentId.UNKNOWN, VerificationDecision.HANDOFF),
+            evidence=(item,),
+        )
+
+        self.assertFalse(_turn_was_understood(verification))
 
 
 class RunLaunchContractTests(unittest.TestCase):

@@ -6,7 +6,9 @@ from typing import Annotated
 
 from pydantic import Field, StringConstraints, field_validator, model_validator
 
+from intent_platform.domain.assembly import ClarificationEpisodeState
 from intent_platform.domain.base import ContractModel, OpaqueId, UtcDateTime
+from intent_platform.domain.enums import ClarificationEpisodeStatus
 
 CountryCode = Annotated[str, StringConstraints(pattern=r"^[A-Z]{2}$")]
 LanguageCode = Annotated[
@@ -210,7 +212,9 @@ class ConversationRecord(ContractModel):
     preferred_language: LanguageCode
     revision: Annotated[int, Field(ge=1)]
     last_message_sequence: Annotated[int, Field(ge=0)] = 0
-    clarification_attempts: Annotated[int, Field(ge=0, le=3)] = 0
+    clarification_episode: ClarificationEpisodeState = Field(
+        default_factory=ClarificationEpisodeState
+    )
     requires_operator: bool = False
     operator_required_at: UtcDateTime | None = None
     created_at: UtcDateTime
@@ -231,7 +235,30 @@ class ConversationRecord(ContractModel):
             self.created_at <= self.closed_at <= self.updated_at
         ):
             raise ValueError("closed_at must be inside the conversation lifetime")
+        episode = self.clarification_episode
+        if (
+            episode.last_counted_revision is not None
+            and episode.last_counted_revision > self.revision
+        ):
+            raise ValueError("clarification watermark cannot exceed conversation revision")
+        if episode.started_at is not None and not (
+            self.created_at <= episode.started_at <= self.updated_at
+        ):
+            raise ValueError("clarification episode must start inside the conversation lifetime")
+        if (
+            self.closed_at is not None or self.requires_operator
+        ) and episode.status == ClarificationEpisodeStatus.ACTIVE:
+            raise ValueError(
+                "a closed or operator-owned conversation cannot keep an active "
+                "clarification episode"
+            )
         return self
+
+    @property
+    def clarification_attempts(self) -> int:
+        """Compatibility accessor; the nested episode remains authoritative."""
+
+        return self.clarification_episode.consecutive_unresolved_turns
 
 
 class BusinessMessageRecord(ContractModel):

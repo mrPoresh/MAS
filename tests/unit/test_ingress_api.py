@@ -76,6 +76,7 @@ def _idempotent_request_identity(envelope: InboundEnvelope) -> tuple[str | None,
 def _settings(**updates: object) -> AppSettings:
     values: dict[str, object] = {
         "env": RuntimeEnvironment.TEST,
+        "tenants": ("tenant-a", "tenant-b"),
         "mongo_uri": SecretStr(MONGO_SECRET),
         "mongo_database": "intent_platform_test",
         "openai_api_key": SecretStr(GPT_SECRET),
@@ -145,7 +146,7 @@ class IngressApiTests(unittest.TestCase):
             "/v1/ingress/messages",
             headers=_headers(
                 **{
-                    "X-MAS-Tenant-ID": "tenant-trusted",
+                    "X-MAS-Tenant-ID": "tenant-b",
                     "X-MAS-Trusted-Email": "identity@example.test",
                     "X-MAS-Source-Language": "de-DE",
                 }
@@ -154,7 +155,7 @@ class IngressApiTests(unittest.TestCase):
         )
         self.assertEqual(202, accepted.status_code)
         envelope = self.service.calls[0]
-        self.assertEqual("tenant-trusted", envelope.tenant_id)
+        self.assertEqual("tenant-b", envelope.tenant_id)
         self.assertEqual("identity@example.test", envelope.trusted_lookup_email)
         self.assertEqual("de-DE", envelope.source_language)
         self.assertEqual("local-api", envelope.source)
@@ -378,6 +379,13 @@ class IngressApiTests(unittest.TestCase):
             [{"LocalIngressBearer": []}],
             operation["security"],
         )
+        self.assertIn("403", operation["responses"])
+        self.assertEqual(
+            "#/components/schemas/ApiErrorResponse",
+            operation["responses"]["403"]["content"]["application/json"][
+                "schema"
+            ]["$ref"],
+        )
         parameters = {item["name"]: item for item in operation["parameters"]}
         self.assertTrue(parameters["X-MAS-Source-Language"]["required"])
         body_schema = operation["requestBody"]["content"]["application/json"]["schema"]
@@ -391,6 +399,7 @@ class IngressApiTests(unittest.TestCase):
     def test_non_test_settings_reject_missing_or_placeholder_token(self) -> None:
         base: dict[str, object] = {
             "env": RuntimeEnvironment.LOCAL,
+            "tenants": ("tenant-a", "tenant-b"),
             "mongo_uri": SecretStr(MONGO_SECRET),
         }
         with patch.dict(os.environ, {}, clear=True):
@@ -402,6 +411,58 @@ class IngressApiTests(unittest.TestCase):
                     **base,
                     local_ingress_token=SecretStr("replace-with-a-token"),
                 )
+
+    def test_a_tenant_this_deployment_does_not_serve_is_refused(self) -> None:
+        """A valid token says who is calling, never which brand they may be."""
+
+        refused = self.client.post(
+            "/v1/ingress/messages",
+            headers=_headers(**{"X-MAS-Tenant-ID": "tenat-a"}),
+            json=_payload(),
+        )
+
+        self.assertEqual(403, refused.status_code)
+        self.assertEqual([], self.service.calls)
+        self.assertNotIn("tenant-a", refused.text)
+
+    def test_tenant_membership_is_exact_and_never_case_folded(self) -> None:
+        """Case folding at the door would not case fold the indexes behind it."""
+
+        settings = _settings()
+
+        self.assertTrue(settings.serves_tenant("tenant-a"))
+        self.assertFalse(settings.serves_tenant("Tenant-A"))
+        self.assertFalse(settings.serves_tenant("tenant-a "))
+        self.assertFalse(settings.serves_tenant(""))
+
+    def test_the_allowlist_cannot_be_absent_empty_or_contradictory(self) -> None:
+        base: dict[str, object] = {
+            "env": RuntimeEnvironment.TEST,
+            "local_ingress_token": SecretStr(TOKEN),
+        }
+        with patch.dict(os.environ, {}, clear=True):
+            # Absent is the case that matters: a boundary with no configured
+            # value must fail to start rather than default to serving anyone.
+            with self.assertRaises(ValidationError):
+                AppSettings(_env_file=None, **base)
+            for broken in (
+                (),
+                ("tenant-a", "tenant-a"),
+                ("tenant with spaces",),
+                ("t" * 161,),
+                tuple(f"t{n}" for n in range(65)),
+            ):
+                with self.subTest(tenants=broken), self.assertRaises(ValidationError):
+                    AppSettings(_env_file=None, **base, tenants=broken)
+            with self.assertRaises(ValidationError):
+                AppSettings(_env_file=None, **base, tenants="tenant-a,,tenant-b")
+
+        parsed = AppSettings(
+            _env_file=None,
+            **base,
+            tenants=" tenant-a , tenant-b ",
+        )
+        self.assertEqual(("tenant-a", "tenant-b"), parsed.tenants)
 
     def test_byte_ceiling_cannot_undercut_unicode_character_contract(self) -> None:
         with self.assertRaises(ValidationError):
@@ -417,6 +478,7 @@ class IngressApiTests(unittest.TestCase):
                 "\n".join(
                     (
                         "MAS_ENV=local",
+                        "MAS_TENANTS=tenant-a,tenant-b",
                         f"MAS_LOCAL_INGRESS_TOKEN={dotenv_token}",
                         "MAS_MONGO_URI=mongodb://dotenv-host:27018/",
                         "MAS_MONGO_DATABASE=dotenv_database",

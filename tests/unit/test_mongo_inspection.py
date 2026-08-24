@@ -547,6 +547,24 @@ class RunInspectionTests(unittest.TestCase):
             _repository(_seeded(), tenant_id="tenant-b").get_run(run_id="run-1")
         )
 
+    def test_a_turn_still_names_a_run_whose_record_was_lost(self) -> None:
+        """The evidence that a run existed outlives the record of what it did."""
+
+        database = _seeded()
+        database["runs"].documents.clear()
+        repository = _repository(database)
+
+        self.assertIsNone(repository.get_run(run_id="run-1"))
+        self.assertTrue(repository.run_was_launched(run_id="run-1"))
+
+    def test_an_identifier_no_turn_names_was_never_launched(self) -> None:
+        self.assertFalse(_repository(_seeded()).run_was_launched(run_id="run-invented"))
+
+    def test_another_tenants_launched_run_stays_invisible(self) -> None:
+        self.assertFalse(
+            _repository(_seeded(), tenant_id="tenant-b").run_was_launched(run_id="run-1")
+        )
+
     def test_malformed_storage_fails_closed(self) -> None:
         database = _seeded()
         database["runs"].documents[0]["reason_code"] = ""

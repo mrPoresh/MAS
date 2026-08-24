@@ -131,6 +131,25 @@ def verify_local_ingress_bearer(
         )
 
 
+def _require_served_tenant(request: Request, tenant_id: str) -> None:
+    """Reject a well-formed tenant this deployment does not serve.
+
+    A valid bearer token proves the caller may talk to this API; it does not
+    say which brand they may act as. Without this check any syntactically legal
+    header opened a fresh tenant-shaped namespace on first write, so a typo
+    became a brand nobody could see from the brand it was meant to be.
+
+    The detail never names the served tenants: the caller learns that this one
+    is not served, not which ones are.
+    """
+
+    if not get_settings(request).serves_tenant(tenant_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="tenant is not served by this deployment",
+        )
+
+
 def require_local_ingress_context(
     request: Request,
     authenticated: Annotated[None, Depends(verify_local_ingress_bearer)],
@@ -138,10 +157,10 @@ def require_local_ingress_context(
     trusted_email: Annotated[str, Header(alias="X-MAS-Trusted-Email")],
     source_language: Annotated[str, Header(alias="X-MAS-Source-Language")],
 ) -> AuthenticatedIngressContext:
-    del request, authenticated
+    del authenticated
 
     try:
-        return AuthenticatedIngressContext.model_validate(
+        context = AuthenticatedIngressContext.model_validate(
             {
                 "tenant_id": tenant_id,
                 "trusted_lookup_email": trusted_email,
@@ -153,6 +172,8 @@ def require_local_ingress_context(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="authenticated ingress context is invalid",
         ) from exc
+    _require_served_tenant(request, context.tenant_id)
+    return context
 
 
 def require_local_admin_context(
@@ -167,9 +188,11 @@ def require_local_admin_context(
             detail="local admin API is disabled",
         )
     try:
-        return AuthenticatedAdminContext.model_validate({"tenant_id": tenant_id})
+        context = AuthenticatedAdminContext.model_validate({"tenant_id": tenant_id})
     except ValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="authenticated admin context is invalid",
         ) from exc
+    _require_served_tenant(request, context.tenant_id)
+    return context

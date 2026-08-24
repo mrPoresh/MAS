@@ -13,6 +13,7 @@ from intent_platform.application.run_inspection import (
     ConversationPage,
     ConversationSummary,
     RunInspection,
+    RunInspectionLost,
     RunInspectionMissing,
     RunInspectionRejected,
     RunInspectionServiceError,
@@ -125,6 +126,7 @@ class AdminInspectionApiTests(unittest.TestCase):
         settings = AppSettings.model_validate(
             {
                 "env": RuntimeEnvironment.TEST,
+                "tenants": ("tenant-a", "tenant-b"),
                 "local_ingress_token": TOKEN,
             }
         )
@@ -203,6 +205,9 @@ class AdminInspectionApiTests(unittest.TestCase):
         leak = "internal-detail-marker"
         cases = {
             RunInspectionMissing(leak): (404, "inspection_not_found"),
+            # Subclasses RunInspectionMissing, so this also pins the order the
+            # mapper checks them in: the specific case has to win.
+            RunInspectionLost(leak): (404, "inspection_run_record_lost"),
             RunInspectionRejected(leak): (400, "admin_inspection_rejected"),
             RunInspectionUnavailable(leak): (503, "admin_inspection_unavailable"),
             RunInspectionServiceError(leak): (500, "admin_inspection_failed"),
@@ -221,6 +226,7 @@ class AdminInspectionApiTests(unittest.TestCase):
         settings = AppSettings.model_validate(
             {
                 "env": RuntimeEnvironment.TEST,
+                "tenants": ("tenant-a", "tenant-b"),
                 "local_ingress_token": TOKEN,
             }
         )
@@ -240,6 +246,7 @@ class AdminInspectionApiTests(unittest.TestCase):
         settings = AppSettings.model_validate(
             {
                 "env": RuntimeEnvironment.TEST,
+                "tenants": ("tenant-a", "tenant-b"),
                 "local_ingress_token": TOKEN,
             }
         )

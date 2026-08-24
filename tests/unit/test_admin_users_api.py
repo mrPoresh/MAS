@@ -92,6 +92,7 @@ class AdminUsersApiTests(unittest.TestCase):
         settings = AppSettings.model_validate(
             {
                 "env": RuntimeEnvironment.TEST,
+                "tenants": ("tenant-a", "tenant-b"),
                 "local_ingress_token": TOKEN,
             }
         )
@@ -110,6 +111,18 @@ class AdminUsersApiTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.client.close()
+
+    def test_admin_writes_stop_at_a_tenant_this_deployment_does_not_serve(self) -> None:
+        """The admin surface is where the phantom brand was actually created."""
+
+        response = self.client.post(
+            "/v1/admin/users",
+            headers={"X-MAS-Tenant-ID": "tenat-a"},
+            json=_payload(),
+        )
+
+        self.assertEqual(403, response.status_code)
+        self.assertEqual([], self.service.create_calls)
 
     def test_create_uses_auth_tenant_and_returns_decimal_strings(self) -> None:
         response = self.client.post(
@@ -210,12 +223,22 @@ class AdminUsersApiTests(unittest.TestCase):
         self.assertNotIn("user_id", request_schema["properties"])
         self.assertNotIn("email_normalized", request_schema["properties"])
         self.assertNotIn("revision", request_schema["properties"])
+        for method in ("get", "post"):
+            with self.subTest(method=method):
+                response = document["paths"]["/v1/admin/users"][method]["responses"][
+                    "403"
+                ]
+                self.assertEqual(
+                    "#/components/schemas/ApiErrorResponse",
+                    response["content"]["application/json"]["schema"]["$ref"],
+                )
         self.assertNotIn(SECRET, json.dumps(document, sort_keys=True))
 
     def test_production_disables_local_admin_even_with_valid_bearer(self) -> None:
         settings = AppSettings.model_validate(
             {
                 "env": RuntimeEnvironment.PRODUCTION,
+                "tenants": ("tenant-a", "tenant-b"),
                 "local_ingress_token": TOKEN,
             }
         )

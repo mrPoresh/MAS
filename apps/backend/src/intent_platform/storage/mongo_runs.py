@@ -1,14 +1,22 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from datetime import datetime
 from typing import Any, Protocol
 
 from pydantic import ValidationError
 
 from intent_platform.application.run_audit import RunAudit
-from intent_platform.domain.assembly import ActiveRunFence
+from intent_platform.application.run_launch_worker import RunLaunchRetryableError
+from intent_platform.domain.assembly import (
+    ActiveRunFence,
+    ClarificationEpisodeState,
+    ClarificationEpisodeTransition,
+)
 from intent_platform.domain.context import RunContext
+from intent_platform.storage.business_codec import conversation_from_document
+from intent_platform.storage.business_models import ConversationRecord
 from intent_platform.storage.errors import RepositoryContractError
 from intent_platform.storage.run_codec import (
     run_document_payload,
@@ -29,12 +37,36 @@ from intent_platform.storage.tenant import (
 
 _SNAPSHOTS = "turn_snapshots"
 _RUNS = "runs"
+_CONVERSATIONS = "conversations"
+_CLARIFICATION_FINGERPRINT = "clarification_transition_fingerprint"
+
+
+class RunCommitConflict(RunLaunchRetryableError):
+    """A run/episode transaction lost a revision, lease, or idempotency race."""
+
+    def __init__(self, tenant_id: str, turn_id: str, reason: str) -> None:
+        self.tenant_id = tenant_id
+        self.turn_id = turn_id
+        self.reason = reason
+        super().__init__(
+            f"run commit for turn {turn_id!r} in {tenant_id!r} conflicted: {reason}"
+        )
 
 
 class _Collection(Protocol):
-    def find_one(self, query: Mapping[str, Any]) -> dict[str, Any] | None: ...
+    def find_one(
+        self,
+        query: Mapping[str, Any],
+        *,
+        session: object | None = ...,
+    ) -> dict[str, Any] | None: ...
 
-    def insert_one(self, document: Mapping[str, Any]) -> object: ...
+    def insert_one(
+        self,
+        document: Mapping[str, Any],
+        *,
+        session: object | None = ...,
+    ) -> object: ...
 
     def find_one_and_update(
         self,
@@ -43,11 +75,20 @@ class _Collection(Protocol):
         *,
         sort: list[tuple[str, int]] | None = ...,
         return_document: bool = ...,
+        session: object | None = ...,
     ) -> dict[str, Any] | None: ...
 
 
 class _Database(Protocol):
     def __getitem__(self, name: str) -> _Collection: ...
+
+
+class _Session(AbstractContextManager["_Session"], Protocol):
+    def start_transaction(self) -> AbstractContextManager[object]: ...
+
+
+class _Client(Protocol):
+    def start_session(self) -> _Session: ...
 
 
 class MongoSealedTurnRepository:
@@ -63,8 +104,15 @@ class MongoSealedTurnRepository:
     keep the claim from picking it up again.
     """
 
-    def __init__(self, database: _Database, *, tenant_id: str) -> None:
+    def __init__(
+        self,
+        database: _Database,
+        client: _Client,
+        *,
+        tenant_id: str,
+    ) -> None:
         self._database = database
+        self._client = client
         self._tenant_id = require_tenant_id(tenant_id)
 
     @property
@@ -127,6 +175,7 @@ class MongoSealedTurnRepository:
         fence: ActiveRunFence,
         reason_code: str,
         audit: RunAudit | None = None,
+        clarification: ClarificationEpisodeTransition | None = None,
         now: datetime,
     ) -> SealedTurnRecord:
         safe_turn_id = require_opaque_lookup_id(turn_id, field_name="turn_id")
@@ -138,6 +187,8 @@ class MongoSealedTurnRepository:
             raise RepositoryContractError("run context crossed the repository tenant scope")
         if context.turn_id != safe_turn_id:
             raise RepositoryContractError("run context belongs to another sealed turn")
+        self._validate_run_fence(context, fence)
+        self._validate_clarification(context, clarification)
 
         record = RunRecord(
             tenant_id=self._tenant_id,
@@ -152,20 +203,137 @@ class MongoSealedTurnRepository:
         )
         document = run_document_payload(record)
         document["_id"] = {"tenant_id": self._tenant_id, "run_id": record.run_id}
+        with self._client.start_session() as session, session.start_transaction():
+            return self._record_run_in_transaction(
+                session=session,
+                turn_id=safe_turn_id,
+                worker_id=safe_worker_id,
+                context=context,
+                record=record,
+                run_document=document,
+                clarification=clarification,
+                observed_at=observed_at,
+            )
+
+    def _record_run_in_transaction(
+        self,
+        *,
+        session: object,
+        turn_id: str,
+        worker_id: str,
+        context: RunContext,
+        record: RunRecord,
+        run_document: Mapping[str, Any],
+        clarification: ClarificationEpisodeTransition | None,
+        observed_at: datetime,
+    ) -> SealedTurnRecord:
+        snapshot_document = self._database[_SNAPSHOTS].find_one(
+            tenant_filter(self._tenant_id, {"turn_id": turn_id}),
+            session=session,
+        )
+        if snapshot_document is None:
+            raise RunCommitConflict(self._tenant_id, turn_id, "sealed_turn_missing")
+        sealed = self._decode_sealed_turn(snapshot_document)
+        self._assert_snapshot_pins(sealed, context)
+
+        existing_document = self._database[_RUNS].find_one(
+            tenant_filter(self._tenant_id, {"run_id": record.run_id}),
+            session=session,
+        )
+        if existing_document is not None:
+            existing = self._decode_run(existing_document)
+            self._assert_exact_replay(existing, record, turn_id=turn_id)
+            expected_fingerprint = _clarification_fingerprint(clarification)
+            if sealed.run_id == record.run_id:
+                if snapshot_document.get(_CLARIFICATION_FINGERPRINT) != expected_fingerprint:
+                    raise RunCommitConflict(
+                        self._tenant_id,
+                        turn_id,
+                        "clarification_transition_changed_on_replay",
+                    )
+                return sealed
+            if sealed.run_id is not None:
+                raise RunCommitConflict(
+                    self._tenant_id,
+                    turn_id,
+                    "sealed_turn_points_to_another_run",
+                )
+            self._require_live_lease(
+                sealed,
+                worker_id=worker_id,
+                observed_at=observed_at,
+            )
+            self._commit_or_validate_clarification(
+                context=context,
+                clarification=clarification,
+                observed_at=observed_at,
+                session=session,
+            )
+            return self._stamp_snapshot(
+                turn_id=turn_id,
+                worker_id=worker_id,
+                record=record,
+                clarification=clarification,
+                observed_at=observed_at,
+                session=session,
+            )
+
+        if sealed.run_id is not None:
+            raise RunCommitConflict(
+                self._tenant_id,
+                turn_id,
+                "sealed_turn_has_no_matching_run",
+            )
+        self._require_live_lease(
+            sealed,
+            worker_id=worker_id,
+            observed_at=observed_at,
+        )
+        self._commit_clarification(
+            context=context,
+            clarification=clarification,
+            observed_at=observed_at,
+            session=session,
+        )
         try:
-            self._database[_RUNS].insert_one(document)
+            self._database[_RUNS].insert_one(run_document, session=session)
         except Exception as exc:
             if not _is_duplicate_key_error(exc):
                 raise
-            # The run id is derived from the sealed turn, so a duplicate means
-            # this exact turn already launched. Redelivery must not fork a run.
+            raise RunCommitConflict(
+                self._tenant_id,
+                turn_id,
+                "run_id_or_turn_id_was_committed_concurrently",
+            ) from exc
+        return self._stamp_snapshot(
+            turn_id=turn_id,
+            worker_id=worker_id,
+            record=record,
+            clarification=clarification,
+            observed_at=observed_at,
+            session=session,
+        )
 
+    def _stamp_snapshot(
+        self,
+        *,
+        turn_id: str,
+        worker_id: str,
+        record: RunRecord,
+        clarification: ClarificationEpisodeTransition | None,
+        observed_at: datetime,
+        session: object,
+    ) -> SealedTurnRecord:
         stamped = self._database[_SNAPSHOTS].find_one_and_update(
             tenant_filter(
                 self._tenant_id,
                 {
-                    "turn_id": safe_turn_id,
-                    "lease_owner": safe_worker_id,
+                    "turn_id": turn_id,
+                    "conversation_id": record.conversation_id,
+                    "conversation_revision": record.context.conversation_revision,
+                    "high_watermark": record.context.conversation_revision,
+                    "run_id": None,
+                    "lease_owner": worker_id,
                     "lease_until": {"$gt": observed_at},
                 },
             ),
@@ -175,13 +343,228 @@ class MongoSealedTurnRepository:
                     "last_reason_code": record.reason_code,
                     "lease_owner": None,
                     "lease_until": None,
+                    _CLARIFICATION_FINGERPRINT: _clarification_fingerprint(
+                        clarification
+                    ),
                 },
             },
             return_document=True,
+            session=session,
         )
         if stamped is None:
-            raise SealedTurnLeaseConflict(self._tenant_id, safe_turn_id)
+            raise SealedTurnLeaseConflict(self._tenant_id, turn_id)
         return self._decode_sealed_turn(stamped)
+
+    def _commit_or_validate_clarification(
+        self,
+        *,
+        context: RunContext,
+        clarification: ClarificationEpisodeTransition | None,
+        observed_at: datetime,
+        session: object,
+    ) -> None:
+        if clarification is None:
+            return
+        conversation_document = self._conversation_document(
+            context,
+            session=session,
+        )
+        conversation = self._decode_conversation(conversation_document)
+        if conversation.clarification_episode == clarification.after:
+            return
+        if conversation.clarification_episode != clarification.before:
+            raise RunCommitConflict(
+                self._tenant_id,
+                context.turn_id,
+                "clarification_episode_changed",
+            )
+        self._cas_clarification(
+            context=context,
+            transition=clarification,
+            conversation_updated_at=conversation.updated_at,
+            observed_at=observed_at,
+            session=session,
+        )
+
+    def _commit_clarification(
+        self,
+        *,
+        context: RunContext,
+        clarification: ClarificationEpisodeTransition | None,
+        observed_at: datetime,
+        session: object,
+    ) -> None:
+        if clarification is None:
+            return
+        conversation_document = self._conversation_document(
+            context,
+            session=session,
+        )
+        conversation = self._decode_conversation(conversation_document)
+        if conversation.clarification_episode != clarification.before:
+            raise RunCommitConflict(
+                self._tenant_id,
+                context.turn_id,
+                "clarification_episode_changed",
+            )
+        self._cas_clarification(
+            context=context,
+            transition=clarification,
+            conversation_updated_at=conversation.updated_at,
+            observed_at=observed_at,
+            session=session,
+        )
+
+    def _conversation_document(
+        self,
+        context: RunContext,
+        *,
+        session: object,
+    ) -> dict[str, Any]:
+        document = self._database[_CONVERSATIONS].find_one(
+            tenant_filter(
+                self._tenant_id,
+                {
+                    "conversation_id": context.conversation_id,
+                    "revision": context.conversation_revision,
+                },
+            ),
+            session=session,
+        )
+        if document is None:
+            raise RunCommitConflict(
+                self._tenant_id,
+                context.turn_id,
+                "conversation_revision_changed",
+            )
+        return document
+
+    def _cas_clarification(
+        self,
+        *,
+        context: RunContext,
+        transition: ClarificationEpisodeTransition,
+        conversation_updated_at: datetime,
+        observed_at: datetime,
+        session: object,
+    ) -> None:
+        updated = self._database[_CONVERSATIONS].find_one_and_update(
+            tenant_filter(
+                self._tenant_id,
+                {
+                    "conversation_id": context.conversation_id,
+                    "revision": context.conversation_revision,
+                    **_episode_filter(transition.before),
+                },
+            ),
+            {
+                "$set": {
+                    "clarification_episode": _episode_document(transition.after),
+                    "updated_at": max(conversation_updated_at, observed_at),
+                }
+            },
+            return_document=True,
+            session=session,
+        )
+        if updated is None:
+            raise RunCommitConflict(
+                self._tenant_id,
+                context.turn_id,
+                "clarification_episode_cas_lost",
+            )
+        committed = self._decode_conversation(updated)
+        if committed.clarification_episode != transition.after:
+            raise RepositoryContractError(
+                "clarification CAS returned a different episode state"
+            )
+
+    def _decode_conversation(self, document: Mapping[str, Any]) -> ConversationRecord:
+        try:
+            return conversation_from_document(document)
+        except (ValidationError, TypeError, ValueError) as exc:
+            raise RepositoryContractError("stored conversation is invalid") from exc
+
+    def _decode_run(self, document: Mapping[str, Any]) -> RunRecord:
+        try:
+            return run_record_from_document(document)
+        except (ValidationError, TypeError, ValueError) as exc:
+            raise MalformedRunStorage("stored run record is invalid") from exc
+
+    def _validate_run_fence(self, context: RunContext, fence: ActiveRunFence) -> None:
+        if (
+            fence.tenant_id != context.tenant_id
+            or fence.conversation_id != context.conversation_id
+            or fence.turn_id != context.turn_id
+            or fence.run_id != context.run_id
+            or fence.conversation_revision != context.conversation_revision
+            or fence.turn_high_watermark != context.conversation_revision
+        ):
+            raise RepositoryContractError("run fence contradicts its pinned context")
+
+    def _validate_clarification(
+        self,
+        context: RunContext,
+        clarification: ClarificationEpisodeTransition | None,
+    ) -> None:
+        if clarification is None:
+            return
+        if not isinstance(clarification, ClarificationEpisodeTransition):
+            raise RepositoryContractError(
+                "clarification must be a strict ClarificationEpisodeTransition"
+            )
+        if (
+            clarification.tenant_id != context.tenant_id
+            or clarification.conversation_id != context.conversation_id
+            or clarification.turn_id != context.turn_id
+            or clarification.counted_revision != context.conversation_revision
+        ):
+            raise RepositoryContractError(
+                "clarification transition contradicts its pinned run context"
+            )
+
+    def _assert_snapshot_pins(
+        self,
+        sealed: SealedTurnRecord,
+        context: RunContext,
+    ) -> None:
+        snapshot = sealed.snapshot
+        if (
+            snapshot.tenant_id != context.tenant_id
+            or snapshot.conversation_id != context.conversation_id
+            or snapshot.turn_id != context.turn_id
+            or snapshot.conversation_revision != context.conversation_revision
+            or snapshot.high_watermark != context.conversation_revision
+            or snapshot.canonical_fingerprint() != context.turn_fingerprint
+        ):
+            raise RepositoryContractError("sealed turn contradicts the pinned run context")
+
+    def _require_live_lease(
+        self,
+        sealed: SealedTurnRecord,
+        *,
+        worker_id: str,
+        observed_at: datetime,
+    ) -> None:
+        if (
+            sealed.lease_owner != worker_id
+            or sealed.lease_until is None
+            or sealed.lease_until <= observed_at
+        ):
+            raise SealedTurnLeaseConflict(self._tenant_id, sealed.turn_id)
+
+    def _assert_exact_replay(
+        self,
+        existing: RunRecord,
+        proposed: RunRecord,
+        *,
+        turn_id: str,
+    ) -> None:
+        if existing.model_copy(update={"created_at": proposed.created_at}) != proposed:
+            raise RunCommitConflict(
+                self._tenant_id,
+                turn_id,
+                "run_payload_changed_on_replay",
+            )
 
     def release_for_retry(
         self,
@@ -294,6 +677,23 @@ def _require_reason_code(value: object) -> str:
     if not 1 <= len(normalized) <= 120:
         raise RepositoryContractError("reason_code must be a bounded reason string")
     return normalized
+
+
+def _episode_document(state: ClarificationEpisodeState) -> dict[str, object]:
+    return state.model_dump(mode="python")
+
+
+def _episode_filter(state: ClarificationEpisodeState) -> dict[str, object]:
+    return {
+        f"clarification_episode.{field}": value
+        for field, value in _episode_document(state).items()
+    }
+
+
+def _clarification_fingerprint(
+    transition: ClarificationEpisodeTransition | None,
+) -> str | None:
+    return transition.canonical_fingerprint() if transition is not None else None
 
 
 def _require_aware_datetime(value: object, *, field_name: str) -> datetime:

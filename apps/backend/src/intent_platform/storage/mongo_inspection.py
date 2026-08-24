@@ -153,6 +153,21 @@ class MongoRunInspectionRepository:
             receipts=self._receipts(safe_run_id, known),
         )
 
+    def run_was_launched(self, *, run_id: str) -> bool:
+        """Whether a sealed turn claims this run, whatever the runs collection holds.
+
+        The turn is the only other place a run_id is written, and it is written
+        by the same tick that records the run. A turn naming a run that has no
+        record is therefore evidence the record was lost, not that the caller
+        invented an identifier.
+        """
+
+        safe_run_id = require_opaque_lookup_id(run_id, field_name="run_id")
+        document = self._database[_SNAPSHOTS].find_one(
+            tenant_filter(self._tenant_id, {"run_id": safe_run_id})
+        )
+        return document is not None
+
     def _messages(self, conversation_id: str) -> tuple[ConversationMessage, ...]:
         documents = list(
             islice(

@@ -11,10 +11,9 @@ from pydantic import ValidationError
 class SettingsIsolationTests(unittest.TestCase):
     """A suite that reads the developer's configuration tests the machine.
 
-    Both settings classes name `.env` in their model config, and
-    pydantic-settings consults it during validation - `model_validate`
-    included. The session fixture in tests/conftest.py takes that away, and
-    these assertions are what keeps it taken away.
+    Settings classes accept environment values but never discover a dotenv
+    file. Both the mandatory verification script and the pytest session fixture
+    remove inherited ``MAS_*`` values while tests run.
     """
 
     def test_no_settings_class_reads_a_dotenv_file(self) -> None:
