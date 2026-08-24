@@ -3,12 +3,20 @@ from __future__ import annotations
 import json
 import unittest
 from datetime import UTC, datetime, timedelta
+from typing import cast
 
 from intent_platform.application.default_read_only_scenario import (
     DEFAULT_POLICY_REF,
     DEFAULT_VERIFIER_REF,
+    HISTORY_TOOL_REF,
     DefaultScenarioRepository,
     default_dependency_lock,
+    default_tool_definitions,
+)
+from intent_platform.application.evidence_tool_handlers import (
+    EvidenceReaderPort,
+    EvidenceReadToolHandler,
+    EvidenceToolOperation,
 )
 from intent_platform.application.model_gateway import (
     DeterministicFakeModelGateway,
@@ -16,7 +24,12 @@ from intent_platform.application.model_gateway import (
     ModelUsageMetadata,
     StructuredModelResponse,
 )
-from intent_platform.application.read_executor import ReadExecutor, ReadToolRegistry
+from intent_platform.application.read_executor import (
+    ReadExecutor,
+    ReadReservation,
+    ReadToolRegistry,
+    RegisteredReadTool,
+)
 from intent_platform.application.read_only_runtime import ReadOnlyIntentRuntime
 from intent_platform.application.read_only_verifier import DeterministicReadOnlyVerifier
 from intent_platform.application.read_planner import ReadPlanner, ScenarioResolver
@@ -33,15 +46,100 @@ from intent_platform.domain.assembly import (
     snapshot_candidate,
     start_candidate,
 )
-from intent_platform.domain.context import MessageRecord, TurnSnapshot
-from intent_platform.domain.enums import MessageAssemblyDisposition, RunStatus
+from intent_platform.domain.context import MessageRecord, RunContext, TurnSnapshot
+from intent_platform.domain.enums import IntentId, MessageAssemblyDisposition, RunStatus
+from intent_platform.domain.read_outcomes import EvidenceReadOutcome
+from intent_platform.domain.run import RunUsage
+from intent_platform.storage.business_models import (
+    BusinessMessageRecord,
+    ConversationRecord,
+    MessageDirection,
+)
+from intent_platform.storage.evidence_readers import ScopedEvidenceReader
+from intent_platform.storage.identity import UserRecord
+
+from tests.unit.test_evidence_readers import FakeBusinessReadPort, FakeIdentityRepository
 
 NOW = datetime(2026, 8, 17, 12, 0, tzinfo=UTC)
 
 
-class _NoReadReservations:
-    def reserve_reads(self, *args: object, **kwargs: object) -> object:
-        raise AssertionError("pure handoff must not reserve reads")
+class _ReadReservations:
+    def reserve_reads(
+        self,
+        context: RunContext,
+        *,
+        reservation_key: str,
+        read_tool_calls: int,
+        parallel_reads_observed: int,
+    ) -> ReadReservation:
+        return ReadReservation(
+            tenant_id=context.tenant_id,
+            run_id=context.run_id,
+            reservation_key=reservation_key,
+            read_tool_calls=read_tool_calls,
+            parallel_reads_observed=parallel_reads_observed,
+            usage=RunUsage(
+                read_tool_calls=read_tool_calls,
+                max_parallel_reads_observed=parallel_reads_observed,
+            ),
+        )
+
+
+class _CurrentHistoryReader:
+    """Build authoritative current-conversation Evidence for this launcher test."""
+
+    def read_recent_history(
+        self,
+        context: RunContext,
+        *,
+        intent_id: IntentId,
+        observed_at: datetime,
+    ) -> EvidenceReadOutcome:
+        user = UserRecord(
+            tenant_id=context.tenant_id,
+            user_id=context.subject_id,
+            email="user@example.test",
+            country="PL",
+            revision=context.subject_revision,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        conversation = ConversationRecord(
+            tenant_id=context.tenant_id,
+            conversation_id=context.conversation_id,
+            user_id=context.subject_id,
+            preferred_language="ru",
+            revision=context.conversation_revision,
+            last_message_sequence=context.conversation_revision,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        message = BusinessMessageRecord(
+            tenant_id=context.tenant_id,
+            message_id="message-current-history",
+            conversation_id=context.conversation_id,
+            user_id=context.subject_id,
+            sequence=context.conversation_revision,
+            direction=MessageDirection.INBOUND,
+            text="нужен оператор",
+            language="ru",
+            source_event_id="event-current-history",
+            created_at=NOW,
+        )
+        scoped = ScopedEvidenceReader(
+            FakeIdentityRepository(user),
+            FakeBusinessReadPort(
+                tenant_id=context.tenant_id,
+                conversations=(conversation,),
+                messages=(message,),
+            ),
+            source_ref=HISTORY_TOOL_REF,
+        )
+        return scoped.read_recent_history(
+            context,
+            intent_id=intent_id,
+            observed_at=observed_at,
+        )
 
 
 def _handoff_response() -> StructuredModelResponse:
@@ -80,7 +178,24 @@ class _RuntimeFactory:
 
     def create(self, *, tenant_id: str, language: str) -> ReadOnlyIntentRuntime:
         self.created += 1
-        registry = ReadToolRegistry(())
+        history_definition = next(
+            definition
+            for definition in default_tool_definitions(tenant_id)
+            if definition.tool_ref == HISTORY_TOOL_REF
+        )
+        registry = ReadToolRegistry(
+            (
+                RegisteredReadTool(
+                    definition=history_definition,
+                    handler=EvidenceReadToolHandler(
+                        cast(EvidenceReaderPort, _CurrentHistoryReader()),
+                        operation=EvidenceToolOperation.RECENT_HISTORY,
+                        language=language,
+                        clock=lambda: NOW,
+                    ),
+                ),
+            )
+        )
         return ReadOnlyIntentRuntime(
             understanding=UnderstandingRuntime(
                 gateway=DeterministicFakeModelGateway((_handoff_response(),)),
@@ -89,7 +204,7 @@ class _RuntimeFactory:
             ),
             resolver=ScenarioResolver(self._scenarios),  # type: ignore[arg-type]
             planner=ReadPlanner(registry),
-            executor=ReadExecutor(registry, _NoReadReservations()),  # type: ignore[arg-type]
+            executor=ReadExecutor(registry, _ReadReservations()),  # type: ignore[arg-type]
             verifier=DeterministicReadOnlyVerifier(
                 verifier_ref=DEFAULT_VERIFIER_REF,
                 policy_refs=(DEFAULT_POLICY_REF,),

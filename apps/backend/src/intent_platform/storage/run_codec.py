@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from enum import Enum
 
+from intent_platform.application.reply_delivery import PreparedDeliveryRun
 from intent_platform.application.run_audit import RunAudit
 from intent_platform.domain.assembly import ActionCommitBoundary, ActiveRunFence
 from intent_platform.domain.context import (
@@ -12,7 +13,14 @@ from intent_platform.domain.context import (
     RunContext,
     TurnSnapshot,
 )
+from intent_platform.domain.decisions import (
+    ActionArguments,
+    RevisionFence,
+    expected_arguments_type,
+)
+from intent_platform.domain.delivery import ReplyPlan
 from intent_platform.domain.enums import ActionName, RunStatus, TurnCloseReason
+from intent_platform.domain.execution import ActionCommand, ExecutionReceipt
 from intent_platform.domain.limits import ExecutionLimits
 from intent_platform.storage.run_models import RunRecord, SealedTurnRecord
 
@@ -20,7 +28,14 @@ from intent_platform.storage.run_models import RunRecord, SealedTurnRecord
 def run_document_payload(record: RunRecord) -> dict[str, object]:
     if not isinstance(record, RunRecord):
         raise TypeError("run codec requires a strict RunRecord")
-    payload = _document_value(record.model_dump(mode="python"))
+    if record.schema_version != "2.0":
+        raise TypeError("legacy run records are read-only inspection artifacts")
+    values = record.model_dump(mode="python")
+    if record.prepared_delivery is not None:
+        values["prepared_delivery"] = record.prepared_delivery.model_dump_json()
+    if record.receipt is not None:
+        values["receipt"] = record.receipt.model_dump_json()
+    payload = _document_value(values)
     if not isinstance(payload, dict):
         raise TypeError("run record must encode to a document")
     return payload
@@ -77,12 +92,91 @@ def sealed_turn_from_document(payload: Mapping[str, object]) -> SealedTurnRecord
 
 def run_record_from_document(payload: Mapping[str, object]) -> RunRecord:
     values = _document_without_mongo_id(payload)
+    if values.get("schema_version") not in {"1.0", "2.0"}:
+        raise ValueError("stored run schema version is unsupported")
     values["context"] = _context_from_value(values.get("context"))
     values["fence"] = _fence_from_value(values.get("fence"))
+    command = values.get("command")
+    if command is not None:
+        values["command"] = _command_from_value(command)
+    reply_plan = values.get("reply_plan")
+    if reply_plan is not None:
+        values["reply_plan"] = _reply_plan_from_value(reply_plan)
+    prepared_delivery = values.get("prepared_delivery")
+    if prepared_delivery is not None:
+        values["prepared_delivery"] = _prepared_delivery_from_value(prepared_delivery)
+    receipt = values.get("receipt")
+    if receipt is not None:
+        values["receipt"] = _receipt_from_value(receipt)
     audit = values.get("audit")
     if audit is not None:
         values["audit"] = _audit_from_value(audit)
     return RunRecord.model_validate(values)
+
+
+def _command_from_value(value: object) -> ActionCommand:
+    if isinstance(value, ActionCommand):
+        return value
+    if not isinstance(value, Mapping):
+        raise TypeError("stored run command must be a document")
+    values = _string_keyed_document(value, description="run command")
+    action = _enum_field(
+        values.get("action"),
+        enum_type=ActionName,
+        field_name="command.action",
+    )
+    values["action"] = action
+    values["arguments"] = _arguments_from_value(values.get("arguments"), action=action)
+    values["revision_fence"] = _revision_fence_from_value(values.get("revision_fence"))
+    return ActionCommand.model_validate(values)
+
+
+def _arguments_from_value(value: object, *, action: ActionName) -> ActionArguments:
+    expected = expected_arguments_type(action)
+    if isinstance(value, expected):
+        return value  # type: ignore[return-value]
+    if not isinstance(value, Mapping):
+        raise TypeError("stored run command arguments must be a document")
+    arguments = expected.model_validate(
+        _string_keyed_document(value, description="run command arguments")
+    )
+    if not isinstance(arguments, ActionArguments):
+        raise TypeError("stored run command arguments do not match their action")
+    return arguments
+
+
+def _revision_fence_from_value(value: object) -> RevisionFence:
+    if isinstance(value, RevisionFence):
+        return value
+    if not isinstance(value, Mapping):
+        raise TypeError("stored command revision fence must be a document")
+    return RevisionFence.model_validate(
+        _string_keyed_document(value, description="command revision fence")
+    )
+
+
+def _reply_plan_from_value(value: object) -> ReplyPlan:
+    if isinstance(value, ReplyPlan):
+        return value
+    if not isinstance(value, Mapping):
+        raise TypeError("stored reply plan must be a document")
+    return ReplyPlan.model_validate(_string_keyed_document(value, description="reply plan"))
+
+
+def _prepared_delivery_from_value(value: object) -> PreparedDeliveryRun:
+    if isinstance(value, PreparedDeliveryRun):
+        return value
+    if not isinstance(value, str):
+        raise TypeError("stored prepared delivery must be strict contract JSON")
+    return PreparedDeliveryRun.model_validate_json(value, strict=True)
+
+
+def _receipt_from_value(value: object) -> ExecutionReceipt:
+    if isinstance(value, ExecutionReceipt):
+        return value
+    if not isinstance(value, str):
+        raise TypeError("stored run receipt must be strict contract JSON")
+    return ExecutionReceipt.model_validate_json(value, strict=True)
 
 
 def _audit_from_value(value: object) -> RunAudit:

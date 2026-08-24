@@ -175,11 +175,18 @@ _TEXT = {
             "This case requires a support operator."
         ),
         "operator": "Your request requires a support operator.",
+        "operator_unavailable": (
+            "I cannot safely route this request to a support operator right now."
+        ),
         "bonus_blocked": "The loyalty bonus is not available for your account.",
         "bonus_pending": "Your previous loyalty bonus request is already being reviewed.",
         "bonus_eligible": (
             "You are eligible for the loyalty bonus. A request can be prepared, "
             "but no request has been submitted yet."
+        ),
+        "bonus_request_accepted": (
+            "Your loyalty bonus request has been accepted for processing. "
+            "I will confirm here only after it has actually been submitted."
         ),
         "bonus_unavailable": "I cannot verify the loyalty bonus state from current data.",
         "promotions_none": "I could not verify any currently available promotions.",
@@ -207,11 +214,18 @@ _TEXT = {
             "Ta sprawa wymaga operatora pomocy."
         ),
         "operator": "Twoja prośba wymaga operatora pomocy.",
+        "operator_unavailable": (
+            "Nie mogę teraz bezpiecznie przekazać tej sprawy operatorowi pomocy."
+        ),
         "bonus_blocked": "Bonus lojalnościowy nie jest dostępny dla Twojego konta.",
         "bonus_pending": "Twój wcześniejszy wniosek o bonus lojalnościowy jest już rozpatrywany.",
         "bonus_eligible": (
             "Możesz otrzymać bonus lojalnościowy. Wniosek może zostać przygotowany, "
             "ale nie został jeszcze wysłany."
+        ),
+        "bonus_request_accepted": (
+            "Twój wniosek o bonus lojalnościowy został przyjęty do realizacji. "
+            "Potwierdzę tutaj dopiero po jego faktycznym wysłaniu."
         ),
         "bonus_unavailable": (
             "Nie mogę potwierdzić stanu bonusu lojalnościowego "
@@ -244,11 +258,18 @@ _TEXT = {
             "Dieser Fall benötigt einen Support-Mitarbeiter."
         ),
         "operator": "Deine Anfrage benötigt einen Support-Mitarbeiter.",
+        "operator_unavailable": (
+            "Ich kann diese Anfrage derzeit nicht sicher an den Support weiterleiten."
+        ),
         "bonus_blocked": "Der Treuebonus ist für dein Konto nicht verfügbar.",
         "bonus_pending": "Deine frühere Anfrage zum Treuebonus wird bereits geprüft.",
         "bonus_eligible": (
             "Du bist für den Treuebonus berechtigt. Eine Anfrage kann vorbereitet werden, "
             "wurde aber noch nicht eingereicht."
+        ),
+        "bonus_request_accepted": (
+            "Deine Anfrage zum Treuebonus wurde zur Bearbeitung angenommen. "
+            "Ich bestätige hier erst, wenn sie tatsächlich eingereicht wurde."
         ),
         "bonus_unavailable": (
             "Ich kann den Status des Treuebonus mit den aktuellen Daten nicht prüfen."
@@ -281,11 +302,18 @@ _TEXT = {
             "Для этого обращения нужен оператор поддержки."
         ),
         "operator": "Для вашего запроса нужен оператор поддержки.",
+        "operator_unavailable": (
+            "Сейчас я не могу безопасно передать это обращение оператору поддержки."
+        ),
         "bonus_blocked": "Бонус за лояльность недоступен для вашего аккаунта.",
         "bonus_pending": "Ваша предыдущая заявка на бонус за лояльность уже рассматривается.",
         "bonus_eligible": (
             "Вы можете получить бонус за лояльность. Заявку можно подготовить, "
             "но она ещё не была отправлена."
+        ),
+        "bonus_request_accepted": (
+            "Ваша заявка на бонус за лояльность принята в обработку. "
+            "Я подтвержу её отправку здесь только после фактического выполнения."
         ),
         "bonus_unavailable": "Я не могу проверить статус бонуса за лояльность по текущим данным.",
         "promotions_none": "Я не могу подтвердить наличие доступных сейчас акций.",
@@ -648,7 +676,15 @@ class DeterministicReadOnlyVerifier:
                 for decision in decisions
             ),
             clarification_required=(VerificationDecision.NEEDS_CLARIFICATION in decisions),
-            handoff_required=VerificationDecision.HANDOFF in decisions,
+            handoff_required=(
+                VerificationDecision.HANDOFF in decisions
+                or any(
+                    part.intent_id
+                    in {IntentId.TECHNICAL_ISSUE, IntentId.HUMAN_OPERATOR}
+                    and part.decision == VerificationDecision.APPROVED
+                    for part in response_parts
+                )
+            ),
             text="\n\n".join(part.text for part in response_parts),
         )
         return ReadOnlyRunOutcome(verification=verification, response=response)
@@ -994,18 +1030,20 @@ class DeterministicReadOnlyVerifier:
                 _message(language, "greeting"),
             )
         if hypothesis.intent_id == IntentId.TECHNICAL_ISSUE:
-            return _VerifiedIntent(
-                VerificationDecision.HANDOFF,
-                ("operator.technical_issue",),
-                (),
-                _message(language, "technical"),
+            return self._verify_operator_handoff(
+                hypothesis.intent_id,
+                language,
+                outcomes,
+                reason_code="operator.technical_issue",
+                message_key="technical",
             )
         if hypothesis.intent_id == IntentId.HUMAN_OPERATOR:
-            return _VerifiedIntent(
-                VerificationDecision.HANDOFF,
-                ("operator.requested",),
-                (),
-                _message(language, "operator"),
+            return self._verify_operator_handoff(
+                hypothesis.intent_id,
+                language,
+                outcomes,
+                reason_code="operator.requested",
+                message_key="operator",
             )
         if hypothesis.intent_id in {
             IntentId.BONUS_ELIGIBILITY,
@@ -1019,6 +1057,49 @@ class DeterministicReadOnlyVerifier:
         if hypothesis.intent_id == IntentId.DOCUMENT_STATUS:
             return self._verify_documents(language, outcomes)
         raise InvariantViolation("unsupported intent reached read-only verifier")
+
+    @staticmethod
+    def _verify_operator_handoff(
+        intent_id: IntentId,
+        language: str,
+        outcomes: tuple[EvidenceReadOutcome, ...],
+        *,
+        reason_code: str,
+        message_key: str,
+    ) -> _VerifiedIntent:
+        relevant = _classification_outcomes(
+            outcomes,
+            intent_id,
+            "conversation.current_history",
+        )
+        if not relevant:
+            return _needs_context(
+                language,
+                "operator.current_conversation_evidence_missing",
+                "operator_unavailable",
+                "conversation.current_history",
+            )
+        _require(len(relevant) == 1, "current conversation history read is duplicated")
+        outcome = relevant[0]
+        _require(
+            outcome.status == EvidenceReadStatus.COMPLETE,
+            "current conversation history read is not complete",
+        )
+        current_items = tuple(
+            item
+            for item in outcome.items
+            if item.classification == "conversation.current_history"
+        )
+        _require(
+            len(current_items) == 1,
+            "operator handoff requires exactly one current conversation Evidence item",
+        )
+        return _VerifiedIntent(
+            VerificationDecision.APPROVED,
+            (reason_code,),
+            current_items,
+            _message(language, message_key),
+        )
 
     @staticmethod
     def _verify_bonus(
@@ -1068,7 +1149,14 @@ class DeterministicReadOnlyVerifier:
             VerificationDecision.APPROVED,
             ("bonus.eligible_request_not_submitted",),
             (item,),
-            _message(language, "bonus_eligible"),
+            _message(
+                language,
+                (
+                    "bonus_request_accepted"
+                    if intent_id == IntentId.BONUS_REQUEST
+                    else "bonus_eligible"
+                ),
+            ),
         )
 
     @staticmethod

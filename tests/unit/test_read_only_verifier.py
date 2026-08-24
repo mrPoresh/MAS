@@ -122,7 +122,8 @@ class ReadOnlyVerifierTests(unittest.TestCase):
             tuple(part.intent_id for part in result.response.intent_parts),
         )
         self.assertIn("Najnowszy status wypłaty", result.response.intent_parts[0].text)
-        self.assertIn("nie został jeszcze wysłany", result.response.intent_parts[1].text)
+        self.assertIn("przyjęty do realizacji", result.response.intent_parts[1].text)
+        self.assertNotIn("faktycznym wysłaniu", result.response.intent_parts[0].text)
         self.assertEqual(VerificationDecision.APPROVED, result.response.aggregate_decision)
         self.assertFalse(result.response.partial)
         self.assertFalse(result.response.clarification_required)
@@ -232,6 +233,41 @@ class ReadOnlyVerifierTests(unittest.TestCase):
                 self.assertEqual(expected_reason, part.reason_codes[0])
                 self.assertFalse(part.action_executed)
 
+    def test_bonus_request_is_acknowledged_without_claiming_submission(self) -> None:
+        active_context = run_context()
+        active_reader = reader()
+        request_evidence = active_reader.read_user(
+            active_context,
+            intent_id=IntentId.BONUS_REQUEST,
+            observed_at=NOW,
+        )
+        eligibility_evidence = active_reader.read_user(
+            active_context,
+            intent_id=IntentId.BONUS_ELIGIBILITY,
+            observed_at=NOW,
+        )
+
+        request = verifier().verify(
+            active_context,
+            understanding(IntentId.BONUS_REQUEST, language="ru"),
+            (request_evidence,),
+            versions(request_evidence),
+            now=NOW,
+        )
+        eligibility = verifier().verify(
+            active_context,
+            understanding(IntentId.BONUS_ELIGIBILITY, language="ru"),
+            (eligibility_evidence,),
+            versions(eligibility_evidence),
+            now=NOW,
+        )
+
+        request_text = request.response.intent_parts[0].text
+        eligibility_text = eligibility.response.intent_parts[0].text
+        self.assertIn("принята в обработку", request_text)
+        self.assertNotIn("отправлена", request_text)
+        self.assertIn("можно подготовить", eligibility_text)
+
     def test_no_data_and_unknown_status_remain_conservative(self) -> None:
         active_context = run_context()
         user, _, payout, _, _, _ = tenant_a_records()
@@ -283,7 +319,7 @@ class ReadOnlyVerifierTests(unittest.TestCase):
             unknown_result.response.intent_parts[0].evidence_refs,
         )
 
-    def test_ambiguous_and_operator_paths_need_no_business_reads(self) -> None:
+    def test_ambiguous_path_needs_no_business_reads(self) -> None:
         ambiguous = verifier().verify(
             run_context(),
             understanding(
@@ -301,15 +337,44 @@ class ReadOnlyVerifierTests(unittest.TestCase):
             ambiguous.response.aggregate_decision,
         )
 
-        handoff = verifier().verify(
+    def test_operator_path_requires_current_conversation_evidence(self) -> None:
+        unavailable = verifier().verify(
             run_context(),
             understanding(IntentId.TECHNICAL_ISSUE, language="ru"),
             (),
             versions(),
             now=NOW,
         )
+
+        self.assertEqual(
+            VerificationDecision.NEEDS_CONTEXT,
+            unavailable.response.aggregate_decision,
+        )
+        self.assertFalse(unavailable.response.handoff_required)
+
+        history = reader().read_recent_history(
+            run_context(),
+            intent_id=IntentId.TECHNICAL_ISSUE,
+            observed_at=NOW,
+        )
+        handoff = verifier().verify(
+            run_context(),
+            understanding(IntentId.TECHNICAL_ISSUE, language="ru"),
+            (history,),
+            versions(history),
+            now=NOW,
+        )
+
+        self.assertEqual(
+            VerificationDecision.APPROVED,
+            handoff.response.aggregate_decision,
+        )
         self.assertTrue(handoff.response.handoff_required)
         self.assertIn("оператор", handoff.response.text)
+        self.assertEqual(
+            (history.items[0].to_ref(),),
+            handoff.verification.intent_results[0].evidence_refs,
+        )
 
     def test_rejects_wrong_intent_unpinned_source_and_stale_evidence(self) -> None:
         outcome = reader().read_user(

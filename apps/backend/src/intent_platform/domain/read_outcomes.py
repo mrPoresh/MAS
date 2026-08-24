@@ -262,7 +262,14 @@ class CombinedReadOnlyResponse(ArtifactModel):
             raise ValueError("combined response partial flag is inconsistent")
         if self.clarification_required != (VerificationDecision.NEEDS_CLARIFICATION in decisions):
             raise ValueError("combined response clarification flag is inconsistent")
-        if self.handoff_required != (VerificationDecision.HANDOFF in decisions):
+        operator_handoff_approved = any(
+            part.intent_id in {IntentId.TECHNICAL_ISSUE, IntentId.HUMAN_OPERATOR}
+            and part.decision == VerificationDecision.APPROVED
+            for part in self.intent_parts
+        )
+        if self.handoff_required != (
+            VerificationDecision.HANDOFF in decisions or operator_handoff_approved
+        ):
             raise ValueError("combined response handoff flag is inconsistent")
         if self.text != "\n\n".join(part.text for part in self.intent_parts):
             raise ValueError("combined response text must preserve stable intent order")

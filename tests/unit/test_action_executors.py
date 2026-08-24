@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from intent_platform.application.action_commit import CommandChain
 from intent_platform.application.action_executors import (
@@ -10,12 +10,17 @@ from intent_platform.application.action_executors import (
     ConversationMutation,
     InMemorySubjectRoles,
     MarkOperatorRequiredExecutor,
+    MutationDeadlineExpired,
+    MutationReplayConflict,
+    MutationTransientError,
+    ReplyReplayConflict,
     RequestBonusExecutor,
     StoreReplyExecutor,
     SubjectRoleGrant,
+    SuccessReplyDecision,
     decide_success_reply,
 )
-from intent_platform.application.outbox import OutboxPermanentError
+from intent_platform.application.outbox import OutboxExecutionError, OutboxPermanentError
 from intent_platform.domain.decisions import (
     MarkOperatorRequiredArgs,
     StoreReplyArgs,
@@ -34,9 +39,18 @@ CONVERSATION = "conversation-1"
 
 
 class _Handoff:
-    def __init__(self, *, applied: bool = True, before_revision: int = 4) -> None:
+    def __init__(
+        self,
+        *,
+        applied: bool = True,
+        before_revision: int = 4,
+        committed_at: datetime = NOW,
+        error: Exception | None = None,
+    ) -> None:
         self._applied = applied
         self._before = before_revision
+        self._committed_at = committed_at
+        self._error = error
         self.calls: list[dict[str, object]] = []
 
     def require_operator(
@@ -46,22 +60,45 @@ class _Handoff:
         conversation_id: str,
         reason_code: str,
         expected_revision: int,
+        idempotency_key: str,
+        command_fingerprint: str,
+        deadline_at: datetime,
         now: datetime,
     ) -> ConversationMutation:
-        self.calls.append({"reason_code": reason_code, "expected_revision": expected_revision})
+        self.calls.append(
+            {
+                "reason_code": reason_code,
+                "expected_revision": expected_revision,
+                "key": idempotency_key,
+                "command_fingerprint": command_fingerprint,
+                "deadline_at": deadline_at,
+            }
+        )
+        if self._error is not None:
+            raise self._error
         return ConversationMutation(
             tenant_id=tenant_id,
             conversation_id=conversation_id,
             applied=self._applied,
             before_revision=self._before,
             after_revision=self._before + 1 if self._applied else self._before,
+            committed_at=self._committed_at if self._applied else None,
         )
 
 
 class _Replies:
-    def __init__(self, *, applied: bool = True, before_revision: int = 4) -> None:
+    def __init__(
+        self,
+        *,
+        applied: bool = True,
+        before_revision: int = 4,
+        committed_at: datetime = NOW,
+        error: Exception | None = None,
+    ) -> None:
         self._applied = applied
         self._before = before_revision
+        self._committed_at = committed_at
+        self._error = error
         self.calls: list[dict[str, object]] = []
 
     def store_reply(
@@ -73,9 +110,21 @@ class _Replies:
         language: str,
         text: str,
         expected_revision: int,
+        command_fingerprint: str,
+        deadline_at: datetime,
         now: datetime,
     ) -> ConversationMutation:
-        self.calls.append({"language": language, "text": text, "key": idempotency_key})
+        self.calls.append(
+            {
+                "language": language,
+                "text": text,
+                "key": idempotency_key,
+                "command_fingerprint": command_fingerprint,
+                "deadline_at": deadline_at,
+            }
+        )
+        if self._error is not None:
+            raise self._error
         return ConversationMutation(
             tenant_id=tenant_id,
             conversation_id=conversation_id,
@@ -84,6 +133,7 @@ class _Replies:
             after_revision=self._before + 1 if self._applied else self._before,
             message_id="message-out-1" if self._applied else None,
             sequence=5 if self._applied else None,
+            committed_at=self._committed_at if self._applied else None,
         )
 
 
@@ -179,21 +229,51 @@ class RequestBonusExecutorTests(unittest.TestCase):
             store.roles_of(tenant_id="tenant-a", subject_id=SUBJECT),
         )
 
-    def test_two_runs_cannot_both_add_the_role(self) -> None:
+    def test_exact_replay_recreates_the_original_completed_receipt(self) -> None:
         store = _roles(("player",))
         executor = RequestBonusExecutor(roles=store, executor_ref=EXECUTOR)
 
         first = executor.execute(COMMAND, now=NOW)
-        second = executor.execute(COMMAND, now=NOW)
+        second = executor.execute(COMMAND, now=NOW + timedelta(minutes=5))
 
         self.assertEqual(ReceiptStatus.COMPLETED, first.status)
-        self.assertEqual(ReceiptStatus.REJECTED_STALE, second.status)
+        self.assertEqual(first, second)
         self.assertEqual(
             1,
-            store.roles_of(tenant_id="tenant-a", subject_id=SUBJECT).count(
-                BONUS_REQUEST_ROLE
-            ),
+            store.roles_of(tenant_id="tenant-a", subject_id=SUBJECT).count(BONUS_REQUEST_ROLE),
         )
+
+    def test_a_fresh_mutation_after_the_deadline_is_a_permanent_failure(self) -> None:
+        executor = RequestBonusExecutor(roles=_roles(("player",)), executor_ref=EXECUTOR)
+
+        with self.assertRaises(OutboxPermanentError):
+            executor.execute(COMMAND, now=COMMAND.deadline_at + timedelta(microseconds=1))
+
+    def test_a_different_command_cannot_relabel_an_existing_role_as_completed(self) -> None:
+        store = _roles(("player",))
+        executor = RequestBonusExecutor(roles=store, executor_ref=EXECUTOR)
+        executor.execute(COMMAND, now=NOW)
+        different = COMMAND.model_copy(update={"idempotency_key": "different-key"})
+
+        receipt = executor.execute(different, now=NOW)
+
+        self.assertEqual(ReceiptStatus.REJECTED_STALE, receipt.status)
+        self.assertEqual("subject_revision_is_stale", receipt.result_code)
+
+    def test_a_rebound_role_grant_key_is_a_permanent_outbox_failure(self) -> None:
+        store = _roles(("player",))
+        executor = RequestBonusExecutor(roles=store, executor_ref=EXECUTOR)
+        executor.execute(COMMAND, now=NOW)
+        drifted = COMMAND.model_copy(
+            update={
+                "revision_fence": COMMAND.revision_fence.model_copy(
+                    update={"expected_subject_revision": 6}
+                )
+            }
+        )
+
+        with self.assertRaises(OutboxPermanentError):
+            executor.execute(drifted, now=NOW + timedelta(minutes=5))
 
     def test_a_stale_subject_revision_is_never_mutated(self) -> None:
         store = _roles(("player",), revision=9)
@@ -264,6 +344,55 @@ class MarkOperatorRequiredExecutorTests(unittest.TestCase):
             receipt.after_subject_revision,
         )
         self.assertEqual("operator_requested", handoff.calls[0]["reason_code"])
+        self.assertEqual(command.idempotency_key, handoff.calls[0]["key"])
+        self.assertEqual(command.deadline_at, handoff.calls[0]["deadline_at"])
+
+    def test_handoff_replay_uses_the_original_mutation_time(self) -> None:
+        handoff = _Handoff(committed_at=NOW)
+        executor = MarkOperatorRequiredExecutor(handoff=handoff, executor_ref=EXECUTOR)
+        command = _command(ActionName.MARK_OPERATOR_REQUIRED)
+
+        first = executor.execute(command, now=NOW)
+        replayed = executor.execute(command, now=NOW + timedelta(minutes=5))
+
+        self.assertEqual(first, replayed)
+
+    def test_a_rebound_handoff_key_is_a_permanent_outbox_failure(self) -> None:
+        executor = MarkOperatorRequiredExecutor(
+            handoff=_Handoff(error=MutationReplayConflict("conflict")),
+            executor_ref=EXECUTOR,
+        )
+
+        with self.assertRaises(OutboxPermanentError):
+            executor.execute(_command(ActionName.MARK_OPERATOR_REQUIRED), now=NOW)
+
+    def test_an_expired_handoff_is_a_permanent_outbox_failure(self) -> None:
+        executor = MarkOperatorRequiredExecutor(
+            handoff=_Handoff(error=MutationDeadlineExpired("expired")),
+            executor_ref=EXECUTOR,
+        )
+
+        with self.assertRaises(OutboxPermanentError):
+            executor.execute(_command(ActionName.MARK_OPERATOR_REQUIRED), now=NOW)
+
+    def test_a_transient_handoff_conflict_requests_bounded_retry(self) -> None:
+        executor = MarkOperatorRequiredExecutor(
+            handoff=_Handoff(error=MutationTransientError("write conflict")),
+            executor_ref=EXECUTOR,
+        )
+
+        with self.assertRaises(OutboxExecutionError):
+            executor.execute(_command(ActionName.MARK_OPERATOR_REQUIRED), now=NOW)
+
+    def test_a_post_deadline_handoff_provenance_fails_closed(self) -> None:
+        command = _command(ActionName.MARK_OPERATOR_REQUIRED)
+        executor = MarkOperatorRequiredExecutor(
+            handoff=_Handoff(committed_at=command.deadline_at + timedelta(microseconds=1)),
+            executor_ref=EXECUTOR,
+        )
+
+        with self.assertRaises(OutboxPermanentError):
+            executor.execute(command, now=NOW)
 
     def test_an_already_flagged_conversation_is_not_mutated_again(self) -> None:
         executor = MarkOperatorRequiredExecutor(
@@ -301,6 +430,19 @@ class StoreReplyExecutorTests(unittest.TestCase):
         self.assertEqual(5, receipt.after_conversation_revision)
         self.assertEqual("Готово.", replies.calls[0]["text"])
         self.assertEqual(command.idempotency_key, replies.calls[0]["key"])
+        self.assertEqual(command.deadline_at, replies.calls[0]["deadline_at"])
+
+    def test_a_newer_conversation_revision_is_after_the_minimum_not_stale(self) -> None:
+        executor = StoreReplyExecutor(
+            replies=_Replies(before_revision=9),
+            executor_ref=EXECUTOR,
+        )
+
+        receipt = executor.execute(_command(ActionName.STORE_REPLY), now=NOW)
+
+        self.assertEqual(ReceiptStatus.COMPLETED, receipt.status)
+        self.assertEqual(9, receipt.before_conversation_revision)
+        self.assertEqual(10, receipt.after_conversation_revision)
 
     def test_handoff_and_reply_never_share_a_command_or_a_receipt(self) -> None:
         handoff_command = _command(ActionName.MARK_OPERATOR_REQUIRED)
@@ -326,6 +468,45 @@ class StoreReplyExecutorTests(unittest.TestCase):
         self.assertEqual(ReceiptStatus.REJECTED_STALE, receipt.status)
         self.assertEqual("reply_already_stored", receipt.result_code)
 
+    def test_exact_replay_recreates_the_original_completed_receipt(self) -> None:
+        command = _command(ActionName.STORE_REPLY)
+        replies = _Replies(committed_at=NOW)
+        executor = StoreReplyExecutor(replies=replies, executor_ref=EXECUTOR)
+
+        first = executor.execute(command, now=NOW)
+        replayed = executor.execute(command, now=NOW + timedelta(minutes=5))
+
+        self.assertEqual(ReceiptStatus.COMPLETED, replayed.status)
+        self.assertEqual(first, replayed)
+
+    def test_a_rebound_delivery_key_is_a_permanent_outbox_failure(self) -> None:
+        executor = StoreReplyExecutor(
+            replies=_Replies(error=ReplyReplayConflict("conflict")),
+            executor_ref=EXECUTOR,
+        )
+
+        with self.assertRaises(OutboxPermanentError):
+            executor.execute(_command(ActionName.STORE_REPLY), now=NOW)
+
+    def test_an_expired_reply_is_a_permanent_outbox_failure(self) -> None:
+        executor = StoreReplyExecutor(
+            replies=_Replies(error=MutationDeadlineExpired("expired")),
+            executor_ref=EXECUTOR,
+        )
+
+        with self.assertRaises(OutboxPermanentError):
+            executor.execute(_command(ActionName.STORE_REPLY), now=NOW)
+
+    def test_a_post_deadline_reply_provenance_fails_closed(self) -> None:
+        command = _command(ActionName.STORE_REPLY)
+        executor = StoreReplyExecutor(
+            replies=_Replies(committed_at=command.deadline_at + timedelta(microseconds=1)),
+            executor_ref=EXECUTOR,
+        )
+
+        with self.assertRaises(OutboxPermanentError):
+            executor.execute(command, now=NOW)
+
 
 class SuccessReplyTests(unittest.TestCase):
     def _chain(self, item: Chain) -> CommandChain:
@@ -337,7 +518,11 @@ class SuccessReplyTests(unittest.TestCase):
             evidence=(item.evidence,),
         )
 
-    def _decide(self, receipt_status: ReceiptStatus, after_revision: int):
+    def _decide(
+        self,
+        receipt_status: ReceiptStatus,
+        after_revision: int,
+    ) -> SuccessReplyDecision:
         from tests.unit.test_invariants import receipt_for
 
         item = chain()
@@ -437,6 +622,16 @@ class MutationContractTests(unittest.TestCase):
                 before_revision=4,
                 after_revision=5,
                 message_id="message-out-1",
+            )
+        with self.assertRaises(ValidationError):
+            ConversationMutation(
+                tenant_id="tenant-a",
+                conversation_id=CONVERSATION,
+                applied=True,
+                before_revision=4,
+                after_revision=5,
+                message_id="message-out-1",
+                sequence=5,
             )
 
 

@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from intent_platform.application.clarification_handoff import (
+    CLARIFICATION_HANDOFF_VERIFIER_REF,
+    CLARIFICATION_STATE_EVIDENCE_SOURCE_REF,
+)
 from intent_platform.application.default_read_only_scenario import (
     DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_MODEL_NAME,
@@ -159,8 +163,8 @@ def default_action_dependency_lock(
             MARK_OPERATOR_REQUIRED_POLICY_REF,
             STORE_REPLY_POLICY_REF,
         ),
-        tools=READ_TOOL_REFS,
-        verifiers=(DEFAULT_VERIFIER_REF,),
+        tools=(*READ_TOOL_REFS, CLARIFICATION_STATE_EVIDENCE_SOURCE_REF),
+        verifiers=(DEFAULT_VERIFIER_REF, CLARIFICATION_HANDOFF_VERIFIER_REF),
         authenticators=(OPERATOR_AUTHENTICATOR_REF,),
         approval_roles=(PAYOUT_OWNER_ROLE,),
         actions=tuple(_ACTION_REFS[action] for action in ActionName),

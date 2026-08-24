@@ -11,10 +11,14 @@ from intent_platform.application.action_pipeline import (
     ActionPipelineDisposition,
     ActionPipelineOutcome,
 )
+from intent_platform.application.clarification_handoff import (
+    build_clarification_handoff_material,
+)
 from intent_platform.application.read_only_runtime import (
     ReadOnlyRuntimeCompleted,
     ReadOnlyRuntimeError,
 )
+from intent_platform.application.reply_delivery import build_reply_plan
 from intent_platform.application.run_audit import RunAudit, build_run_audit
 from intent_platform.application.turn_run_launcher import (
     RunLaunchDisposition,
@@ -32,12 +36,15 @@ from intent_platform.domain.assembly import (
 from intent_platform.domain.base import ContractModel, OpaqueId, ReasonCode, UtcDateTime
 from intent_platform.domain.context import RunContext, TurnSnapshot
 from intent_platform.domain.decisions import VerificationResult
+from intent_platform.domain.delivery import ReplyPlan
 from intent_platform.domain.enums import (
+    ActionName,
     ClarificationEpisodeStatus,
     IntentId,
     RunStatus,
     VerificationDecision,
 )
+from intent_platform.domain.execution import ActionCommand
 from intent_platform.domain.state_machine import InvalidRunTransition, assert_run_transition
 
 _OPAQUE_ID_ADAPTER = TypeAdapter(OpaqueId)
@@ -149,6 +156,8 @@ class SealedTurnRepository(Protocol):
         context: RunContext,
         fence: ActiveRunFence,
         reason_code: str,
+        command: ActionCommand | None,
+        reply_plan: ReplyPlan | None,
         audit: RunAudit | None,
         clarification: ClarificationEpisodeTransition | None,
         now: datetime,
@@ -402,6 +411,57 @@ class RunLaunchWorker:
                 started_at=observed_at,
             )
             reason = clarification_decision.reason_code
+            if (
+                clarification_decision.target_status == RunStatus.HANDOFF
+                and self._pipeline is not None
+            ):
+                material = build_clarification_handoff_material(
+                    prepared.context,
+                    clarification,
+                    observed_at,
+                )
+                handoff_action = self._pipeline.run(
+                    prepared.context,
+                    material.verification,
+                    (material.evidence,),
+                    active_run=verified,
+                    now=observed_at,
+                )
+                command = handoff_action.command
+                if (
+                    handoff_action.disposition != ActionPipelineDisposition.ENQUEUED
+                    or command is None
+                    or command.action != ActionName.MARK_OPERATOR_REQUIRED
+                ):
+                    return self._retry(
+                        sealed,
+                        observed_at=observed_at,
+                        reason="clarification_handoff_action_unavailable",
+                    )
+                handoff_reply_plan = build_reply_plan(
+                    prepared.context,
+                    runtime.outcome.response,
+                    command.action,
+                    observed_at,
+                )
+                return self._record(
+                    sealed,
+                    prepared.context,
+                    handoff_action.run_fence,
+                    disposition=RunLaunchTickDisposition.RUN_COMPLETED,
+                    reason=reason,
+                    observed_at=observed_at,
+                    clarification=clarification,
+                    action=handoff_action.disposition,
+                    command=command,
+                    reply_plan=handoff_reply_plan,
+                    audit=build_run_audit(
+                        raw_input=sealed.snapshot.text,
+                        reason_code=reason,
+                        runtime=runtime,
+                        action=handoff_action,
+                    ),
+                )
             return self._record(
                 sealed,
                 prepared.context,
@@ -437,6 +497,19 @@ class RunLaunchWorker:
                 active_run=verified,
                 now=observed_at,
             )
+        command = action.command if action is not None else None
+        reply_plan: ReplyPlan | None = None
+        if action is not None and action.disposition == ActionPipelineDisposition.ENQUEUED:
+            if command is None or command.action == ActionName.STORE_REPLY:
+                raise RunLaunchWorkerContractError(
+                    "an enqueued parent action requires a business command"
+                )
+            reply_plan = build_reply_plan(
+                prepared.context,
+                runtime.outcome.response,
+                command.action,
+                observed_at,
+            )
         reason = action.reason_code if action is not None else "read_only_run_completed"
         return self._record(
             sealed,
@@ -447,6 +520,8 @@ class RunLaunchWorker:
             observed_at=observed_at,
             clarification=clarification,
             action=action.disposition if action is not None else None,
+            command=command,
+            reply_plan=reply_plan,
             audit=build_run_audit(
                 raw_input=sealed.snapshot.text,
                 reason_code=reason,
@@ -466,8 +541,17 @@ class RunLaunchWorker:
         observed_at: datetime,
         clarification: ClarificationEpisodeTransition | None = None,
         action: ActionPipelineDisposition | None = None,
+        command: ActionCommand | None = None,
+        reply_plan: ReplyPlan | None = None,
         audit: RunAudit | None = None,
     ) -> RunLaunchTickOutcome:
+        prepared_action = action == ActionPipelineDisposition.ENQUEUED
+        if prepared_action != (command is not None) or prepared_action != (
+            reply_plan is not None
+        ):
+            raise RunLaunchWorkerContractError(
+                "only an enqueued action may commit a business command and reply plan"
+            )
         try:
             self._repository.record_run(
                 turn_id=sealed.turn_id,
@@ -475,6 +559,8 @@ class RunLaunchWorker:
                 context=context,
                 fence=fence,
                 reason_code=reason,
+                command=command,
+                reply_plan=reply_plan,
                 audit=audit,
                 clarification=clarification,
                 now=observed_at,

@@ -212,6 +212,22 @@ def default_read_bindings() -> tuple[ScenarioReadBinding, ...]:
             DOCUMENTS_INPUT_REF,
             DOCUMENTS_OUTPUT_REF,
         ),
+        _binding(
+            "technical-issue-current-history",
+            IntentId.TECHNICAL_ISSUE,
+            HISTORY_TOOL_REF,
+            f"read bounded recent conversation context for {IntentId.TECHNICAL_ISSUE.value}",
+            HISTORY_INPUT_REF,
+            HISTORY_OUTPUT_REF,
+        ),
+        _binding(
+            "operator-request-current-history",
+            IntentId.HUMAN_OPERATOR,
+            HISTORY_TOOL_REF,
+            f"read bounded recent conversation context for {IntentId.HUMAN_OPERATOR.value}",
+            HISTORY_INPUT_REF,
+            HISTORY_OUTPUT_REF,
+        ),
     )
 
 
@@ -275,7 +291,7 @@ def default_tool_definitions(
             grants=(
                 ReadToolGrant(
                     tenant_id=tenant_id,
-                    purposes=tuple(purposes_by_tool[tool_ref]),
+                    purposes=tuple(dict.fromkeys(purposes_by_tool[tool_ref])),
                 ),
             ),
         )

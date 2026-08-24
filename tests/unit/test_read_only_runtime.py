@@ -27,7 +27,11 @@ from intent_platform.application.read_only_runtime import (
     ReadOnlyRuntimeError,
 )
 from intent_platform.application.read_only_verifier import DeterministicReadOnlyVerifier
-from intent_platform.application.read_planner import ReadPlanner, ScenarioResolver
+from intent_platform.application.read_planner import (
+    ReadPlanner,
+    ReadPlanningError,
+    ScenarioResolver,
+)
 from intent_platform.application.understanding_runtime import UnderstandingRuntime
 from intent_platform.domain.base import VersionedRef, fingerprint_text
 from intent_platform.domain.context import RunContext
@@ -183,13 +187,9 @@ class ReadOnlyRuntimeNoReadTests(unittest.TestCase):
         self.assertNotEqual(pinned.scenario, rebuilt)
         self.assertEqual(pinned.scenario.definition_id, rebuilt.definition_id)
 
-    def test_pure_handoff_skips_planner_and_executor(self) -> None:
-        result = _runtime(_response(human=True)).run(_context(), "human please")
-        self.assertEqual("completed", result.status)
-        assert result.status == "completed"
-        self.assertIsNone(result.read_batch)
-        self.assertIsNone(result.read_execution)
-        self.assertEqual(VerificationDecision.HANDOFF, result.outcome.response.aggregate_decision)
+    def test_operator_handoff_requires_the_pinned_history_reader(self) -> None:
+        with self.assertRaises(ReadPlanningError):
+            _runtime(_response(human=True)).run(_context(), "human please")
 
     def test_pure_clarification_skips_scenario_reads(self) -> None:
         result = _runtime(_response(human=False)).run(_context(), "???")

@@ -7,6 +7,7 @@ from contextlib import AbstractContextManager
 from datetime import timedelta
 from typing import Any, Self
 
+from intent_platform.application.reply_delivery import build_reply_plan
 from intent_platform.application.run_launch_worker import (
     RunConversation,
     RunLaunchTickDisposition,
@@ -19,8 +20,20 @@ from intent_platform.domain.assembly import (
     ClarificationEpisodeTransition,
     commit_clarification_transition,
 )
+from intent_platform.domain.base import ArtifactMeta, ArtifactRef, fingerprint_text
 from intent_platform.domain.context import RunContext, TurnSnapshot
-from intent_platform.domain.enums import RunStatus
+from intent_platform.domain.delivery import ReplyPlan
+from intent_platform.domain.enums import (
+    ActionName,
+    IntentId,
+    RunStatus,
+    VerificationDecision,
+)
+from intent_platform.domain.execution import ActionCommand
+from intent_platform.domain.read_outcomes import (
+    CombinedReadOnlyResponse,
+    ResponseIntentPart,
+)
 from intent_platform.storage.errors import RepositoryContractError
 from intent_platform.storage.ingress_codec import turn_snapshot_document_payload
 from intent_platform.storage.mongo_run_budget import (
@@ -31,6 +44,7 @@ from intent_platform.storage.mongo_runs import (
     MongoSealedTurnRepository,
     RunCommitConflict,
 )
+from intent_platform.storage.outbox_codec import outbox_entry_from_document
 from intent_platform.storage.run_models import (
     MalformedRunStorage,
     SealedTurnLeaseConflict,
@@ -38,7 +52,12 @@ from intent_platform.storage.run_models import (
 )
 from pydantic import ValidationError
 
-from tests.unit.test_action_pipeline import _context
+from tests.unit.test_action_pipeline import (
+    _active_run,
+    _context,
+    _operator_case,
+    _pipeline,
+)
 from tests.unit.test_run_launch_worker import _Budgets
 from tests.unit.test_turn_run_launcher import (
     NOW,
@@ -125,6 +144,17 @@ class _Database:
             "runs": _Collection(
                 "runs",
                 (("tenant_id", "run_id"), ("tenant_id", "turn_id")),
+            ),
+            "action_commands": _Collection(
+                "action_commands",
+                (
+                    ("tenant_id", "command_id"),
+                    ("tenant_id", "idempotency_key"),
+                ),
+            ),
+            "messages": _Collection(
+                "messages",
+                (("tenant_id", "message_id"),),
             ),
             "run_budgets": _Collection(
                 "run_budgets",
@@ -283,6 +313,91 @@ def _prepared() -> tuple[RunContext, ActiveRunFence]:
     return context, fence
 
 
+def _prepared_action() -> tuple[
+    TurnSnapshot,
+    RunContext,
+    ActiveRunFence,
+    ActionCommand,
+    ReplyPlan,
+]:
+    snapshot = _snapshot(sequences=(1, 2, 3, 4))
+    context = _context().model_copy(
+        update={
+            "conversation_revision": snapshot.conversation_revision,
+            "turn_fingerprint": snapshot.canonical_fingerprint(),
+        }
+    )
+    verification, evidence = _operator_case()
+    outcome = _pipeline().run(
+        context,
+        verification,
+        evidence,
+        active_run=_active_run(),
+        now=NOW,
+    )
+    assert outcome.command is not None
+    return (
+        snapshot,
+        context,
+        outcome.run_fence,
+        outcome.command,
+        build_reply_plan(
+            context,
+            _business_response(context, action=outcome.command.action),
+            outcome.command.action,
+            NOW,
+        ),
+    )
+
+
+def _business_response(
+    context: RunContext,
+    *,
+    action: ActionName,
+) -> CombinedReadOnlyResponse:
+    intent_id = (
+        IntentId.BONUS_REQUEST
+        if action == ActionName.REQUEST_BONUS
+        else IntentId.HUMAN_OPERATOR
+    )
+    part_meta = ArtifactMeta(
+        artifact_id="response-part-1",
+        tenant_id=context.tenant_id,
+        run_id=context.run_id,
+        created_at=NOW,
+    )
+    part = ResponseIntentPart(
+        meta=part_meta,
+        intent_id=intent_id,
+        decision=VerificationDecision.APPROVED,
+        reason_codes=("authoritative_read_complete",),
+        text="Pre-action response.",
+    )
+    verification_ref = ArtifactRef(
+        artifact_id="verification-1",
+        artifact_kind="verification_result",
+        tenant_id=context.tenant_id,
+        run_id=context.run_id,
+        fingerprint=fingerprint_text("verification-1"),
+    )
+    return CombinedReadOnlyResponse(
+        meta=ArtifactMeta(
+            artifact_id="combined-response-1",
+            tenant_id=context.tenant_id,
+            run_id=context.run_id,
+            created_at=NOW,
+        ),
+        verification_ref=verification_ref,
+        language="ru",
+        intent_parts=(part,),
+        aggregate_decision=VerificationDecision.APPROVED,
+        partial=False,
+        clarification_required=False,
+        handoff_required=action == ActionName.MARK_OPERATOR_REQUIRED,
+        text=part.text,
+    )
+
+
 def _clarification(
     context: RunContext,
     *,
@@ -395,8 +510,12 @@ class SealedTurnClaimTests(unittest.TestCase):
 
 
 class RunRecordTests(unittest.TestCase):
-    def _claimed(self, database: _Database) -> MongoSealedTurnRepository:
-        _seed(database)
+    def _claimed(
+        self,
+        database: _Database,
+        snapshot: TurnSnapshot | None = None,
+    ) -> MongoSealedTurnRepository:
+        _seed(database, snapshot)
         repository = _repository(database)
         repository.claim_sealed_turn(worker_id="worker-1", now=NOW, lease_until=NOW + LEASE)
         return repository
@@ -422,6 +541,265 @@ class RunRecordTests(unittest.TestCase):
         self.assertEqual(context, stored.context)
         self.assertEqual(fence, stored.fence)
         self.assertEqual("read_only_run_completed", stored.reason_code)
+        self.assertIsNone(stored.command)
+        self.assertIsNone(stored.reply_plan)
+
+    def test_an_action_run_and_its_business_command_commit_together(self) -> None:
+        database = _Database()
+        snapshot, context, fence, command, reply_plan = _prepared_action()
+        repository = self._claimed(database, snapshot)
+
+        repository.record_run(
+            turn_id=context.turn_id,
+            worker_id="worker-1",
+            context=context,
+            fence=fence,
+            reason_code="commit_fence_intact",
+            command=command,
+            reply_plan=reply_plan,
+            now=NOW,
+        )
+
+        self.assertEqual(1, len(database["runs"].documents))
+        self.assertEqual(1, len(database["action_commands"].documents))
+        entry = outbox_entry_from_document(database["action_commands"].documents[0])
+        self.assertEqual(context.run_id, entry.run_id)
+        self.assertEqual(command, entry.command)
+        self.assertEqual(command.command_id, fence.action_commit.command_id)  # type: ignore[union-attr]
+        stored = repository.get_run(run_id=context.run_id)
+        assert stored is not None
+        self.assertEqual(command, stored.command)
+        self.assertEqual(reply_plan, stored.reply_plan)
+        self.assertEqual([], database["messages"].documents)
+
+    def test_an_action_run_replays_only_its_exact_business_bundle(self) -> None:
+        database = _Database()
+        snapshot, context, fence, command, reply_plan = _prepared_action()
+        repository = self._claimed(database, snapshot)
+        repository.record_run(
+            turn_id=context.turn_id,
+            worker_id="worker-1",
+            context=context,
+            fence=fence,
+            reason_code="commit_fence_intact",
+            command=command,
+            reply_plan=reply_plan,
+            now=NOW,
+        )
+        committed = database.snapshot()
+
+        repository.record_run(
+            turn_id=context.turn_id,
+            worker_id="worker-9",
+            context=context,
+            fence=fence,
+            reason_code="commit_fence_intact",
+            command=command,
+            reply_plan=reply_plan,
+            now=NOW + timedelta(seconds=1),
+        )
+        changed = command.model_copy(update={"deadline_at": command.deadline_at - LEASE})
+        with self.assertRaises(RunCommitConflict):
+            repository.record_run(
+                turn_id=context.turn_id,
+                worker_id="worker-9",
+                context=context,
+                fence=fence,
+                reason_code="commit_fence_intact",
+                command=changed,
+                reply_plan=reply_plan,
+                now=NOW + timedelta(seconds=1),
+            )
+        changed_response = _business_response(
+            context,
+            action=command.action,
+        )
+        changed_response = changed_response.model_copy(
+            update={
+                "meta": changed_response.meta.model_copy(
+                    update={"artifact_id": "combined-response-2"}
+                )
+            }
+        )
+        changed_plan = build_reply_plan(
+            context,
+            changed_response,
+            command.action,
+            NOW,
+        )
+        with self.assertRaises(RunCommitConflict):
+            repository.record_run(
+                turn_id=context.turn_id,
+                worker_id="worker-9",
+                context=context,
+                fence=fence,
+                reason_code="commit_fence_intact",
+                command=command,
+                reply_plan=changed_plan,
+                now=NOW + timedelta(seconds=1),
+            )
+
+        self.assertEqual(committed, database.snapshot())
+
+    def test_a_committed_fence_without_its_command_fails_closed(self) -> None:
+        database = _Database()
+        snapshot, context, fence, _, _ = _prepared_action()
+        repository = self._claimed(database, snapshot)
+        before = database.snapshot()
+
+        with self.assertRaises(RepositoryContractError):
+            repository.record_run(
+                turn_id=context.turn_id,
+                worker_id="worker-1",
+                context=context,
+                fence=fence,
+                reason_code="commit_fence_intact",
+                now=NOW,
+            )
+
+        self.assertEqual(before, database.snapshot())
+
+    def test_a_business_command_and_reply_plan_must_move_together(self) -> None:
+        for retained in ("command", "reply_plan"):
+            with self.subTest(retained=retained):
+                database = _Database()
+                snapshot, context, fence, command, reply_plan = _prepared_action()
+                repository = self._claimed(database, snapshot)
+                before = database.snapshot()
+
+                with self.assertRaises(RepositoryContractError):
+                    repository.record_run(
+                        turn_id=context.turn_id,
+                        worker_id="worker-1",
+                        context=context,
+                        fence=fence,
+                        reason_code="commit_fence_intact",
+                        command=command if retained == "command" else None,
+                        reply_plan=reply_plan if retained == "reply_plan" else None,
+                        now=NOW,
+                    )
+
+                self.assertEqual(before, database.snapshot())
+
+    def test_store_reply_cannot_be_a_parent_launch_command(self) -> None:
+        database = _Database()
+        snapshot, context, fence, command, reply_plan = _prepared_action()
+        repository = self._claimed(database, snapshot)
+        before = database.snapshot()
+        store_reply = command.model_copy(update={"action": ActionName.STORE_REPLY})
+
+        with self.assertRaises(RepositoryContractError):
+            repository.record_run(
+                turn_id=context.turn_id,
+                worker_id="worker-1",
+                context=context,
+                fence=fence,
+                reason_code="commit_fence_intact",
+                command=store_reply,
+                reply_plan=reply_plan,
+                now=NOW,
+            )
+
+        self.assertEqual(before, database.snapshot())
+
+    def test_malformed_stored_business_bundle_fails_strict_decoding(self) -> None:
+        for field in ("command", "reply_plan"):
+            with self.subTest(field=field):
+                database = _Database()
+                snapshot, context, fence, command, reply_plan = _prepared_action()
+                repository = self._claimed(database, snapshot)
+                repository.record_run(
+                    turn_id=context.turn_id,
+                    worker_id="worker-1",
+                    context=context,
+                    fence=fence,
+                    reason_code="commit_fence_intact",
+                    command=command,
+                    reply_plan=reply_plan,
+                    now=NOW,
+                )
+                if field == "command":
+                    database["runs"].documents[0]["command"]["action"] = "unknown"
+                else:
+                    database["runs"].documents[0]["reply_plan"]["text"] = "tampered"
+
+                with self.assertRaises(MalformedRunStorage):
+                    repository.get_run(run_id=context.run_id)
+
+    def test_a_command_that_does_not_match_the_commit_fence_fails_closed(self) -> None:
+        database = _Database()
+        snapshot, context, fence, command, reply_plan = _prepared_action()
+        repository = self._claimed(database, snapshot)
+        before = database.snapshot()
+        mismatched = command.model_copy(update={"command_id": "command-other"})
+
+        with self.assertRaises(RepositoryContractError):
+            repository.record_run(
+                turn_id=context.turn_id,
+                worker_id="worker-1",
+                context=context,
+                fence=fence,
+                reason_code="commit_fence_intact",
+                command=mismatched,
+                reply_plan=reply_plan,
+                now=NOW,
+            )
+
+        self.assertEqual(before, database.snapshot())
+
+    def test_replay_fails_closed_if_the_committed_command_is_missing(self) -> None:
+        database = _Database()
+        snapshot, context, fence, command, reply_plan = _prepared_action()
+        repository = self._claimed(database, snapshot)
+        repository.record_run(
+            turn_id=context.turn_id,
+            worker_id="worker-1",
+            context=context,
+            fence=fence,
+            reason_code="commit_fence_intact",
+            command=command,
+            reply_plan=reply_plan,
+            now=NOW,
+        )
+        database["action_commands"].documents.clear()
+        broken_state = database.snapshot()
+
+        with self.assertRaises(RunCommitConflict):
+            repository.record_run(
+                turn_id=context.turn_id,
+                worker_id="worker-9",
+                context=context,
+                fence=fence,
+                reason_code="commit_fence_intact",
+                command=command,
+                reply_plan=reply_plan,
+                now=NOW + timedelta(seconds=1),
+            )
+
+        self.assertEqual(broken_state, database.snapshot())
+
+    def test_stamp_failure_rolls_back_the_business_command_with_the_run(self) -> None:
+        database = _Database()
+        snapshot, context, fence, command, reply_plan = _prepared_action()
+        repository = self._claimed(database, snapshot)
+        before = database.snapshot()
+        database["turn_snapshots"].fail_update = True
+
+        with self.assertRaises(RuntimeError):
+            repository.record_run(
+                turn_id=context.turn_id,
+                worker_id="worker-1",
+                context=context,
+                fence=fence,
+                reason_code="commit_fence_intact",
+                command=command,
+                reply_plan=reply_plan,
+                now=NOW,
+            )
+
+        self.assertEqual(before, database.snapshot())
+        self.assertEqual([], database["action_commands"].documents)
+        self.assertEqual([], database["messages"].documents)
 
     def test_clarification_run_episode_and_stamp_commit_atomically(self) -> None:
         database = _Database()

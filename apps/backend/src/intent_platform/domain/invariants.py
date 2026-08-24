@@ -571,11 +571,18 @@ def assert_receipt_chain(
         == command.revision_fence.expected_subject_revision,
         "receipt starts from an unexpected subject revision",
     )
-    _require(
-        receipt.before_conversation_revision
-        == command.revision_fence.expected_conversation_revision,
-        "receipt starts from an unexpected conversation revision",
-    )
+    if command.action == ActionName.STORE_REPLY:
+        _require(
+            receipt.before_conversation_revision
+            >= command.revision_fence.expected_conversation_revision,
+            "reply receipt precedes its minimum conversation revision",
+        )
+    else:
+        _require(
+            receipt.before_conversation_revision
+            == command.revision_fence.expected_conversation_revision,
+            "receipt starts from an unexpected conversation revision",
+        )
     if receipt.status == ReceiptStatus.COMPLETED:
         expected_subject_delta = (
             1 if command.action == ActionName.REQUEST_BONUS else 0

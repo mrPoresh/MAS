@@ -7,13 +7,19 @@ from typing import Annotated
 from pydantic import Field, StringConstraints, field_validator, model_validator
 
 from intent_platform.domain.assembly import ClarificationEpisodeState
-from intent_platform.domain.base import ContractModel, OpaqueId, UtcDateTime
+from intent_platform.domain.base import (
+    ContractModel,
+    Fingerprint,
+    OpaqueId,
+    SchemaVersion,
+    UtcDateTime,
+)
 from intent_platform.domain.enums import ClarificationEpisodeStatus
 
 CountryCode = Annotated[str, StringConstraints(pattern=r"^[A-Z]{2}$")]
 LanguageCode = Annotated[
     str,
-    StringConstraints(pattern=r"^[a-z]{2}(?:-[A-Z]{2})?$"),
+    StringConstraints(pattern=r"^[a-z]{2,3}(?:-[A-Z]{2})?$"),
 ]
 CurrencyCode = Annotated[str, StringConstraints(pattern=r"^[A-Z]{3}$")]
 RawStatus = Annotated[
@@ -52,6 +58,25 @@ class MessageDirection(StrEnum):
     INBOUND = "inbound"
     OUTBOUND = "outbound"
     SYSTEM = "system"
+
+
+class DeliveryProvenance(ContractModel):
+    """Exact replay proof attached only to a receipt-backed outbound reply."""
+
+    schema_version: SchemaVersion = "1.0"
+    idempotency_key: OpaqueId
+    content_fingerprint: Fingerprint
+    minimum_conversation_revision: Annotated[int, Field(ge=1)]
+    before_conversation_revision: Annotated[int, Field(ge=1)]
+    after_conversation_revision: Annotated[int, Field(ge=2)]
+
+    @model_validator(mode="after")
+    def validate_revision_window(self) -> DeliveryProvenance:
+        if self.before_conversation_revision < self.minimum_conversation_revision:
+            raise ValueError("delivery cannot precede its minimum conversation revision")
+        if self.after_conversation_revision != self.before_conversation_revision + 1:
+            raise ValueError("delivery provenance must attest exactly one appended message")
+        return self
 
 
 class SafeStatusReason(ContractModel):
@@ -271,10 +296,16 @@ class BusinessMessageRecord(ContractModel):
     text: Annotated[str, StringConstraints(min_length=1, max_length=12_000)]
     language: LanguageCode
     source_event_id: OpaqueId | None = None
+    delivery_provenance: DeliveryProvenance | None = None
     created_at: UtcDateTime
 
     @model_validator(mode="after")
     def validate_source_identity(self) -> BusinessMessageRecord:
         if self.direction == MessageDirection.INBOUND and self.source_event_id is None:
             raise ValueError("inbound message requires a source_event_id")
+        if (
+            self.delivery_provenance is not None
+            and self.direction != MessageDirection.OUTBOUND
+        ):
+            raise ValueError("delivery provenance belongs only to outbound messages")
         return self

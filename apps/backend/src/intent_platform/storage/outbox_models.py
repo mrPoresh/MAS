@@ -116,13 +116,13 @@ class OutboxLeaseConflict(OutboxPersistenceError, OutboxRetryableError):
         )
 
 
-class OutboxIdempotencyConflict(OutboxPersistenceError):
+class OutboxReceiptConflict(OutboxPersistenceError):
     def __init__(self, tenant_id: str, idempotency_key: str) -> None:
         self.tenant_id = tenant_id
         self.idempotency_key = idempotency_key
         super().__init__(
-            f"idempotency key {idempotency_key!r} is already bound to another command "
-            f"in tenant {tenant_id!r}"
+            f"receipt idempotency key {idempotency_key!r} is already bound to "
+            f"another outcome in tenant {tenant_id!r}"
         )
 
 

@@ -254,7 +254,14 @@ class ActionOutboxWorker:
         *,
         observed_at: datetime,
     ) -> OutboxTickOutcome:
-        replayed = self._repository.find_receipt(idempotency_key=entry.idempotency_key)
+        try:
+            replayed = self._repository.find_receipt(idempotency_key=entry.idempotency_key)
+        except OutboxRetryableError:
+            return self._schedule_retry(
+                entry,
+                observed_at=observed_at,
+                reason="receipt_lookup_conflict",
+            )
         if replayed is not None:
             _validate_receipt(replayed, entry)
             return self._complete(
@@ -263,7 +270,6 @@ class ActionOutboxWorker:
                 observed_at=observed_at,
                 disposition=OutboxTickDisposition.RECEIPT_REPLAYED,
             )
-
         try:
             receipt = self._executor.execute(entry.command, now=observed_at)
         except OutboxPermanentError:
@@ -308,6 +314,7 @@ class ActionOutboxWorker:
                 entry,
                 observed_at=observed_at,
                 reason="completion_write_conflict",
+                enforce_execution_attempt_limit=False,
             )
         if completed.status != OutboxEntryStatus.COMPLETED:
             raise OutboxContractError("completed entry did not reach a completed status")
@@ -327,8 +334,9 @@ class ActionOutboxWorker:
         *,
         observed_at: datetime,
         reason: ReasonCode,
+        enforce_execution_attempt_limit: bool = True,
     ) -> OutboxTickOutcome:
-        if entry.attempt_count >= self._max_attempts:
+        if enforce_execution_attempt_limit and entry.attempt_count >= self._max_attempts:
             return self._dead_letter(
                 entry,
                 observed_at=observed_at,
@@ -385,7 +393,20 @@ class ActionOutboxWorker:
                 reason_code=reason,
             )
         except OutboxRetryableError:
-            raise OutboxContractError("dead letter lost its lease") from None
+            if entry.lease_until is None:
+                raise OutboxContractError("claimed command lost its lease deadline") from None
+            # The transaction may have aborted or its commit result may be
+            # unknown.  In both cases the only safe bounded recovery is to let
+            # this exact lease expire, then re-claim and inspect durable state.
+            return OutboxTickOutcome(
+                disposition=OutboxTickDisposition.RETRY_SCHEDULED,
+                tenant_id=self._tenant_id,
+                run_id=entry.run_id,
+                command_id=entry.command_id,
+                attempt_count=entry.attempt_count,
+                retry_at=entry.lease_until,
+                reason_code="dead_letter_write_conflict",
+            )
         if dead.status != OutboxEntryStatus.DEAD_LETTER:
             raise OutboxContractError("dead-lettered command did not leave the queue")
         return OutboxTickOutcome(

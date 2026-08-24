@@ -237,6 +237,16 @@
       "options": { "name": "ix_commands_tenant_run" }
     }
   ],
+  "action_mutations": [
+    {
+      "key": { "tenant_id": 1, "idempotency_key": 1 },
+      "options": { "name": "uq_action_mutations_tenant_idempotency", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "mutation_kind": 1, "target_id": 1 },
+      "options": { "name": "ix_action_mutations_tenant_target" }
+    }
+  ],
   "execution_receipts": [
     {
       "key": { "tenant_id": 1, "receipt_id": 1 },

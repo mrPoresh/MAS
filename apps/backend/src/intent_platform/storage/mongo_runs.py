@@ -15,9 +15,17 @@ from intent_platform.domain.assembly import (
     ClarificationEpisodeTransition,
 )
 from intent_platform.domain.context import RunContext
+from intent_platform.domain.delivery import ReplyPlan
+from intent_platform.domain.enums import ActionName
+from intent_platform.domain.execution import ActionCommand
 from intent_platform.storage.business_codec import conversation_from_document
 from intent_platform.storage.business_models import ConversationRecord
 from intent_platform.storage.errors import RepositoryContractError
+from intent_platform.storage.outbox_codec import (
+    outbox_document_payload,
+    outbox_entry_from_document,
+)
+from intent_platform.storage.outbox_models import ActionOutboxEntry
 from intent_platform.storage.run_codec import (
     run_document_payload,
     run_record_from_document,
@@ -37,6 +45,7 @@ from intent_platform.storage.tenant import (
 
 _SNAPSHOTS = "turn_snapshots"
 _RUNS = "runs"
+_COMMANDS = "action_commands"
 _CONVERSATIONS = "conversations"
 _CLARIFICATION_FINGERPRINT = "clarification_transition_fingerprint"
 
@@ -174,6 +183,8 @@ class MongoSealedTurnRepository:
         context: RunContext,
         fence: ActiveRunFence,
         reason_code: str,
+        command: ActionCommand | None = None,
+        reply_plan: ReplyPlan | None = None,
         audit: RunAudit | None = None,
         clarification: ClarificationEpisodeTransition | None = None,
         now: datetime,
@@ -188,6 +199,7 @@ class MongoSealedTurnRepository:
         if context.turn_id != safe_turn_id:
             raise RepositoryContractError("run context belongs to another sealed turn")
         self._validate_run_fence(context, fence)
+        self._validate_launch_bundle(context, fence, command, reply_plan)
         self._validate_clarification(context, clarification)
 
         record = RunRecord(
@@ -198,11 +210,27 @@ class MongoSealedTurnRepository:
             context=context,
             fence=fence,
             reason_code=_require_reason_code(reason_code),
+            command=command,
+            reply_plan=reply_plan,
             audit=audit,
             created_at=observed_at,
         )
         document = run_document_payload(record)
         document["_id"] = {"tenant_id": self._tenant_id, "run_id": record.run_id}
+        command_entry = (
+            ActionOutboxEntry(
+                tenant_id=self._tenant_id,
+                run_id=context.run_id,
+                command_id=command.command_id,
+                idempotency_key=command.idempotency_key,
+                command=command,
+                available_at=observed_at,
+                created_at=observed_at,
+                updated_at=observed_at,
+            )
+            if command is not None
+            else None
+        )
         with self._client.start_session() as session, session.start_transaction():
             return self._record_run_in_transaction(
                 session=session,
@@ -211,6 +239,12 @@ class MongoSealedTurnRepository:
                 context=context,
                 record=record,
                 run_document=document,
+                command=command,
+                command_document=(
+                    outbox_document_payload(command_entry)
+                    if command_entry is not None
+                    else None
+                ),
                 clarification=clarification,
                 observed_at=observed_at,
             )
@@ -224,6 +258,8 @@ class MongoSealedTurnRepository:
         context: RunContext,
         record: RunRecord,
         run_document: Mapping[str, Any],
+        command: ActionCommand | None,
+        command_document: Mapping[str, Any] | None,
         clarification: ClarificationEpisodeTransition | None,
         observed_at: datetime,
     ) -> SealedTurnRecord:
@@ -243,6 +279,12 @@ class MongoSealedTurnRepository:
         if existing_document is not None:
             existing = self._decode_run(existing_document)
             self._assert_exact_replay(existing, record, turn_id=turn_id)
+            self._assert_exact_command_replay(
+                run_id=record.run_id,
+                command=command,
+                turn_id=turn_id,
+                session=session,
+            )
             expected_fingerprint = _clarification_fingerprint(clarification)
             if sealed.run_id == record.run_id:
                 if snapshot_document.get(_CLARIFICATION_FINGERPRINT) != expected_fingerprint:
@@ -289,6 +331,15 @@ class MongoSealedTurnRepository:
             worker_id=worker_id,
             observed_at=observed_at,
         )
+        if self._database[_COMMANDS].find_one(
+            tenant_filter(self._tenant_id, {"run_id": record.run_id}),
+            session=session,
+        ) is not None:
+            raise RunCommitConflict(
+                self._tenant_id,
+                turn_id,
+                "run_has_preexisting_action_command",
+            )
         self._commit_clarification(
             context=context,
             clarification=clarification,
@@ -305,6 +356,20 @@ class MongoSealedTurnRepository:
                 turn_id,
                 "run_id_or_turn_id_was_committed_concurrently",
             ) from exc
+        if command_document is not None:
+            try:
+                self._database[_COMMANDS].insert_one(
+                    command_document,
+                    session=session,
+                )
+            except Exception as exc:
+                if not _is_duplicate_key_error(exc):
+                    raise
+                raise RunCommitConflict(
+                    self._tenant_id,
+                    turn_id,
+                    "action_command_was_committed_concurrently",
+                ) from exc
         return self._stamp_snapshot(
             turn_id=turn_id,
             worker_id=worker_id,
@@ -501,6 +566,66 @@ class MongoSealedTurnRepository:
         ):
             raise RepositoryContractError("run fence contradicts its pinned context")
 
+    def _validate_launch_bundle(
+        self,
+        context: RunContext,
+        fence: ActiveRunFence,
+        command: ActionCommand | None,
+        reply_plan: ReplyPlan | None,
+    ) -> None:
+        commit = fence.action_commit
+        if (command is None) != (reply_plan is None):
+            raise RepositoryContractError(
+                "business command and reply plan must be recorded together"
+            )
+        if command is None:
+            if commit is not None:
+                raise RepositoryContractError(
+                    "a committed run fence requires its business launch bundle"
+                )
+            return
+        assert reply_plan is not None
+        if not isinstance(command, ActionCommand):
+            raise RepositoryContractError("run command must be a strict ActionCommand")
+        if not isinstance(reply_plan, ReplyPlan):
+            raise RepositoryContractError("run reply plan must be a strict ReplyPlan")
+        if commit is None or commit.command_id != command.command_id:
+            raise RepositoryContractError(
+                "run command does not match the action commit boundary"
+            )
+        if command.action == ActionName.STORE_REPLY:
+            raise RepositoryContractError("StoreReply cannot be a parent launch command")
+        if (
+            command.meta.tenant_id != context.tenant_id
+            or command.meta.run_id != context.run_id
+            or command.revision_fence.tenant_id != context.tenant_id
+            or command.revision_fence.conversation_id != context.conversation_id
+            or command.revision_fence.subject_id != context.subject_id
+            or command.revision_fence.expected_conversation_revision
+            != context.conversation_revision
+            or command.revision_fence.expected_subject_revision != context.subject_revision
+        ):
+            raise RepositoryContractError(
+                "run command contradicts its pinned context"
+            )
+        if (
+            reply_plan.meta.tenant_id != context.tenant_id
+            or reply_plan.meta.run_id != context.run_id
+            or reply_plan.conversation_id != context.conversation_id
+            or reply_plan.source_response_ref.tenant_id != context.tenant_id
+            or reply_plan.source_response_ref.run_id != context.run_id
+        ):
+            raise RepositoryContractError(
+                "run reply plan contradicts its pinned context"
+            )
+        if (
+            command.meta.created_at != commit.committed_at
+            or reply_plan.meta.created_at != commit.committed_at
+        ):
+            raise RepositoryContractError(
+                "business command and reply plan must be fixed at commit time"
+            )
+
     def _validate_clarification(
         self,
         context: RunContext,
@@ -564,6 +689,43 @@ class MongoSealedTurnRepository:
                 self._tenant_id,
                 turn_id,
                 "run_payload_changed_on_replay",
+            )
+
+    def _assert_exact_command_replay(
+        self,
+        *,
+        run_id: str,
+        command: ActionCommand | None,
+        turn_id: str,
+        session: object,
+    ) -> None:
+        document = self._database[_COMMANDS].find_one(
+            tenant_filter(self._tenant_id, {"run_id": run_id}),
+            session=session,
+        )
+        if command is None:
+            if document is not None:
+                raise RunCommitConflict(
+                    self._tenant_id,
+                    turn_id,
+                    "run_gained_an_action_command_on_replay",
+                )
+            return
+        if document is None:
+            raise RunCommitConflict(
+                self._tenant_id,
+                turn_id,
+                "run_lost_its_action_command",
+            )
+        try:
+            existing = outbox_entry_from_document(document)
+        except (ValidationError, TypeError, ValueError) as exc:
+            raise MalformedRunStorage("stored action command is invalid") from exc
+        if existing.command != command:
+            raise RunCommitConflict(
+                self._tenant_id,
+                turn_id,
+                "action_command_changed_on_replay",
             )
 
     def release_for_retry(

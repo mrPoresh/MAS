@@ -119,8 +119,18 @@ class ActionProposer:
             arguments=arguments,
             now=now,
         )
+        acting_evidence_refs = evidence_refs_of(acting)
+        supporting_evidence = tuple(
+            item for item in evidence_items if item.to_ref() in acting_evidence_refs
+        )
         try:
-            assert_proposal_supported(context, acting, proposal, evidence_items, now)
+            assert_proposal_supported(
+                context,
+                acting,
+                proposal,
+                supporting_evidence,
+                now,
+            )
         except InvariantViolation:
             return no_action("proposal_is_not_supported_by_evidence")
         return ProposedAction(

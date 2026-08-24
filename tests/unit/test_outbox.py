@@ -62,8 +62,10 @@ class _InMemoryOutbox:
         self.entry = entry if entry is not None else _entry()
         self.receipts: dict[str, ExecutionReceipt] = {}
         self.claim_conflicts = 0
+        self.receipt_lookup_conflicts = 0
         self.completion_conflicts = 0
         self.release_conflicts = 0
+        self.dead_letter_conflicts = 0
 
     def claim_due_command(
         self,
@@ -97,6 +99,9 @@ class _InMemoryOutbox:
         return self.entry
 
     def find_receipt(self, *, idempotency_key: object) -> ExecutionReceipt | None:
+        if self.receipt_lookup_conflicts:
+            self.receipt_lookup_conflicts -= 1
+            raise OutboxRetryableError("injected receipt lookup conflict")
         return self.receipts.get(str(idempotency_key))
 
     def complete_with_receipt(
@@ -157,6 +162,9 @@ class _InMemoryOutbox:
         now: datetime,
         reason_code: str,
     ) -> ActionOutboxEntry:
+        if self.dead_letter_conflicts:
+            self.dead_letter_conflicts -= 1
+            raise OutboxRetryableError("injected dead-letter conflict")
         self._assert_lease(worker_id, now)
         self.entry = self.entry.model_copy(
             update={
@@ -275,13 +283,20 @@ class OutboxDispatchTests(unittest.TestCase):
         self.assertEqual(0, first.calls)
 
     def test_an_expired_lease_is_recovered_by_another_worker(self) -> None:
-        repository = _InMemoryOutbox()
+        extended = COMMAND.model_copy(update={"deadline_at": NOW + timedelta(seconds=90)})
+        repository = _InMemoryOutbox(_entry(command=extended))
         repository.claim_due_command(
             worker_id="worker-1",
             now=NOW,
             lease_until=NOW + LEASE,
         )
-        executor = _Executor(receipt=_receipt())
+        executor = _Executor(
+            receipt=receipt_for(
+                extended,
+                status=ReceiptStatus.COMPLETED,
+                after_revision=8,
+            )
+        )
 
         recovered = NOW + LEASE + timedelta(seconds=1)
         outcome = _worker(repository, executor, worker_id="worker-2").process_once(recovered)
@@ -330,6 +345,27 @@ class OutboxAtLeastOnceTests(unittest.TestCase):
         self.assertEqual(OutboxTickDisposition.RECEIPT_REPLAYED, second.disposition)
         self.assertEqual(1, executor.calls)
         self.assertEqual(OutboxEntryStatus.COMPLETED, repository.entry.status)
+
+    def test_completion_conflict_at_execution_limit_retries_bookkeeping(self) -> None:
+        repository = _InMemoryOutbox(_entry(attempt_count=2))
+        repository.completion_conflicts = 1
+        executor = _Executor(receipt=_receipt())
+        worker = _worker(repository, executor, max_attempts=3)
+
+        first = worker.process_once(NOW)
+
+        self.assertEqual(OutboxTickDisposition.RETRY_SCHEDULED, first.disposition)
+        self.assertEqual("completion_write_conflict", first.reason_code)
+        self.assertEqual(3, first.attempt_count)
+        self.assertEqual(OutboxEntryStatus.PENDING, repository.entry.status)
+        self.assertEqual(1, executor.calls)
+
+        second = worker.process_once(first.retry_at or NOW)
+
+        self.assertEqual(OutboxTickDisposition.RECEIPT_REPLAYED, second.disposition)
+        self.assertEqual(4, second.attempt_count)
+        self.assertEqual(OutboxEntryStatus.COMPLETED, repository.entry.status)
+        self.assertEqual(1, executor.calls)
 
     def test_an_ambiguous_receipt_completes_and_asks_for_reconciliation(self) -> None:
         repository = _InMemoryOutbox()
@@ -432,6 +468,26 @@ class OutboxRetryAndDeadLetterTests(unittest.TestCase):
         self.assertEqual("lease_race", outcome.reason_code)
         self.assertEqual(NOW + LEASE, outcome.retry_at)
 
+    def test_a_receipt_lookup_conflict_is_released_for_bounded_retry(self) -> None:
+        repository = _InMemoryOutbox()
+        repository.receipt_lookup_conflicts = 1
+
+        outcome = _worker(repository, _Executor(receipt=_receipt())).process_once(NOW)
+
+        self.assertEqual(OutboxTickDisposition.RETRY_SCHEDULED, outcome.disposition)
+        self.assertEqual("receipt_lookup_conflict", outcome.reason_code)
+        self.assertEqual(NOW + timedelta(seconds=1), outcome.retry_at)
+
+    def test_a_dead_letter_write_conflict_recovers_at_the_lease_boundary(self) -> None:
+        repository = _InMemoryOutbox()
+        repository.dead_letter_conflicts = 1
+
+        outcome = _worker(repository, _Executor(permanent=True)).process_once(NOW)
+
+        self.assertEqual(OutboxTickDisposition.RETRY_SCHEDULED, outcome.disposition)
+        self.assertEqual("dead_letter_write_conflict", outcome.reason_code)
+        self.assertEqual(NOW + LEASE, outcome.retry_at)
+
 
 class OutboxContractTests(unittest.TestCase):
     def test_worker_configuration_is_validated(self) -> None:
@@ -448,7 +504,7 @@ class OutboxContractTests(unittest.TestCase):
                     repository,
                     executor,
                     worker_id="worker-1",
-                    **kwargs,  # type: ignore[arg-type]
+                    **kwargs,
                 )
 
     def test_an_idle_tick_cannot_identify_work(self) -> None:

@@ -12,6 +12,7 @@ from intent_platform.domain.enums import (
 from intent_platform.storage.business_models import (
     BusinessMessageRecord,
     ConversationRecord,
+    DeliveryProvenance,
     DocumentRecord,
     DocumentStatusCategory,
     MessageDirection,
@@ -120,6 +121,9 @@ def message_from_document(payload: Mapping[str, object]) -> BusinessMessageRecor
         enum_type=MessageDirection,
         field_name="direction",
     )
+    provenance = values.get("delivery_provenance")
+    if provenance is not None:
+        values["delivery_provenance"] = _delivery_provenance_from_value(provenance)
     return BusinessMessageRecord.model_validate(values)
 
 
@@ -155,6 +159,16 @@ def _safe_reason_from_value(value: object) -> SafeStatusReason | None:
     if not isinstance(value, Mapping):
         raise TypeError("stored safe reason must be a document or null")
     return SafeStatusReason.model_validate(dict(value))
+
+
+def _delivery_provenance_from_value(value: object) -> DeliveryProvenance:
+    if isinstance(value, DeliveryProvenance):
+        return value
+    if not isinstance(value, Mapping):
+        raise TypeError("stored delivery_provenance must be a document")
+    if any(not isinstance(key, str) for key in value):
+        raise TypeError("stored delivery_provenance keys must be strings")
+    return DeliveryProvenance.model_validate(dict(value))
 
 
 def _clarification_episode_from_value(value: object) -> ClarificationEpisodeState:

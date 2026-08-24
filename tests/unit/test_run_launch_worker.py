@@ -43,6 +43,7 @@ from intent_platform.domain.assembly import (
     commit_clarification_transition,
 )
 from intent_platform.domain.context import RunContext, TurnSnapshot
+from intent_platform.domain.delivery import ReplyPlan
 from intent_platform.domain.enums import (
     ActionName,
     ClarificationTransitionDisposition,
@@ -50,6 +51,7 @@ from intent_platform.domain.enums import (
     RunStatus,
     VerificationDecision,
 )
+from intent_platform.domain.execution import ActionCommand
 from pydantic import ValidationError
 
 from tests.unit.test_action_pipeline import (
@@ -57,7 +59,6 @@ from tests.unit.test_action_pipeline import (
     _Activation,
     _activation,
     _evidence,
-    _Outbox,
     _verification,
 )
 from tests.unit.test_read_only_runtime import (
@@ -110,6 +111,8 @@ class _Repository:
         self._sealed = sealed
         self._record_error = record_error
         self.runs: list[tuple[RunContext, ActiveRunFence, str]] = []
+        self.commands: list[ActionCommand | None] = []
+        self.reply_plans: list[ReplyPlan | None] = []
         self.audits: list[RunAudit | None] = []
         self.clarifications: list[ClarificationEpisodeTransition | None] = []
         self.releases: list[str] = []
@@ -138,6 +141,8 @@ class _Repository:
         context: RunContext,
         fence: ActiveRunFence,
         reason_code: str,
+        command: ActionCommand | None,
+        reply_plan: ReplyPlan | None,
         audit: RunAudit | None = None,
         clarification: ClarificationEpisodeTransition | None,
         now: datetime,
@@ -145,6 +150,8 @@ class _Repository:
         if self._record_error is not None:
             raise self._record_error
         self.runs.append((context, fence, reason_code))
+        self.commands.append(command)
+        self.reply_plans.append(reply_plan)
         self.audits.append(audit)
         self.clarifications.append(clarification)
         return _Sealed(context_snapshot(context))
@@ -231,7 +238,7 @@ def _launcher(
     )
 
 
-def _pipeline(outbox: _Outbox) -> ActionPipeline:
+def _pipeline(*, conversation_revision: int = 2) -> ActionPipeline:
     return ActionPipeline(
         proposer=ActionProposer(catalog=default_action_policy_catalog(TENANT)),
         engine=DenyByDefaultPolicyEngine(
@@ -239,8 +246,11 @@ def _pipeline(outbox: _Outbox) -> ActionPipeline:
             catalog=default_action_policy_catalog(TENANT),
             emergency=StaticEmergencyDeny(),
         ),
-        gate=ActionCommitGate(activation=_Activation(_activation(conversation_revision=2))),
-        outbox=outbox,
+        gate=ActionCommitGate(
+            activation=_Activation(
+                _activation(conversation_revision=conversation_revision)
+            )
+        ),
     )
 
 
@@ -374,21 +384,23 @@ class RunLaunchWorkerTests(unittest.TestCase):
         self.assertEqual(RunStatus.VERIFIED, fence.status)
         self.assertEqual("read_only_run_completed", reason)
         self.assertIsNone(outcome.action)
+        self.assertEqual([None], repository.commands)
+        self.assertEqual([None], repository.reply_plans)
 
     def test_a_superseded_turn_never_reaches_the_action_path(self) -> None:
         repository = _Repository(_Sealed(_snapshot()))
-        outbox = _Outbox()
 
         outcome = _worker(
             repository,
             revisions=_ScriptedRevisions(9),
-            pipeline=_pipeline(outbox),
+            pipeline=_pipeline(),
         ).process_once(NOW)
 
         self.assertEqual(RunLaunchTickDisposition.RUN_SUPERSEDED, outcome.disposition)
         self.assertEqual("late_fragment_before_action_commit", outcome.reason_code)
         self.assertIsNone(outcome.action)
-        self.assertEqual(0, len(outbox.commands))
+        self.assertEqual([None], repository.commands)
+        self.assertEqual([None], repository.reply_plans)
         _, fence, _ = repository.runs[0]
         self.assertEqual(RunStatus.CREATED, fence.status)
 
@@ -463,6 +475,35 @@ class RunLaunchWorkerTests(unittest.TestCase):
         self.assertEqual(outcome.reason_code, recorded_reason)
         self.assertEqual([None], repository.clarifications)
 
+    def test_the_third_unresolved_turn_atomically_prepares_operator_handoff(self) -> None:
+        episode = _episode_after(2)
+        snapshot = _snapshot(sequences=(1, 2, 3))
+        repository = _Repository(_Sealed(snapshot))
+
+        outcome = _worker(
+            repository,
+            revisions=_ScriptedRevisions(3),
+            conversations=_Conversations(clarification_episode=episode),
+            runtimes=_StaticRuntimeFactory(),
+            pipeline=_pipeline(conversation_revision=3),
+        ).process_once(NOW)
+
+        self.assertEqual(ActionPipelineDisposition.ENQUEUED, outcome.action)
+        self.assertEqual("clarification_attempts_exhausted", outcome.reason_code)
+        _, fence, _ = repository.runs[0]
+        command = repository.commands[0]
+        plan = repository.reply_plans[0]
+        transition = repository.clarifications[0]
+        assert command is not None and plan is not None and transition is not None
+        self.assertEqual(RunStatus.COMMAND_READY, fence.status)
+        self.assertEqual(ActionName.MARK_OPERATOR_REQUIRED, command.action)
+        self.assertEqual(command.command_id, fence.action_commit.command_id)  # type: ignore[union-attr]
+        self.assertEqual(
+            ClarificationTransitionDisposition.HANDOFF_COMMITTED,
+            transition.disposition,
+        )
+        self.assertEqual("Ваш запрос на связь с оператором зарегистрирован.", plan.text)
+
     def test_a_resolved_turn_resets_the_episode_in_the_run_commit(self) -> None:
         episode = _episode_after(2)
         repository = _Repository(_Sealed(_snapshot(sequences=(1, 2, 3))))
@@ -528,13 +569,28 @@ class RunLaunchWorkerTests(unittest.TestCase):
 
     def test_a_handoff_run_drives_the_action_path(self) -> None:
         repository = _Repository(_Sealed(_snapshot()))
-        outbox = _Outbox()
 
-        outcome = _worker(repository, pipeline=_pipeline(outbox)).process_once(NOW)
+        outcome = _worker(repository, pipeline=_pipeline()).process_once(NOW)
 
         self.assertEqual(RunLaunchTickDisposition.RUN_COMPLETED, outcome.disposition)
         self.assertIsNotNone(outcome.action)
         _, fence, _ = repository.runs[0]
+        command = repository.commands[0]
+        reply_plan = repository.reply_plans[0]
+        self.assertIsNotNone(command)
+        self.assertIsNotNone(reply_plan)
+        assert (
+            command is not None
+            and reply_plan is not None
+            and fence.action_commit is not None
+        )
+        self.assertEqual(command.command_id, fence.action_commit.command_id)
+        self.assertEqual(command.meta.run_id, reply_plan.meta.run_id)
+        self.assertEqual(CONVERSATION, reply_plan.conversation_id)
+        self.assertEqual(
+            "combined_read_only_response",
+            reply_plan.source_response_ref.artifact_kind,
+        )
         self.assertIn(
             fence.status,
             {RunStatus.VERIFIED, RunStatus.PROPOSED, RunStatus.COMMAND_READY},
@@ -673,18 +729,18 @@ class RunLaunchRetryBudgetTests(unittest.TestCase):
 
     def test_a_dead_lettered_turn_produces_neither_a_run_nor_an_action(self) -> None:
         repository = _Repository(_Sealed(_snapshot(), attempt_count=5))
-        outbox = _Outbox()
 
         outcome = _failing_worker(
             repository,
             max_attempts=5,
-            pipeline=_pipeline(outbox),
+            pipeline=_pipeline(),
         ).process_once(NOW)
 
         self.assertIsNone(outcome.run_id)
         self.assertIsNone(outcome.action)
         self.assertEqual(0, len(repository.runs))
-        self.assertEqual(0, len(outbox.commands))
+        self.assertEqual(0, len(repository.commands))
+        self.assertEqual(0, len(repository.reply_plans))
 
     def test_the_last_attempt_is_still_attempted(self) -> None:
         # A budget of five means five real launches, not four and a retirement.
@@ -738,7 +794,7 @@ class RunAuditTests(unittest.TestCase):
         )
         assert audit.verification is not None
         self.assertEqual(
-            VerificationDecision.HANDOFF,
+            VerificationDecision.APPROVED,
             audit.verification.aggregate_decision,
         )
         self.assertIsNotNone(audit.response_text)
@@ -769,9 +825,8 @@ class RunAuditTests(unittest.TestCase):
 
     def test_an_action_run_records_its_authorization(self) -> None:
         repository = _Repository(_Sealed(_snapshot()))
-        outbox = _Outbox()
 
-        _worker(repository, pipeline=_pipeline(outbox)).process_once(NOW)
+        _worker(repository, pipeline=_pipeline()).process_once(NOW)
 
         audit = repository.audits[0]
         assert audit is not None

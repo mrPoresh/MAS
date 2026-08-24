@@ -241,10 +241,6 @@ def build_run_launch_worker(
                 emergency_deny_epoch=EMERGENCY_DENY_EPOCH,
             )
         ),
-        outbox=MongoActionOutboxRepository(
-            cast(Any, database),
-            tenant_id=tenant_id,
-        ),
     )
     return RunLaunchWorker(
         MongoSealedTurnRepository(
@@ -275,8 +271,16 @@ def build_outbox_worker(
 ) -> ActionOutboxWorker:
     """Bind every published action to its Mongo mutation adapter."""
 
-    roles = MongoSubjectRoles(cast(Any, database), tenant_id=tenant_id)
-    handoff = MongoOperatorHandoff(cast(Any, database), tenant_id=tenant_id)
+    roles = MongoSubjectRoles(
+        cast(Any, database),
+        tenant_id=tenant_id,
+        client=cast(Any, shared_client),
+    )
+    handoff = MongoOperatorHandoff(
+        cast(Any, database),
+        tenant_id=tenant_id,
+        client=cast(Any, shared_client),
+    )
     replies = MongoReplyStore(
         cast(Any, shared_client),
         cast(Any, database),
@@ -299,7 +303,11 @@ def build_outbox_worker(
         ),
     }
     return ActionOutboxWorker(
-        MongoActionOutboxRepository(cast(Any, database), tenant_id=tenant_id),
+        MongoActionOutboxRepository(
+            cast(Any, database),
+            cast(Any, shared_client),
+            tenant_id=tenant_id,
+        ),
         RoutingActionExecutor(executors),
         worker_id=worker_id,
         lease_duration=lease_duration,

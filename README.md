@@ -12,8 +12,9 @@ operator UI**. Persist-first ingress and restart-safe turn assembly remain intac
 path performs structured GPT understanding, resolves an exact published scenario, reads
 tenant-scoped MongoDB Evidence in parallel, verifies it deterministically, and composes a safe
 response. An opt-in worker path can additionally authorize, enqueue, execute, and receipt the two
-currently reachable business mutations. The admin UI now covers environment setup, users,
-promotion catalogs, live ingress, conversations, run inspection, and the read-only simulator.
+published business mutations, then schedule a receipt-backed depth-one child that durably stores
+the outbound reply. The admin UI now covers environment setup, users, promotion catalogs, live
+ingress, conversations, run inspection, and the read-only simulator.
 
 ## Technology direction
 
@@ -153,27 +154,35 @@ By default the worker only assembles turns: the platform is read-only under
 
 Setting `MAS_WORKER_ACTION_PATH_ENABLED=true` adds two more ticks per tenant. The first claims a
 sealed turn, runs the read-only core against the acting scenario, and drives propose → authorize →
-commit → enqueue. The second dispatches durable commands into their pinned executors.
+commit → enqueue. Its launch transaction writes the `RunRecord`, optional business command, fixed
+`ReplyPlan`, and clarification stamp together. The second tick dispatches durable commands into
+their pinned executors. Completing a business receipt atomically makes the parent terminal and
+enqueues one deterministic depth-one `StoreReply` child.
 
 That switch lets the worker **change user roles or flag a conversation for an operator**, so it stays off
 unless an operator turns it on, and the process refuses to start without `MAS_OPENAI_API_KEY`
 because launching a run makes a model call.
 
-Two mutations are currently reachable from published intents. `request_bonus` awards nothing: it
+Two business mutations are reachable from published intents. `request_bonus` awards nothing: it
 adds the `bonus_req` role, which records that the subject is worth reviewing, and the back office
 reacts to that role change on its own. A `bonus_blocked` role is refused at verification, so no
 action is even proposed, and the role grant is conditional inside MongoDB so a blocked or
 already-requested account is never mutated. `mark_operator_required` revision-fences and flags the
-conversation for a human. The `store_reply` executor is implemented and bound, but no intent or
-composer proposes it yet; durable reply delivery remains tracked as M-05.
+conversation for a human. `store_reply` is deliberately not intent-owned: only a completed
+business receipt can create its child run and outbox entry. Noncompleted receipts create no child,
+and a `StoreReply` command cannot create a grandchild. The parent and child each execute at most
+one state-changing action, as specified by
+`docs/adr/0006-receipt-backed-durable-delivery.md`.
 
 Clarification progress is part of the same durable run commit, not a best-effort write after it.
 The conversation stores one versioned episode with a sealed-revision watermark: unresolved turns
 one and two finish as `needs_clarification`, the third finishes as `handoff`, and no fourth question
-can be produced. A superseded run or a runtime that failed closed changes neither the counter nor
-the episode. A recognized result closes the episode while retaining the last-counted revision for
-idempotent replay checks. The run record, episode CAS, and sealed-turn stamp commit in one MongoDB
-transaction, so a race rolls all three back and retries the turn.
+can be produced. The exact third transition atomically prepares the
+`mark_operator_required` command, so a committed handoff cannot stop without executable operator
+delivery. A superseded run or a runtime that failed closed changes neither the counter nor the
+episode. A recognized result closes the episode while retaining the last-counted revision for
+idempotent replay checks. The run record, optional command, reply plan, episode CAS, and sealed-turn
+stamp commit in one MongoDB transaction, so a race rolls the launch back and retries the turn.
 
 Existing local databases must be migrated with the API and workers stopped before the updated
 worker is enabled:
@@ -185,6 +194,16 @@ powershell -ExecutionPolicy Bypass -File scripts/mongo-migrate-clarification-epi
 Missing and zero legacy counters migrate automatically. A nonzero counter cannot prove which
 sealed revision produced it or whether its reply/handoff committed, so the script leaves it intact,
 reports remediation required, and exits nonzero instead of inventing history.
+
+The receipt-backed action path is also a hard cutover boundary. Before enabling it against a
+persisted environment, stop the workers and drain or explicitly reconcile every nonterminal legacy
+action command, or perform an offline backfill from authoritative audit data. Current user roles,
+handoff flags, or outbound messages are not enough to invent exact `action_mutations` provenance,
+so the runtime deliberately fails closed instead of declaring an old crash-window mutation
+completed. New run envelopes use schema `2.0`; schema `1.0` remains readable for inspection only.
+If dispatch encounters a legacy, orphaned, or malformed command, it atomically quarantines that
+command in dead letter with an explicit reconciliation reason instead of executing it or repeatedly
+poisoning the queue.
 
 Because no published action moves value, none of them is high risk and none requires an in-band
 approval. `approval_roles`, `ApproverPrincipal`, and the pinned authenticator stay in the dependency
@@ -241,7 +260,8 @@ powershell -ExecutionPolicy Bypass -File scripts\verify.ps1 -PythonPath C:\\path
 ```
 
 Optional live Mongo integration tests use the seeded local replica set and a deterministic fake
-model, so they also make no external GPT call:
+model, so they also make no external GPT call. The live action E2E covers both bonus and operator
+business receipts through their single stored outbound replies:
 
 ```powershell
 $env:MAS_RUN_LIVE_MONGO_TESTS = "1"
@@ -263,6 +283,6 @@ $env:MAS_RUN_LIVE_MONGO_TESTS = "1"
 The current admin slice includes shell, tenant selection, environment health, test-user and
 promotion management, live ingress chat, conversation/run persistence views, command/receipt
 inspection, and the read-only simulator. A bounded Scenario Editor, durable scenario lifecycle,
-an operator approval workspace, and durable reply delivery remain open work. The normative
-specification, implementation plan, current task statuses, and stabilization snapshots are
-maintained in Notion; repository code and executable tests remain the delivery evidence.
+and an operator approval workspace remain open work. The normative specification, implementation
+plan, current task statuses, and stabilization snapshots are maintained in Notion; repository code
+and executable tests remain the delivery evidence.

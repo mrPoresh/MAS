@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Protocol
 
 from pydantic import model_validator
 
@@ -12,8 +11,11 @@ from intent_platform.application.action_commit import (
     ActionCommitGate,
     CommandChain,
 )
-from intent_platform.application.action_proposer import ActionProposer, ProposalDisposition
-from intent_platform.application.outbox import OutboxEntryStatus
+from intent_platform.application.action_proposer import (
+    ActionProposer,
+    ProposalDisposition,
+    evidence_refs_of,
+)
 from intent_platform.application.policy_engine import DenyByDefaultPolicyEngine
 from intent_platform.domain.assembly import ActiveRunFence
 from intent_platform.domain.base import (
@@ -88,25 +90,16 @@ class ActionPipelineOutcome(ContractModel):
         return self
 
 
-class OutboxEnqueuePort(Protocol):
-    def enqueue(
-        self,
-        command: ActionCommand,
-        *,
-        run_id: str,
-        available_at: datetime,
-        created_at: datetime,
-    ) -> object: ...
-
-
 class ActionPipeline:
-    """Drive one run from a verified read-only outcome to a durable command.
+    """Prepare one verified run for an atomic run-and-command commit.
 
     Nothing here consults the model. The proposal is derived from Evidence, the
     risk and the grant come from the pinned policy, the commit boundary re-reads
-    live state, and only then does a command become durable. Every step that
-    stops short of enqueueing produces a recorded reason rather than a silent
-    no-op, so the run inspector can show exactly where the action stopped.
+    live state, and only then is a command prepared. Persistence deliberately
+    belongs to the run repository: the run, its command, clarification state,
+    and sealed-turn stamp must share one transaction so no executable orphan
+    command can survive a failed run commit. Every step that stops short of a
+    prepared command produces a recorded reason rather than a silent no-op.
     """
 
     def __init__(
@@ -115,12 +108,10 @@ class ActionPipeline:
         proposer: ActionProposer,
         engine: DenyByDefaultPolicyEngine,
         gate: ActionCommitGate,
-        outbox: OutboxEnqueuePort,
     ) -> None:
         self._proposer = proposer
         self._engine = engine
         self._gate = gate
-        self._outbox = outbox
 
     def run(
         self,
@@ -156,6 +147,10 @@ class ActionPipeline:
             )
         assert proposed.proposal is not None and proposed.verification is not None
         proposal = proposed.proposal
+        acting_evidence_refs = evidence_refs_of(proposed.verification)
+        supporting_evidence = tuple(
+            item for item in evidence_items if item.to_ref() in acting_evidence_refs
+        )
         proposed_fence = _advance(active_run, RunStatus.PROPOSED)
 
         authorization = self._engine.authorize(
@@ -201,7 +196,7 @@ class ActionPipeline:
             proposal=proposal,
             authorization=authorization,
             command=command,
-            evidence=evidence_items,
+            evidence=supporting_evidence,
             approval=approval,
             approver_principal=approver_principal,
         )
@@ -219,20 +214,6 @@ class ActionPipeline:
             )
         assert commit.committed_fence is not None
 
-        entry = self._outbox.enqueue(
-            command,
-            run_id=context.run_id,
-            available_at=now,
-            created_at=now,
-        )
-        status = getattr(entry, "status", None)
-        if status is not None and status not in {
-            OutboxEntryStatus.PENDING,
-            OutboxEntryStatus.LEASED,
-            OutboxEntryStatus.COMPLETED,
-            OutboxEntryStatus.DEAD_LETTER,
-        }:
-            raise ActionPipelineError("outbox returned an unknown dispatch status")
         return ActionPipelineOutcome(
             disposition=ActionPipelineDisposition.ENQUEUED,
             reason_code=commit.reason_code,

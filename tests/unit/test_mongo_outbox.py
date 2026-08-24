@@ -1,28 +1,37 @@
 from __future__ import annotations
 
 import unittest
-from datetime import timedelta
+from contextlib import AbstractContextManager
+from datetime import datetime, timedelta
+from typing import Self
 
 from intent_platform.application.outbox import (
     ActionOutboxWorker,
     OutboxEntryStatus,
+    OutboxRetryableError,
     OutboxTickDisposition,
 )
+from intent_platform.domain.base import ArtifactMeta
 from intent_platform.domain.enums import ReceiptStatus
 from intent_platform.domain.execution import ActionCommand, ExecutionReceipt
 from intent_platform.storage.errors import RepositoryContractError
 from intent_platform.storage.mongo_outbox import MongoActionOutboxRepository
-from intent_platform.storage.outbox_codec import receipt_document_payload
-from intent_platform.storage.outbox_models import (
-    ExecutionReceiptRecord,
-    MalformedOutboxStorage,
-    OutboxIdempotencyConflict,
-    OutboxLeaseConflict,
+from intent_platform.storage.outbox_codec import (
+    outbox_document_payload,
+    receipt_document_payload,
 )
+from intent_platform.storage.outbox_models import (
+    ActionOutboxEntry,
+    ExecutionReceiptRecord,
+    OutboxLeaseConflict,
+    OutboxReceiptConflict,
+)
+from intent_platform.storage.run_codec import run_document_payload, run_record_from_document
+from intent_platform.storage.run_models import RunRecord
 
 from tests.unit.factories import NOW
-from tests.unit.test_invariants import chain, receipt_for
-from tests.unit.test_mongo_ingress import _UNIQUE_KEYS, _FakeDatabase
+from tests.unit.test_mongo_ingress import _UNIQUE_KEYS, _FakeClient, _FakeDatabase
+from tests.unit.test_mongo_runs import _prepared_action
 
 # The durable outbox reuses the shared fake Mongo harness; these are the unique
 # indexes the real deployment declares in infra/mongo/index-manifest.json.
@@ -34,8 +43,12 @@ _UNIQUE_KEYS["execution_receipts"] = (
     ("tenant_id", "receipt_id"),
     ("tenant_id", "idempotency_key"),
 )
+_UNIQUE_KEYS["runs"] = (
+    ("tenant_id", "run_id"),
+    ("tenant_id", "turn_id"),
+)
 
-COMMAND = chain().command
+_, CONTEXT, FENCE, COMMAND, REPLY_PLAN = _prepared_action()
 LEASE = timedelta(seconds=30)
 
 
@@ -44,8 +57,10 @@ def _repository(
     *,
     tenant_id: str = "tenant-a",
 ) -> MongoActionOutboxRepository:
+    selected = database if database is not None else _FakeDatabase()
     return MongoActionOutboxRepository(
-        database if database is not None else _FakeDatabase(),  # type: ignore[arg-type]
+        selected,  # type: ignore[arg-type]
+        _FakeClient(selected),  # type: ignore[arg-type]
         tenant_id=tenant_id,
     )
 
@@ -54,14 +69,74 @@ def _enqueued(
     database: _FakeDatabase,
     *,
     command: ActionCommand = COMMAND,
+    available_at: datetime = NOW,
 ) -> MongoActionOutboxRepository:
-    repository = _repository(database)
-    repository.enqueue(command, run_id="run-1", available_at=NOW, created_at=NOW)
+    repository = MongoActionOutboxRepository(  # type: ignore[arg-type]
+        database,
+        _FakeClient(database),
+        tenant_id="tenant-a",
+    )
+    run = RunRecord(
+        tenant_id=CONTEXT.tenant_id,
+        run_id=CONTEXT.run_id,
+        conversation_id=CONTEXT.conversation_id,
+        turn_id=CONTEXT.turn_id,
+        context=CONTEXT,
+        fence=FENCE,
+        reason_code="commit_fence_intact",
+        command=command,
+        reply_plan=REPLY_PLAN,
+        created_at=NOW,
+    )
+    run_document = run_document_payload(run)
+    run_document["_id"] = {"tenant_id": run.tenant_id, "run_id": run.run_id}
+    database["runs"].insert_one(run_document)
+    command_document = outbox_document_payload(
+        ActionOutboxEntry(
+            tenant_id="tenant-a",
+            run_id="run-1",
+            command_id=command.command_id,
+            idempotency_key=command.idempotency_key,
+            command=command,
+            available_at=available_at,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+    )
+    command_document["_id"] = "command-row-1"
+    database["action_commands"].insert_one(command_document)
     return repository
 
 
 def _receipt(status: ReceiptStatus = ReceiptStatus.COMPLETED) -> ExecutionReceipt:
-    return receipt_for(COMMAND, status=status, after_revision=8)
+    binding = next(
+        item
+        for item in CONTEXT.dependency_lock.action_bindings
+        if item.binding_ref == COMMAND.action_binding_ref
+    )
+    completed = status == ReceiptStatus.COMPLETED
+    return ExecutionReceipt(
+        meta=ArtifactMeta(
+            artifact_id="receipt-1",
+            tenant_id=COMMAND.meta.tenant_id,
+            run_id=COMMAND.meta.run_id,
+            created_at=NOW,
+        ),
+        receipt_id="receipt-1",
+        command_ref=COMMAND.to_ref(),
+        executor_ref=binding.executor_ref,
+        action_binding_ref=COMMAND.action_binding_ref,
+        idempotency_key=COMMAND.idempotency_key,
+        status=status,
+        before_subject_revision=COMMAND.revision_fence.expected_subject_revision,
+        after_subject_revision=COMMAND.revision_fence.expected_subject_revision,
+        before_conversation_revision=(COMMAND.revision_fence.expected_conversation_revision),
+        after_conversation_revision=(
+            COMMAND.revision_fence.expected_conversation_revision + int(completed)
+        ),
+        result_code="result",
+        reconciliation_required=status == ReceiptStatus.AMBIGUOUS,
+    )
 
 
 class _Executor:
@@ -74,58 +149,184 @@ class _Executor:
         return self._receipt
 
 
-class MongoOutboxEnqueueTests(unittest.TestCase):
-    def test_a_command_is_enqueued_pending_and_due(self) -> None:
-        database = _FakeDatabase()
+class _LabelledMongoError(RuntimeError):
+    def __init__(self, *, label: str | None = None, code: int | None = None) -> None:
+        self._label = label
+        self.code = code
+        super().__init__(label or f"mongo error {code}")
 
-        entry = _repository(database).enqueue(
-            COMMAND,
-            run_id="run-1",
-            available_at=NOW,
-            created_at=NOW,
-        )
+    def has_error_label(self, label: str) -> bool:
+        return label == self._label
 
-        self.assertEqual(OutboxEntryStatus.PENDING, entry.status)
-        self.assertEqual(COMMAND.command_id, entry.command_id)
-        self.assertEqual(COMMAND.idempotency_key, entry.idempotency_key)
-        self.assertEqual(0, entry.attempt_count)
-        self.assertEqual(1, len(database["action_commands"].documents))
 
-    def test_a_replayed_enqueue_returns_the_durable_original(self) -> None:
-        database = _FakeDatabase()
-        repository = _enqueued(database)
+class _FailingTransaction(AbstractContextManager[object]):
+    def __init__(self, error: Exception) -> None:
+        self._error = error
 
-        replay = repository.enqueue(
-            COMMAND,
-            run_id="run-1",
-            available_at=NOW + timedelta(seconds=10),
-            created_at=NOW + timedelta(seconds=10),
-        )
+    def __enter__(self) -> object:
+        raise self._error
 
-        self.assertEqual(NOW, replay.available_at)
-        self.assertEqual(1, len(database["action_commands"].documents))
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: object | None,
+    ) -> None:
+        del exc_type, exc_value, traceback
 
-    def test_a_different_command_on_the_same_key_is_a_conflict(self) -> None:
-        database = _FakeDatabase()
-        repository = _enqueued(database)
-        forged = COMMAND.model_copy(update={"deadline_at": NOW + timedelta(seconds=1)})
 
-        with self.assertRaises(OutboxIdempotencyConflict):
-            repository.enqueue(
-                forged,
-                run_id="run-1",
-                available_at=NOW,
-                created_at=NOW,
+class _FailingSession(AbstractContextManager["_FailingSession"]):
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: object | None,
+    ) -> None:
+        del exc_type, exc_value, traceback
+
+    def start_transaction(self) -> _FailingTransaction:
+        return _FailingTransaction(self._error)
+
+
+class _FailingClient:
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    def start_session(self) -> _FailingSession:
+        return _FailingSession(self._error)
+
+
+class MongoOutboxTransactionBoundaryTests(unittest.TestCase):
+    def test_transaction_capable_client_is_mandatory(self) -> None:
+        with self.assertRaises(TypeError):
+            MongoActionOutboxRepository(  # type: ignore[arg-type]
+                _FakeDatabase(),
+                None,
+                tenant_id="tenant-a",
             )
 
-    def test_enqueue_requires_a_strict_command(self) -> None:
-        with self.assertRaises(RepositoryContractError):
-            _repository().enqueue(
-                COMMAND.model_dump(),  # type: ignore[arg-type]
-                run_id="run-1",
-                available_at=NOW,
-                created_at=NOW,
+    def test_driver_transaction_labels_and_write_conflict_are_retryable(self) -> None:
+        failures = (
+            _LabelledMongoError(label="TransientTransactionError"),
+            _LabelledMongoError(label="UnknownTransactionCommitResult"),
+            _LabelledMongoError(code=112),
+            _LabelledMongoError(code=251),
+        )
+        for failure in failures:
+            with self.subTest(failure=str(failure)):
+                repository = MongoActionOutboxRepository(  # type: ignore[arg-type]
+                    _FakeDatabase(),
+                    _FailingClient(failure),
+                    tenant_id="tenant-a",
+                )
+                with self.assertRaises(OutboxRetryableError):
+                    repository.claim_due_command(
+                        worker_id="worker-1",
+                        now=NOW,
+                        lease_until=NOW + LEASE,
+                    )
+
+    def test_retryable_receipt_lookup_error_does_not_escape_raw(self) -> None:
+        database = _FakeDatabase()
+        repository = _repository(database)
+
+        def fail_lookup(*args: object, **kwargs: object) -> object:
+            del args, kwargs
+            raise _LabelledMongoError(label="TransientTransactionError")
+
+        database["execution_receipts"].find_one = fail_lookup  # type: ignore[method-assign]
+
+        with self.assertRaises(OutboxRetryableError):
+            repository.find_receipt(idempotency_key="receipt-key")
+
+    def test_retryable_release_error_does_not_escape_raw(self) -> None:
+        database = _FakeDatabase()
+        repository = _enqueued(database)
+        repository.claim_due_command(
+            worker_id="worker-1",
+            now=NOW,
+            lease_until=NOW + LEASE,
+        )
+
+        def fail_release(*args: object, **kwargs: object) -> object:
+            del args, kwargs
+            raise _LabelledMongoError(code=112)
+
+        database["action_commands"].find_one_and_update = fail_release  # type: ignore[method-assign]
+
+        with self.assertRaises(OutboxRetryableError):
+            repository.release_for_retry(
+                command_id=COMMAND.command_id,
+                worker_id="worker-1",
+                now=NOW,
+                available_at=NOW + timedelta(seconds=1),
+                reason_code="executor_failed",
             )
+
+
+class MongoOutboxLegacyQuarantineTests(unittest.TestCase):
+    def test_v1_action_run_is_readable_but_its_command_is_quarantined(self) -> None:
+        database = _FakeDatabase()
+        repository = _enqueued(database)
+        legacy_document = database["runs"].documents[0]
+        legacy_document["schema_version"] = "1.0"
+        legacy_document.pop("command")
+        legacy_document.pop("reply_plan")
+
+        legacy = run_record_from_document(legacy_document)
+        self.assertEqual("1.0", legacy.schema_version)
+        self.assertIsNotNone(legacy.fence.action_commit)
+        self.assertIsNone(legacy.command)
+        with self.assertRaises(TypeError):
+            run_document_payload(legacy)
+
+        self.assertIsNone(
+            repository.claim_due_command(
+                worker_id="worker-1",
+                now=NOW,
+                lease_until=NOW + LEASE,
+            )
+        )
+        command_document = database["action_commands"].documents[0]
+        self.assertEqual(OutboxEntryStatus.DEAD_LETTER.value, command_document["status"])
+        self.assertEqual(
+            "legacy_command_requires_reconciliation",
+            command_document["last_reason_code"],
+        )
+        self.assertEqual("command_ready", legacy_document["fence"]["status"])
+        self.assertIsNone(
+            repository.claim_due_command(
+                worker_id="worker-2",
+                now=NOW + timedelta(seconds=1),
+                lease_until=NOW + LEASE,
+            )
+        )
+
+    def test_orphan_command_without_run_is_terminally_quarantined(self) -> None:
+        database = _FakeDatabase()
+        repository = _enqueued(database)
+        database["runs"].documents.clear()
+
+        self.assertIsNone(
+            repository.claim_due_command(
+                worker_id="worker-1",
+                now=NOW,
+                lease_until=NOW + LEASE,
+            )
+        )
+
+        command_document = database["action_commands"].documents[0]
+        self.assertEqual(OutboxEntryStatus.DEAD_LETTER.value, command_document["status"])
+        self.assertEqual(
+            "legacy_command_requires_reconciliation",
+            command_document["last_reason_code"],
+        )
 
 
 class MongoOutboxLeaseTests(unittest.TestCase):
@@ -152,12 +353,9 @@ class MongoOutboxLeaseTests(unittest.TestCase):
 
     def test_a_command_that_is_not_yet_due_is_not_claimed(self) -> None:
         database = _FakeDatabase()
-        repository = _repository(database)
-        repository.enqueue(
-            COMMAND,
-            run_id="run-1",
+        repository = _enqueued(
+            database,
             available_at=NOW + timedelta(seconds=5),
-            created_at=NOW,
         )
 
         self.assertIsNone(
@@ -285,6 +483,40 @@ class MongoOutboxCompletionTests(unittest.TestCase):
         self.assertEqual(OutboxEntryStatus.COMPLETED, entry.status)
         self.assertEqual(1, len(database["execution_receipts"].documents))
 
+    def test_a_rebound_receipt_key_fails_closed(self) -> None:
+        database = _FakeDatabase()
+        repository = _enqueued(database)
+        repository.claim_due_command(
+            worker_id="worker-1",
+            now=NOW,
+            lease_until=NOW + LEASE,
+        )
+        original = _receipt()
+        database["execution_receipts"].insert_one(
+            receipt_document_payload(
+                ExecutionReceiptRecord(
+                    tenant_id="tenant-a",
+                    run_id="run-1",
+                    command_id=COMMAND.command_id,
+                    receipt_id=original.receipt_id,
+                    idempotency_key=COMMAND.idempotency_key,
+                    receipt=original,
+                    created_at=NOW,
+                )
+            )
+        )
+        drifted = original.model_copy(update={"result_code": "different_outcome"})
+
+        with self.assertRaises(OutboxReceiptConflict):
+            repository.complete_with_receipt(
+                command_id=COMMAND.command_id,
+                worker_id="worker-1",
+                receipt=drifted,
+                completed_at=NOW,
+            )
+
+        self.assertEqual(1, len(database["execution_receipts"].documents))
+
     def test_an_unknown_idempotency_key_has_no_receipt(self) -> None:
         self.assertIsNone(_repository().find_receipt(idempotency_key="nothing-here"))
 
@@ -295,11 +527,8 @@ class MongoOutboxCompletionTests(unittest.TestCase):
             now=NOW,
             lease_until=NOW + LEASE,
         )
-        foreign = receipt_for(
-            COMMAND,
-            status=ReceiptStatus.COMPLETED,
-            after_revision=8,
-            tenant_id="tenant-b",
+        foreign = _receipt().model_copy(
+            update={"meta": _receipt().meta.model_copy(update={"tenant_id": "tenant-b"})}
         )
 
         with self.assertRaises(RepositoryContractError):
@@ -365,22 +594,49 @@ class MongoOutboxScopeTests(unittest.TestCase):
 
     def test_malformed_storage_fails_closed(self) -> None:
         database = _FakeDatabase()
-        _enqueued(database)
+        repository = _enqueued(database)
         database["action_commands"].documents[0]["idempotency_key"] = "drifted"
 
-        with self.assertRaises(MalformedOutboxStorage):
-            database and _repository(database).claim_due_command(
+        self.assertIsNone(
+            repository.claim_due_command(
                 worker_id="worker-1",
                 now=NOW,
                 lease_until=NOW + LEASE,
             )
+        )
+        command_document = database["action_commands"].documents[0]
+        self.assertEqual(OutboxEntryStatus.DEAD_LETTER.value, command_document["status"])
+        self.assertEqual(
+            "malformed_command_requires_reconciliation",
+            command_document["last_reason_code"],
+        )
+
+    def test_malformed_command_id_is_quarantined_by_exact_mongo_identity(self) -> None:
+        database = _FakeDatabase()
+        repository = _enqueued(database)
+        database["action_commands"].documents[0]["command_id"] = {"unsafe": True}
+
+        self.assertIsNone(
+            repository.claim_due_command(
+                worker_id="worker-1",
+                now=NOW,
+                lease_until=NOW + LEASE,
+            )
+        )
+
+        command_document = database["action_commands"].documents[0]
+        self.assertEqual(OutboxEntryStatus.DEAD_LETTER.value, command_document["status"])
+        self.assertEqual(
+            "malformed_command_requires_reconciliation",
+            command_document["last_reason_code"],
+        )
 
 
 class MongoOutboxWorkerTests(unittest.TestCase):
     def test_the_worker_drives_a_command_through_the_durable_outbox(self) -> None:
         database = _FakeDatabase()
         repository = _enqueued(database)
-        executor = _Executor(_receipt())
+        executor = _Executor(_receipt(ReceiptStatus.FAILED))
         worker = ActionOutboxWorker(
             repository,
             executor,
@@ -401,28 +657,49 @@ class MongoOutboxWorkerTests(unittest.TestCase):
     def test_a_redelivered_command_replays_its_receipt(self) -> None:
         database = _FakeDatabase()
         repository = _enqueued(database)
-        executor = _Executor(_receipt())
+        replayed_receipt = _receipt(ReceiptStatus.FAILED)
+        executor = _Executor(replayed_receipt)
         worker = ActionOutboxWorker(
             repository,
             executor,
             worker_id="worker-1",
             lease_duration=LEASE,
         )
-        worker.process_once(NOW)
-
-        # Simulate a lost completion write: the receipt is durable, the entry is not.
+        claimed = repository.claim_due_command(
+            worker_id="crashed-worker",
+            now=NOW,
+            lease_until=NOW + LEASE,
+        )
+        assert claimed is not None
+        database["execution_receipts"].insert_one(
+            receipt_document_payload(
+                ExecutionReceiptRecord(
+                    tenant_id="tenant-a",
+                    run_id=COMMAND.meta.run_id,
+                    command_id=COMMAND.command_id,
+                    receipt_id=replayed_receipt.receipt_id,
+                    idempotency_key=COMMAND.idempotency_key,
+                    receipt=replayed_receipt,
+                    created_at=NOW,
+                )
+            )
+        )
+        # Simulate recovery after the mutation provenance became durable but
+        # before the receipt/run/queue completion transaction began.
         database["action_commands"].documents[0].update(
             {
                 "status": OutboxEntryStatus.PENDING.value,
                 "receipt_id": None,
                 "available_at": NOW,
+                "lease_owner": None,
+                "lease_until": None,
             }
         )
 
         outcome = worker.process_once(NOW + timedelta(seconds=1))
 
         self.assertEqual(OutboxTickDisposition.RECEIPT_REPLAYED, outcome.disposition)
-        self.assertEqual(1, executor.calls)
+        self.assertEqual(0, executor.calls)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ from typing import Annotated
 
 from pydantic import Field, model_validator
 
+from intent_platform.application.reply_delivery import PreparedDeliveryRun
 from intent_platform.application.run_audit import RunAudit
 from intent_platform.application.run_launch_worker import RunLaunchRetryableError
 from intent_platform.domain.assembly import ActiveRunFence
@@ -15,6 +16,9 @@ from intent_platform.domain.base import (
     UtcDateTime,
 )
 from intent_platform.domain.context import RunContext, TurnSnapshot
+from intent_platform.domain.delivery import ReplyPlan
+from intent_platform.domain.enums import ActionName, ReceiptStatus, RunStatus
+from intent_platform.domain.execution import ActionCommand, ExecutionReceipt
 
 
 class SealedTurnRecord(ContractModel):
@@ -69,7 +73,7 @@ class RunRecord(ContractModel):
     today would decide.
     """
 
-    schema_version: SchemaVersion = "1.0"
+    schema_version: SchemaVersion = "2.0"
     tenant_id: OpaqueId
     run_id: OpaqueId
     conversation_id: OpaqueId
@@ -77,11 +81,17 @@ class RunRecord(ContractModel):
     context: RunContext
     fence: ActiveRunFence
     reason_code: ReasonCode
+    command: ActionCommand | None = None
+    reply_plan: ReplyPlan | None = None
+    prepared_delivery: PreparedDeliveryRun | None = None
+    receipt: ExecutionReceipt | None = None
     audit: RunAudit | None = None
     created_at: UtcDateTime
 
     @model_validator(mode="after")
     def validate_record(self) -> RunRecord:
+        if self.schema_version not in {"1.0", "2.0"}:
+            raise ValueError("run record schema version is unsupported")
         if (
             self.context.tenant_id != self.tenant_id
             or self.context.run_id != self.run_id
@@ -96,7 +106,152 @@ class RunRecord(ContractModel):
             or self.fence.turn_id != self.turn_id
         ):
             raise ValueError("run record scope must match its run fence")
+        self._validate_launch_bundle()
+        self._validate_receipt_outcome()
         return self
+
+    def _validate_launch_bundle(self) -> None:
+        command = self.command
+        plan = self.reply_plan
+        delivery = self.prepared_delivery
+        commit = self.fence.action_commit
+        if (command is None) != (plan is None):
+            raise ValueError("action command and reply plan must be persisted together")
+        if command is None:
+            if delivery is not None:
+                raise ValueError("a delivery bundle requires its StoreReply command")
+            if self.schema_version == "1.0":
+                # Version 1 persisted ActionCommitBoundary without the command
+                # and reply plan.  It is intentionally decodable for inspection
+                # and queue quarantine, but all newly written records are v2.
+                return
+            if commit is not None:
+                raise ValueError("an action commit requires its business launch bundle")
+            return
+        assert plan is not None
+        if commit is None or commit.command_id != command.command_id:
+            raise ValueError("business command must match the run action commit")
+        if (
+            command.meta.tenant_id != self.tenant_id
+            or command.meta.run_id != self.run_id
+            or command.revision_fence.tenant_id != self.tenant_id
+            or command.revision_fence.conversation_id != self.conversation_id
+            or command.revision_fence.subject_id != self.context.subject_id
+            or command.revision_fence.expected_conversation_revision
+            != self.context.conversation_revision
+            or command.revision_fence.expected_subject_revision != self.context.subject_revision
+        ):
+            raise ValueError("action command is outside the exact run scope")
+        if command.meta.created_at != commit.committed_at:
+            raise ValueError("action command must be fixed at commit time")
+
+        if command.action == ActionName.STORE_REPLY:
+            if delivery is None:
+                raise ValueError("StoreReply requires its receipt-backed delivery bundle")
+            if (
+                delivery.child_context != self.context
+                or delivery.child_fence.action_commit != commit
+                or delivery.command != command
+                or delivery.reply_plan != plan
+                or delivery.child_context.tenant_id != self.tenant_id
+                or delivery.child_context.run_id != self.run_id
+            ):
+                raise ValueError("StoreReply record contradicts its prepared delivery")
+            return
+
+        if delivery is not None:
+            raise ValueError("a business parent cannot carry a delivery child bundle")
+        if command.action not in {
+            ActionName.REQUEST_BONUS,
+            ActionName.MARK_OPERATOR_REQUIRED,
+        }:
+            raise ValueError("unsupported business command in run record")
+        if (
+            plan.meta.tenant_id != self.tenant_id
+            or plan.meta.run_id != self.run_id
+            or plan.conversation_id != self.conversation_id
+            or plan.source_response_ref.tenant_id != self.tenant_id
+            or plan.source_response_ref.run_id != self.run_id
+        ):
+            raise ValueError("reply plan is outside the exact parent run scope")
+        if plan.meta.created_at != commit.committed_at:
+            raise ValueError("business reply plan must be fixed at commit time")
+
+    def _validate_receipt_outcome(self) -> None:
+        command = self.command
+        receipt = self.receipt
+        if receipt is None:
+            if command is not None and self.fence.status not in {
+                RunStatus.COMMAND_READY,
+                RunStatus.EXECUTING,
+                RunStatus.DEAD_LETTERED,
+            }:
+                raise ValueError("an unsettled action run has an invalid fence status")
+            return
+        if command is None:
+            raise ValueError("a receipt cannot exist without its action command")
+        if (
+            receipt.meta.tenant_id != self.tenant_id
+            or receipt.meta.run_id != self.run_id
+            or receipt.receipt_id != receipt.meta.artifact_id
+            or receipt.command_ref != command.to_ref()
+            or receipt.idempotency_key != command.idempotency_key
+            or receipt.action_binding_ref != command.action_binding_ref
+        ):
+            raise ValueError("receipt contradicts its exact action command")
+        binding = tuple(
+            item
+            for item in self.context.dependency_lock.action_bindings
+            if item.binding_ref == command.action_binding_ref
+        )
+        if len(binding) != 1 or receipt.executor_ref != binding[0].executor_ref:
+            raise ValueError("receipt executor differs from the pinned action binding")
+        commit = self.fence.action_commit
+        if (
+            commit is None
+            or receipt.meta.created_at < commit.committed_at
+            or receipt.meta.created_at > command.deadline_at
+        ):
+            raise ValueError("receipt time is outside the committed command window")
+        command_fence = command.revision_fence
+        if receipt.before_subject_revision != command_fence.expected_subject_revision:
+            raise ValueError("receipt starts from another subject revision")
+        if command.action == ActionName.STORE_REPLY:
+            if receipt.before_conversation_revision < command_fence.expected_conversation_revision:
+                raise ValueError("reply receipt precedes its minimum conversation fence")
+        elif receipt.before_conversation_revision != command_fence.expected_conversation_revision:
+            raise ValueError("business receipt starts from another conversation revision")
+        if receipt.status == ReceiptStatus.COMPLETED:
+            subject_delta = int(command.action == ActionName.REQUEST_BONUS)
+            conversation_delta = int(
+                command.action in {ActionName.MARK_OPERATOR_REQUIRED, ActionName.STORE_REPLY}
+            )
+            if (
+                receipt.after_subject_revision != receipt.before_subject_revision + subject_delta
+                or receipt.after_conversation_revision
+                != receipt.before_conversation_revision + conversation_delta
+            ):
+                raise ValueError("completed receipt has invalid action revisions")
+        elif receipt.status in {
+            ReceiptStatus.FAILED,
+            ReceiptStatus.REJECTED_STALE,
+            ReceiptStatus.CANCELLED,
+        } and (
+            receipt.after_subject_revision != receipt.before_subject_revision
+            or receipt.after_conversation_revision != receipt.before_conversation_revision
+        ):
+            raise ValueError("known no-effect receipt cannot attest a mutation")
+        if receipt.reconciliation_required != (receipt.status == ReceiptStatus.AMBIGUOUS):
+            raise ValueError("receipt reconciliation flag contradicts its status")
+        expected_status = {
+            ReceiptStatus.COMPLETED: RunStatus.COMPLETED,
+            ReceiptStatus.AMBIGUOUS: RunStatus.RECONCILING,
+            ReceiptStatus.FAILED: RunStatus.FAILED,
+            ReceiptStatus.REJECTED_STALE: RunStatus.FAILED,
+            ReceiptStatus.CANCELLED: RunStatus.CANCELLED,
+        }[receipt.status]
+        if self.fence.status != expected_status:
+            raise ValueError("receipt status and durable run status disagree")
 
 
 class RunPersistenceError(RuntimeError):
@@ -107,9 +262,7 @@ class SealedTurnLeaseConflict(RunPersistenceError, RunLaunchRetryableError):
     def __init__(self, tenant_id: str, turn_id: str) -> None:
         self.tenant_id = tenant_id
         self.turn_id = turn_id
-        super().__init__(
-            f"sealed turn {turn_id!r} is not leased by this worker in {tenant_id!r}"
-        )
+        super().__init__(f"sealed turn {turn_id!r} is not leased by this worker in {tenant_id!r}")
 
 
 class MalformedRunStorage(RunPersistenceError):

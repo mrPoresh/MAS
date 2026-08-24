@@ -23,6 +23,7 @@ from intent_platform.storage.business_codec import (
 from intent_platform.storage.business_models import (
     BusinessMessageRecord,
     ConversationRecord,
+    DeliveryProvenance,
     DocumentRecord,
     DocumentStatusCategory,
     MessageDirection,
@@ -491,6 +492,75 @@ class ConversationContractTests(unittest.TestCase):
                 language="en",
                 created_at=NOW,
             )
+
+    def test_delivery_provenance_round_trips_only_on_outbound_messages(self) -> None:
+        provenance = DeliveryProvenance(
+            idempotency_key="delivery-key-1",
+            content_fingerprint="a" * 64,
+            minimum_conversation_revision=3,
+            before_conversation_revision=5,
+            after_conversation_revision=6,
+        )
+        message = BusinessMessageRecord(
+            tenant_id="tenant-a",
+            message_id="message-reply-1",
+            conversation_id="conversation-1",
+            user_id="user-1",
+            sequence=6,
+            direction=MessageDirection.OUTBOUND,
+            text="Delivered after its completed receipt.",
+            language="en",
+            delivery_provenance=provenance,
+            created_at=NOW,
+        )
+
+        self.assertEqual(
+            message,
+            message_from_document(business_document_payload(message)),
+        )
+        with self.assertRaises(ValidationError):
+            BusinessMessageRecord.model_validate(
+                {
+                    **message.model_dump(mode="python"),
+                    "direction": MessageDirection.INBOUND,
+                    "source_event_id": "source-event-1",
+                }
+            )
+
+    def test_delivery_provenance_rejects_drifted_revision_or_extra_fields(self) -> None:
+        with self.assertRaises(ValidationError):
+            DeliveryProvenance(
+                idempotency_key="delivery-key-1",
+                content_fingerprint="a" * 64,
+                minimum_conversation_revision=5,
+                before_conversation_revision=4,
+                after_conversation_revision=5,
+            )
+
+        message = BusinessMessageRecord(
+            tenant_id="tenant-a",
+            message_id="message-reply-1",
+            conversation_id="conversation-1",
+            user_id="user-1",
+            sequence=2,
+            direction=MessageDirection.OUTBOUND,
+            text="Reply",
+            language="en",
+            delivery_provenance=DeliveryProvenance(
+                idempotency_key="delivery-key-1",
+                content_fingerprint="a" * 64,
+                minimum_conversation_revision=1,
+                before_conversation_revision=1,
+                after_conversation_revision=2,
+            ),
+            created_at=NOW,
+        )
+        payload = business_document_payload(message)
+        stored = payload["delivery_provenance"]
+        assert isinstance(stored, dict)
+        stored["provider_private"] = True
+        with self.assertRaises(ValidationError):
+            message_from_document(payload)
 
     def test_operator_marker_and_timestamp_must_move_together(self) -> None:
         with self.assertRaises(ValidationError):

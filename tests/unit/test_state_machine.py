@@ -32,6 +32,9 @@ class RunStateMachineTests(unittest.TestCase):
         with self.assertRaises(InvalidRunTransition):
             assert_run_transition(RunStatus.SUPERSEDED, RunStatus.RETRIEVING)
 
+    def test_executor_cancellation_can_settle_an_executing_run(self) -> None:
+        assert_run_transition(RunStatus.EXECUTING, RunStatus.CANCELLED)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -30,6 +30,7 @@ class MongoInfrastructureTests(unittest.TestCase):
             "runs",
             "run_budgets",
             "action_commands",
+            "action_mutations",
             "execution_receipts",
             "idempotency_records",
         }
@@ -82,6 +83,9 @@ class MongoInfrastructureTests(unittest.TestCase):
         receipts = {
             spec["options"]["name"]: spec for spec in self.manifest["execution_receipts"]
         }
+        mutations = {
+            spec["options"]["name"]: spec for spec in self.manifest["action_mutations"]
+        }
         # A stable command id plus a unique idempotency key is what makes
         # redelivery safe rather than duplicating a mutation.
         self.assertTrue(commands["uq_commands_tenant_command_id"]["options"]["unique"])
@@ -91,6 +95,9 @@ class MongoInfrastructureTests(unittest.TestCase):
             commands["ix_commands_tenant_dispatch_lease"]["key"],
         )
         self.assertTrue(receipts["uq_receipts_tenant_idempotency"]["options"]["unique"])
+        self.assertTrue(
+            mutations["uq_action_mutations_tenant_idempotency"]["options"]["unique"]
+        )
         self.assertEqual(
             {"tenant_id": 1, "idempotency_key": 1},
             receipts["uq_receipts_tenant_idempotency"]["key"],

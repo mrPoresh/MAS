@@ -11,12 +11,15 @@ from intent_platform.application.action_commit import (
 )
 from intent_platform.application.action_executors import (
     BONUS_REQUEST_ROLE,
+    ConversationMutation,
     InMemorySubjectRoles,
     RequestBonusExecutor,
+    StoreReplyExecutor,
     decide_success_reply,
 )
 from intent_platform.application.outbox import (
     ActionOutboxWorker,
+    OutboxExecutionError,
     OutboxTickDisposition,
 )
 from intent_platform.application.reconciliation import (
@@ -26,16 +29,32 @@ from intent_platform.application.reconciliation import (
     ReconciliationError,
     ReconciliationOutcome,
 )
+from intent_platform.application.reply_delivery import build_reply_plan
 from intent_platform.domain.assembly import ActiveRunFence
 from intent_platform.domain.context import RunContext
-from intent_platform.domain.enums import ReceiptStatus, RunStatus
+from intent_platform.domain.enums import ActionName, ReceiptStatus, RunStatus
 from intent_platform.domain.execution import ActionCommand, ExecutionReceipt
+from intent_platform.storage.outbox_codec import outbox_document_payload
+from intent_platform.storage.outbox_models import ActionOutboxEntry
+from intent_platform.storage.run_codec import run_document_payload
+from intent_platform.storage.run_models import RunRecord
 from pydantic import ValidationError
 
-from tests.unit.factories import EXECUTOR, NOW, context
+from tests.unit.factories import NOW, context
+from tests.unit.test_action_pipeline import (
+    _active_run as _pipeline_active_run,
+)
+from tests.unit.test_action_pipeline import (
+    _bonus_case,
+    _pipeline,
+)
+from tests.unit.test_action_pipeline import (
+    _context as _acting_context,
+)
 from tests.unit.test_invariants import Chain, chain
 from tests.unit.test_mongo_ingress import _UNIQUE_KEYS, _FakeDatabase
 from tests.unit.test_mongo_outbox import _repository
+from tests.unit.test_mongo_runs import _business_response
 
 _UNIQUE_KEYS.setdefault(
     "action_commands",
@@ -125,6 +144,69 @@ class _TimeoutAfterMutationExecutor:
         )
 
 
+class _RetryableAfterMutationExecutor:
+    """Lose the first completed result so the exact mutation must be replayed."""
+
+    def __init__(self, inner: RequestBonusExecutor) -> None:
+        self._inner = inner
+        self.calls = 0
+
+    def execute(self, command: ActionCommand, *, now: datetime) -> ExecutionReceipt:
+        self.calls += 1
+        receipt = self._inner.execute(command, now=now)
+        if self.calls == 1:
+            raise OutboxExecutionError("worker lost the completed executor response")
+        return receipt
+
+
+class _Replies:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def store_reply(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+        idempotency_key: str,
+        language: str,
+        text: str,
+        expected_revision: int,
+        command_fingerprint: str,
+        deadline_at: datetime,
+        now: datetime,
+    ) -> ConversationMutation:
+        del idempotency_key, language, text, command_fingerprint, deadline_at
+        self.calls += 1
+        return ConversationMutation(
+            tenant_id=tenant_id,
+            conversation_id=conversation_id,
+            applied=True,
+            before_revision=expected_revision,
+            after_revision=expected_revision + 1,
+            message_id=f"reply-{self.calls}",
+            sequence=self.calls,
+            committed_at=now,
+        )
+
+
+class _RoutingExecutor:
+    def __init__(
+        self,
+        bonus: RequestBonusExecutor,
+        reply: StoreReplyExecutor,
+    ) -> None:
+        self._bonus = bonus
+        self._reply = reply
+
+    def execute(self, command: ActionCommand, *, now: datetime) -> ExecutionReceipt:
+        if command.action == ActionName.REQUEST_BONUS:
+            return self._bonus.execute(command, now=now)
+        if command.action == ActionName.STORE_REPLY:
+            return self._reply.execute(command, now=now)
+        raise AssertionError(f"unexpected race-test action: {command.action.value}")
+
+
 class _Probe:
     def __init__(self, roles: InMemorySubjectRoles) -> None:
         self._roles = roles
@@ -150,6 +232,27 @@ class _Harness:
         self.item = chain()
         self.chain = _chain(self.item)
         self.context = context()
+        self.action_context = _acting_context()
+        verification, evidence = _bonus_case()
+        action_outcome = _pipeline().run(
+            self.action_context,
+            verification,
+            evidence,
+            active_run=_pipeline_active_run(),
+            now=NOW,
+        )
+        assert action_outcome.command is not None
+        self.action_command = action_outcome.command
+        self.action_fence = action_outcome.run_fence
+        self.reply_plan = build_reply_plan(
+            self.action_context,
+            _business_response(
+                self.action_context,
+                action=self.action_command.action,
+            ),
+            self.action_command.action,
+            NOW,
+        )
         self.database = _FakeDatabase()
         self.outbox = _repository(self.database)
         self.roles = InMemorySubjectRoles()
@@ -159,7 +262,28 @@ class _Harness:
             roles=roles,
             revision=7,
         )
-        self.executor = RequestBonusExecutor(roles=self.roles, executor_ref=EXECUTOR)
+        bonus_binding = next(
+            binding
+            for binding in self.action_context.dependency_lock.action_bindings
+            if binding.action == ActionName.REQUEST_BONUS
+        )
+        self.executor = RequestBonusExecutor(
+            roles=self.roles,
+            executor_ref=bonus_binding.executor_ref,
+        )
+        reply_binding = next(
+            binding
+            for binding in self.action_context.dependency_lock.action_bindings
+            if binding.action == ActionName.STORE_REPLY
+        )
+        self.replies = _Replies()
+        self.routing_executor = _RoutingExecutor(
+            self.executor,
+            StoreReplyExecutor(
+                replies=self.replies,
+                executor_ref=reply_binding.executor_ref,
+            ),
+        )
 
     def commit(self, activation: ActivationState, **kwargs: object) -> object:
         gate = ActionCommitGate(activation=_Activation(activation))
@@ -171,17 +295,43 @@ class _Harness:
         )
 
     def enqueue(self) -> None:
-        self.outbox.enqueue(
-            self.item.command,
-            run_id="run-1",
-            available_at=NOW,
-            created_at=NOW,
+        if self.database["action_commands"].documents:
+            return
+        self.database["runs"].insert_one(
+            run_document_payload(
+                RunRecord(
+                    tenant_id=self.action_context.tenant_id,
+                    run_id=self.action_context.run_id,
+                    conversation_id=self.action_context.conversation_id,
+                    turn_id=self.action_context.turn_id,
+                    context=self.action_context,
+                    fence=self.action_fence,
+                    reason_code="commit_fence_intact",
+                    command=self.action_command,
+                    reply_plan=self.reply_plan,
+                    created_at=NOW,
+                )
+            )
+        )
+        self.database["action_commands"].insert_one(
+            outbox_document_payload(
+                ActionOutboxEntry(
+                    tenant_id="tenant-a",
+                    run_id="run-1",
+                    command_id=self.action_command.command_id,
+                    idempotency_key=self.action_command.idempotency_key,
+                    command=self.action_command,
+                    available_at=NOW,
+                    created_at=NOW,
+                    updated_at=NOW,
+                )
+            )
         )
 
     def worker(self, executor: object | None = None) -> ActionOutboxWorker:
         return ActionOutboxWorker(
             self.outbox,
-            executor or self.executor,  # type: ignore[arg-type]
+            executor or self.routing_executor,  # type: ignore[arg-type]
             worker_id="worker-1",
             lease_duration=LEASE,
         )
@@ -197,17 +347,15 @@ class DuplicateDeliveryTests(unittest.TestCase):
     def test_a_redelivered_command_mutates_exactly_once(self) -> None:
         harness = _Harness()
         harness.enqueue()
-        worker = harness.worker()
+        flaky = _RetryableAfterMutationExecutor(harness.executor)
+        worker = harness.worker(flaky)
 
         first = worker.process_once(NOW)
-        # A crash between the durable mutation and its bookkeeping write.
-        harness.database["action_commands"].documents[0].update(
-            {"status": "pending", "receipt_id": None, "available_at": NOW}
-        )
         second = worker.process_once(NOW + timedelta(seconds=1))
 
-        self.assertEqual(OutboxTickDisposition.COMMAND_EXECUTED, first.disposition)
-        self.assertEqual(OutboxTickDisposition.RECEIPT_REPLAYED, second.disposition)
+        self.assertEqual(OutboxTickDisposition.RETRY_SCHEDULED, first.disposition)
+        self.assertEqual(OutboxTickDisposition.COMMAND_EXECUTED, second.disposition)
+        self.assertEqual(2, flaky.calls)
         self.assertEqual(1, harness.bonus_count())
         self.assertEqual(1, len(harness.database["execution_receipts"].documents))
 
@@ -218,11 +366,15 @@ class DuplicateDeliveryTests(unittest.TestCase):
 
         self.assertEqual(1, len(harness.database["action_commands"].documents))
 
-        harness.worker().process_once(NOW)
-        idle = harness.worker().process_once(NOW + timedelta(seconds=1))
+        business = harness.worker().process_once(NOW)
+        delivery = harness.worker().process_once(NOW + timedelta(seconds=1))
+        idle = harness.worker().process_once(NOW + timedelta(seconds=2))
 
+        self.assertEqual(OutboxTickDisposition.COMMAND_EXECUTED, business.disposition)
+        self.assertEqual(OutboxTickDisposition.COMMAND_EXECUTED, delivery.disposition)
         self.assertEqual(OutboxTickDisposition.IDLE, idle.disposition)
         self.assertEqual(1, harness.bonus_count())
+        self.assertEqual(1, harness.replies.calls)
 
     def test_two_workers_racing_one_command_mutate_once(self) -> None:
         harness = _Harness()
@@ -231,14 +383,15 @@ class DuplicateDeliveryTests(unittest.TestCase):
         first = harness.worker().process_once(NOW)
         second = ActionOutboxWorker(
             harness.outbox,
-            harness.executor,
+            harness.routing_executor,
             worker_id="worker-2",
             lease_duration=LEASE,
         ).process_once(NOW)
 
         self.assertEqual(OutboxTickDisposition.COMMAND_EXECUTED, first.disposition)
-        self.assertEqual(OutboxTickDisposition.IDLE, second.disposition)
+        self.assertEqual(OutboxTickDisposition.COMMAND_EXECUTED, second.disposition)
         self.assertEqual(1, harness.bonus_count())
+        self.assertEqual(1, harness.replies.calls)
 
 
 class SupersedeBeforeCommitTests(unittest.TestCase):
@@ -322,12 +475,12 @@ class AmbiguityAndReconciliationTests(unittest.TestCase):
         flaky = _TimeoutAfterMutationExecutor(harness.executor)
         harness.worker(flaky).process_once(NOW)
         receipt = harness.outbox.find_receipt(
-            idempotency_key=harness.item.command.idempotency_key
+            idempotency_key=harness.action_command.idempotency_key
         )
         assert receipt is not None
 
         decision = ActionReconciler(probe=_Probe(harness.roles)).reconcile(
-            harness.item.command,
+            harness.action_command,
             receipt,
             now=NOW + timedelta(seconds=5),
         )

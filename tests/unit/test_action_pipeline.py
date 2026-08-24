@@ -33,7 +33,6 @@ from intent_platform.application.default_read_only_scenario import (
     DEFAULT_POLICY_REF,
     DEFAULT_VERIFIER_REF,
 )
-from intent_platform.application.outbox import OutboxEntryStatus
 from intent_platform.application.policy_engine import (
     DenyByDefaultPolicyEngine,
     EmergencyDenyState,
@@ -65,7 +64,6 @@ from intent_platform.domain.enums import (
     VerificationDecision,
 )
 from intent_platform.domain.evidence import EvidenceFact, EvidenceItem
-from intent_platform.domain.execution import ActionCommand
 from intent_platform.domain.invariants import (
     assert_authorization_allows,
     assert_command_chain,
@@ -206,22 +204,6 @@ def _activation(**overrides: object) -> ActivationState:
     return ActivationState.model_validate(values)
 
 
-class _Outbox:
-    def __init__(self) -> None:
-        self.commands: list[ActionCommand] = []
-
-    def enqueue(
-        self,
-        command: ActionCommand,
-        *,
-        run_id: str,
-        available_at: object,
-        created_at: object,
-    ) -> object:
-        self.commands.append(command)
-        return type("_Entry", (), {"status": OutboxEntryStatus.PENDING})()
-
-
 def _active_run(*, status: RunStatus = RunStatus.VERIFIED) -> ActiveRunFence:
     return ActiveRunFence(
         tenant_id=TENANT,
@@ -266,7 +248,6 @@ def _approval(authorization_ref: object = None) -> ApprovalRecord:
 
 def _pipeline(
     *,
-    outbox: _Outbox,
     activation: ActivationState | None = None,
     emergency: StaticEmergencyDeny | None = None,
     catalog: ActionPolicyCatalog | None = None,
@@ -282,7 +263,6 @@ def _pipeline(
         gate=ActionCommitGate(
             activation=_Activation(activation if activation is not None else _activation())
         ),
-        outbox=outbox,
     )
 
 
@@ -444,11 +424,10 @@ class ActionProposerTests(unittest.TestCase):
 class ActionPipelineTests(unittest.TestCase):
     def setUp(self) -> None:
         self.context = _context()
-        self.outbox = _Outbox()
 
-    def test_a_medium_risk_action_reaches_the_outbox(self) -> None:
+    def test_a_medium_risk_action_prepares_a_command_for_the_run_commit(self) -> None:
         verification, evidence = _operator_case()
-        pipeline = _pipeline(outbox=self.outbox)
+        pipeline = _pipeline()
 
         outcome = pipeline.run(
             self.context,
@@ -459,7 +438,6 @@ class ActionPipelineTests(unittest.TestCase):
         )
 
         self.assertEqual(ActionPipelineDisposition.ENQUEUED, outcome.disposition)
-        self.assertEqual(1, len(self.outbox.commands))
         assert outcome.command is not None and outcome.commit is not None
         self.assertEqual(ActionName.MARK_OPERATOR_REQUIRED, outcome.command.action)
         self.assertEqual(
@@ -468,9 +446,9 @@ class ActionPipelineTests(unittest.TestCase):
         )
         self.assertEqual(outcome.command.command_id, outcome.commit.commit.command_id)  # type: ignore[union-attr]
 
-    def test_the_enqueued_command_satisfies_the_full_command_chain(self) -> None:
+    def test_the_prepared_command_satisfies_the_full_command_chain(self) -> None:
         verification, evidence = _operator_case()
-        pipeline = _pipeline(outbox=self.outbox)
+        pipeline = _pipeline()
 
         outcome = pipeline.run(
             self.context,
@@ -502,10 +480,25 @@ class ActionPipelineTests(unittest.TestCase):
             NOW,
         )
 
+    def test_contextual_history_is_not_added_to_the_acting_command_chain(self) -> None:
+        verification, evidence = _operator_case()
+        contextual_history = _evidence(IntentId.PROMOTIONS, suffix="-history")
+
+        outcome = _pipeline().run(
+            self.context,
+            verification,
+            (*evidence, contextual_history),
+            active_run=_active_run(),
+            now=NOW,
+        )
+
+        self.assertEqual(ActionPipelineDisposition.ENQUEUED, outcome.disposition)
+        self.assertIsNotNone(outcome.command)
+
     def test_recording_a_bonus_review_needs_no_in_band_approval(self) -> None:
         verification, evidence = _bonus_case()
 
-        outcome = _pipeline(outbox=self.outbox).run(
+        outcome = _pipeline().run(
             self.context,
             verification,
             evidence,
@@ -516,11 +509,10 @@ class ActionPipelineTests(unittest.TestCase):
         self.assertEqual(ActionPipelineDisposition.ENQUEUED, outcome.disposition)
         assert outcome.command is not None
         self.assertEqual(ActionName.REQUEST_BONUS, outcome.command.action)
-        self.assertEqual(1, len(self.outbox.commands))
 
     def test_a_high_risk_action_stops_at_approval_required(self) -> None:
         verification, evidence = _bonus_case()
-        pipeline = _pipeline(outbox=self.outbox, catalog=high_risk_catalog(TENANT))
+        pipeline = _pipeline(catalog=high_risk_catalog(TENANT))
 
         outcome = pipeline.run(
             self.context,
@@ -532,14 +524,13 @@ class ActionPipelineTests(unittest.TestCase):
 
         self.assertEqual(ActionPipelineDisposition.APPROVAL_REQUIRED, outcome.disposition)
         self.assertEqual("high_risk_requires_human_approval", outcome.reason_code)
-        self.assertEqual(0, len(self.outbox.commands))
         self.assertIsNotNone(outcome.proposal)
         self.assertIsNotNone(outcome.authorization)
         self.assertIsNone(outcome.command)
 
-    def test_a_high_risk_action_reaches_the_outbox_once_approved(self) -> None:
+    def test_a_high_risk_action_prepares_a_command_once_approved(self) -> None:
         verification, evidence = _bonus_case()
-        pipeline = _pipeline(outbox=self.outbox, catalog=high_risk_catalog(TENANT))
+        pipeline = _pipeline(catalog=high_risk_catalog(TENANT))
         principal = _principal()
 
         provisional = pipeline.run(
@@ -570,7 +561,6 @@ class ActionPipelineTests(unittest.TestCase):
     def test_a_late_fragment_stops_the_action_at_the_commit_boundary(self) -> None:
         verification, evidence = _operator_case()
         pipeline = _pipeline(
-            outbox=self.outbox,
             activation=_activation(conversation_revision=5),
         )
 
@@ -584,12 +574,10 @@ class ActionPipelineTests(unittest.TestCase):
 
         self.assertEqual(ActionPipelineDisposition.COMMIT_REFUSED, outcome.disposition)
         self.assertEqual("conversation_moved_past_the_turn", outcome.reason_code)
-        self.assertEqual(0, len(self.outbox.commands))
 
     def test_an_emergency_deny_stops_the_action_before_the_boundary(self) -> None:
         verification, evidence = _operator_case()
         pipeline = _pipeline(
-            outbox=self.outbox,
             emergency=StaticEmergencyDeny(
                 EmergencyDenyState(tenant_id=TENANT, epoch=3, denies_all_actions=True)
             ),
@@ -605,16 +593,15 @@ class ActionPipelineTests(unittest.TestCase):
 
         self.assertEqual(ActionPipelineDisposition.DENIED, outcome.disposition)
         self.assertEqual("emergency_deny_is_active", outcome.reason_code)
-        self.assertEqual(0, len(self.outbox.commands))
 
-    def test_a_run_with_no_actionable_intent_enqueues_nothing(self) -> None:
+    def test_a_run_with_no_actionable_intent_prepares_no_command(self) -> None:
         item = _evidence(IntentId.PROMOTIONS)
         verification = _verification(
             (IntentId.PROMOTIONS, VerificationDecision.APPROVED),
             evidence=(item,),
         )
 
-        outcome = _pipeline(outbox=self.outbox).run(
+        outcome = _pipeline().run(
             self.context,
             verification,
             (item,),
@@ -624,7 +611,7 @@ class ActionPipelineTests(unittest.TestCase):
 
         self.assertEqual(ActionPipelineDisposition.NO_ACTION, outcome.disposition)
         self.assertIsNone(outcome.proposal)
-        self.assertEqual(0, len(self.outbox.commands))
+        self.assertIsNone(outcome.command)
 
     def test_a_verification_from_another_run_is_refused(self) -> None:
         verification, evidence = _operator_case()
@@ -633,7 +620,7 @@ class ActionPipelineTests(unittest.TestCase):
         )
 
         with self.assertRaises(ActionPipelineError):
-            _pipeline(outbox=self.outbox).run(
+            _pipeline().run(
                 self.context,
                 foreign,
                 evidence,
@@ -645,7 +632,7 @@ class ActionPipelineTests(unittest.TestCase):
         verification, evidence = _operator_case()
         context = _context(deadline_seconds=10)
 
-        outcome = _pipeline(outbox=self.outbox).run(
+        outcome = _pipeline().run(
             context,
             verification,
             evidence,
@@ -660,12 +647,11 @@ class ActionPipelineTests(unittest.TestCase):
 class RunFenceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.context = _context()
-        self.outbox = _Outbox()
 
     def test_the_pipeline_walks_the_run_status_machine_itself(self) -> None:
         verification, evidence = _operator_case()
 
-        outcome = _pipeline(outbox=self.outbox).run(
+        outcome = _pipeline().run(
             self.context,
             verification,
             evidence,
@@ -680,7 +666,7 @@ class RunFenceTests(unittest.TestCase):
     def test_a_high_risk_run_waits_for_approval_on_its_fence(self) -> None:
         verification, evidence = _bonus_case()
 
-        outcome = _pipeline(outbox=self.outbox, catalog=high_risk_catalog(TENANT)).run(
+        outcome = _pipeline(catalog=high_risk_catalog(TENANT)).run(
             self.context,
             verification,
             evidence,
@@ -698,7 +684,7 @@ class RunFenceTests(unittest.TestCase):
             evidence=(item,),
         )
 
-        outcome = _pipeline(outbox=self.outbox).run(
+        outcome = _pipeline().run(
             self.context,
             verification,
             (item,),
@@ -713,7 +699,7 @@ class RunFenceTests(unittest.TestCase):
 
         for status in (RunStatus.CREATED, RunStatus.RETRIEVING, RunStatus.EVIDENCE_READY):
             with self.subTest(status=status), self.assertRaises(ActionPipelineError):
-                _pipeline(outbox=self.outbox).run(
+                _pipeline().run(
                     self.context,
                     verification,
                     evidence,

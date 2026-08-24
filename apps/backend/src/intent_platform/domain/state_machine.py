@@ -79,6 +79,7 @@ ALLOWED_TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
             RunStatus.COMPLETED,
             RunStatus.RECONCILING,
             RunStatus.FAILED,
+            RunStatus.CANCELLED,
             RunStatus.DEAD_LETTERED,
         }
     ),
