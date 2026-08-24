@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from typing import Any, Protocol, cast
 
@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from intent_platform.application.admin_bonuses import AdminBonusesApplicationService
 from intent_platform.application.admin_promotions import AdminPromotionsApplicationService
 from intent_platform.application.admin_users import AdminUsersApplicationService
+from intent_platform.application.audit_replay import AuditReplayApplicationService
 from intent_platform.application.default_read_only_scenario import (
     ACCOUNT_PROFILE_TOOL_REF,
     DEFAULT_POLICY_REF,
@@ -69,6 +70,14 @@ from intent_platform.domain.scenario_authoring import (
     ScenarioCompilation,
     ScenarioCompilerCatalog,
     ScenarioDraft,
+)
+from intent_platform.observability import (
+    FlowRecorder,
+    LoggingSettings,
+    OtlpHttpExporterSettings,
+    OtlpHttpFlowExporter,
+    configure_flow_logging,
+    set_flow_recorder,
 )
 from intent_platform.storage.errors import (
     IdentityRepositoryError,
@@ -289,9 +298,42 @@ def create_runtime_app(
     """Compose one shared Mongo client and close it through FastAPI lifespan."""
 
     active_settings = settings or AppSettings()
-    factory = mongo_client_factory or _load_mongo_client_factory()
+    exporter: OtlpHttpFlowExporter | None = None
+    flow_recorder: FlowRecorder | None = None
+    try:
+        exporter = (
+            OtlpHttpFlowExporter(
+                OtlpHttpExporterSettings(
+                    endpoint=active_settings.otlp_http_endpoint,
+                    include_logs=False,
+                )
+            )
+            if active_settings.otlp_http_endpoint is not None
+            else None
+        )
+        flow_recorder = configure_flow_logging(
+            LoggingSettings(
+                service="api",
+                environment=active_settings.env.value,
+                level=active_settings.log_level,
+                directory=active_settings.log_directory,
+                max_bytes=active_settings.log_max_bytes,
+                backup_count=active_settings.log_backup_count,
+                console=active_settings.log_console,
+            ),
+            exporter=exporter,
+        )
+        set_flow_recorder(flow_recorder)
+    except Exception:
+        set_flow_recorder(None)
+        if flow_recorder is not None:
+            flow_recorder.close()
+        if exporter is not None:
+            exporter.close()
+        raise RuntimeError("telemetry runtime initialization failed") from None
     client: _SharedMongoClient | None = None
     try:
+        factory = mongo_client_factory or _load_mongo_client_factory()
         mongo_timeout_ms = active_settings.mongo_timeout_ms
         client = factory(
             active_settings.mongo_uri.get_secret_value(),
@@ -304,7 +346,12 @@ def create_runtime_app(
         database = client[active_settings.mongo_database]
     except Exception:
         if client is not None:
-            client.close()
+            with suppress(Exception):
+                client.close()
+        set_flow_recorder(None)
+        flow_recorder.close()
+        if exporter is not None:
+            exporter.close()
         raise RuntimeError("MongoDB runtime initialization failed") from None
 
     shared_client = client
@@ -364,6 +411,9 @@ def create_runtime_app(
             tenant_id=tenant_id,
         ),
     )
+    admin_audit_replay_service = AuditReplayApplicationService(
+        inspection_service=admin_inspection_service,
+    )
     admin_scenario_editor_service = _TenantScenarioEditorCompiler(
         model_name=active_settings.openai_model,
         max_output_tokens=active_settings.openai_max_output_tokens,
@@ -383,7 +433,13 @@ def create_runtime_app(
         try:
             yield
         finally:
-            shared_client.close()
+            try:
+                shared_client.close()
+            finally:
+                set_flow_recorder(None)
+                flow_recorder.close()
+                if exporter is not None:
+                    exporter.close()
 
     try:
         simulator_service = _compose_simulator_service(
@@ -399,12 +455,20 @@ def create_runtime_app(
             admin_promotions_service=admin_promotions_service,
             admin_bonuses_service=admin_bonuses_service,
             admin_inspection_service=admin_inspection_service,
+            admin_audit_replay_service=admin_audit_replay_service,
             admin_scenario_editor_service=admin_scenario_editor_service,
             admin_scenario_lifecycle_service=admin_scenario_lifecycle_service,
             lifespan=lifespan,
+            flow_recorder=flow_recorder,
         )
     except Exception:
-        shared_client.close()
+        try:
+            shared_client.close()
+        finally:
+            set_flow_recorder(None)
+            flow_recorder.close()
+            if exporter is not None:
+                exporter.close()
         raise
 
 

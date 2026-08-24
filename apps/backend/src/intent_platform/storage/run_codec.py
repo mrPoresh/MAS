@@ -22,6 +22,7 @@ from intent_platform.domain.delivery import ReplyPlan
 from intent_platform.domain.enums import ActionName, RunStatus, TurnCloseReason
 from intent_platform.domain.execution import ActionCommand, ExecutionReceipt
 from intent_platform.domain.limits import ExecutionLimits
+from intent_platform.observability.context import decode_optional_trace_context
 from intent_platform.storage.run_models import RunRecord, SealedTurnRecord
 
 
@@ -31,6 +32,8 @@ def run_document_payload(record: RunRecord) -> dict[str, object]:
     if record.schema_version != "2.0":
         raise TypeError("legacy run records are read-only inspection artifacts")
     values = record.model_dump(mode="python")
+    if record.trace_context is not None:
+        values["trace_context"] = record.trace_context.model_dump(mode="python")
     if record.prepared_delivery is not None:
         values["prepared_delivery"] = record.prepared_delivery.model_dump_json()
     if record.receipt is not None:
@@ -63,6 +66,7 @@ _DISPATCH_FIELDS = frozenset(
         "lease_until",
         "dead_lettered_at",
         "last_reason_code",
+        "trace_context",
     }
 )
 
@@ -87,11 +91,13 @@ def sealed_turn_from_document(payload: Mapping[str, object]) -> SealedTurnRecord
     for field in _DISPATCH_FIELDS:
         if values.get(field) is not None:
             envelope[field] = values[field]
+    _decode_trace(envelope)
     return SealedTurnRecord.model_validate(envelope)
 
 
 def run_record_from_document(payload: Mapping[str, object]) -> RunRecord:
     values = _document_without_mongo_id(payload)
+    _decode_trace(values)
     if values.get("schema_version") not in {"1.0", "2.0"}:
         raise ValueError("stored run schema version is unsupported")
     values["context"] = _context_from_value(values.get("context"))
@@ -112,6 +118,14 @@ def run_record_from_document(payload: Mapping[str, object]) -> RunRecord:
     if audit is not None:
         values["audit"] = _audit_from_value(audit)
     return RunRecord.model_validate(values)
+
+
+def _decode_trace(values: dict[str, object]) -> None:
+    decoded = decode_optional_trace_context(values.get("trace_context"))
+    if decoded is None:
+        values.pop("trace_context", None)
+    else:
+        values["trace_context"] = decoded
 
 
 def _command_from_value(value: object) -> ActionCommand:

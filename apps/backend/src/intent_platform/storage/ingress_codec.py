@@ -8,6 +8,7 @@ from intent_platform.domain.assembly import TurnCandidate
 from intent_platform.domain.context import MessageRecord, TurnSnapshot
 from intent_platform.domain.enums import TurnAssemblyStatus, TurnCloseReason
 from intent_platform.domain.limits import ExecutionLimits
+from intent_platform.observability.context import TraceContext, decode_optional_trace_context
 from intent_platform.storage.ingress_models import (
     AssemblyEventStatus,
     AssemblyEventType,
@@ -36,7 +37,11 @@ def ingress_document_payload(record: IngressRecord) -> dict[str, object]:
     )
     if not isinstance(record, supported):
         raise TypeError("unsupported ingress record type")
-    payload = _document_value(record.model_dump(mode="python"))
+    values = record.model_dump(mode="python")
+    trace = getattr(record, "trace_context", None)
+    if isinstance(trace, TraceContext):
+        values["trace_context"] = trace.model_dump(mode="python")
+    payload = _document_value(values)
     if not isinstance(payload, dict):
         raise TypeError("ingress record must encode to a document")
     return payload
@@ -51,11 +56,13 @@ def binding_from_document(payload: Mapping[str, object]) -> ConversationBindingR
 def receipt_from_document(payload: Mapping[str, object]) -> IngressReceiptRecord:
     values = _document_without_mongo_id(payload)
     values["identity"] = _identity_from_value(values.get("identity"))
+    _decode_trace(values)
     return IngressReceiptRecord.model_validate(values)
 
 
 def assembly_event_from_document(payload: Mapping[str, object]) -> AssemblySchedulingEvent:
     values = _document_without_mongo_id(payload)
+    _decode_trace(values)
     values["event_type"] = _enum_field(
         values.get("event_type"),
         enum_type=AssemblyEventType,
@@ -95,7 +102,16 @@ def turn_snapshot_from_document(payload: Mapping[str, object]) -> TurnSnapshot:
 def candidate_record_from_document(payload: Mapping[str, object]) -> TurnCandidateRecord:
     values = _document_without_mongo_id(payload)
     values["candidate"] = _candidate_from_value(values.get("candidate"))
+    _decode_trace(values)
     return TurnCandidateRecord.model_validate(values)
+
+
+def _decode_trace(values: dict[str, object]) -> None:
+    decoded = decode_optional_trace_context(values.get("trace_context"))
+    if decoded is None:
+        values.pop("trace_context", None)
+    else:
+        values["trace_context"] = decoded
 
 
 def _candidate_from_value(value: object) -> TurnCandidate:

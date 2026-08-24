@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import unittest
 from datetime import timedelta
 
@@ -69,6 +70,11 @@ from intent_platform.domain.invariants import (
     assert_command_chain,
 )
 from intent_platform.domain.policies import ActionPolicyCatalog
+from intent_platform.observability import (
+    FlowEvent,
+    FlowRecorder,
+    set_flow_recorder,
+)
 from pydantic import ValidationError
 
 from tests.unit.factories import NOW
@@ -77,6 +83,14 @@ from tests.unit.test_policy_engine import high_risk_catalog
 TENANT = "tenant-a"
 SUBJECT = "user-1"
 CONVERSATION = "conversation-1"
+
+
+class _CaptureExporter:
+    def __init__(self) -> None:
+        self.events: list[FlowEvent] = []
+
+    def export(self, event: FlowEvent) -> None:
+        self.events.append(event)
 
 
 def _meta(artifact_id: str) -> ArtifactMeta:
@@ -425,6 +439,9 @@ class ActionPipelineTests(unittest.TestCase):
     def setUp(self) -> None:
         self.context = _context()
 
+    def tearDown(self) -> None:
+        set_flow_recorder(None)
+
     def test_a_medium_risk_action_prepares_a_command_for_the_run_commit(self) -> None:
         verification, evidence = _operator_case()
         pipeline = _pipeline()
@@ -445,6 +462,54 @@ class ActionPipelineTests(unittest.TestCase):
             outcome.commit.disposition,
         )
         self.assertEqual(outcome.command.command_id, outcome.commit.commit.command_id)  # type: ignore[union-attr]
+
+    def test_action_stage_events_carry_bounded_authoritative_references(self) -> None:
+        verification, evidence = _operator_case()
+        capture = _CaptureExporter()
+        logger = logging.getLogger("test.action-pipeline.telemetry")
+        logger.handlers[:] = [logging.NullHandler()]
+        set_flow_recorder(
+            FlowRecorder(
+                service="worker",
+                environment="test",
+                logger=logger,
+                exporter=capture,
+            )
+        )
+
+        outcome = _pipeline().run(
+            self.context,
+            verification,
+            evidence,
+            active_run=_active_run(),
+            now=NOW,
+        )
+
+        self.assertEqual(ActionPipelineDisposition.ENQUEUED, outcome.disposition)
+        self.assertEqual(
+            {event.stage for event in capture.events},
+            {"propose", "authorize", "enqueue"},
+        )
+        recorded = next(
+            event
+            for event in capture.events
+            if event.event == "action.enqueue.outcome"
+        )
+        self.assertEqual(recorded.verification_ref, verification.meta.artifact_id)
+        self.assertEqual(
+            recorded.verdict_refs,
+            tuple(item.meta.artifact_id for item in verification.intent_results),
+        )
+        self.assertEqual(
+            recorded.evidence_refs,
+            tuple(item.meta.artifact_id for item in evidence),
+        )
+        self.assertTrue(recorded.policy_refs)
+        self.assertNotIn("raw_value", repr(capture.events))
+        self.assertNotIn("player", repr(capture.events))
+        self.assertIsNotNone(recorded.proposal_id)
+        self.assertIsNotNone(recorded.authorization_id)
+        self.assertIsNotNone(recorded.command_id)
 
     def test_the_prepared_command_satisfies_the_full_command_chain(self) -> None:
         verification, evidence = _operator_case()

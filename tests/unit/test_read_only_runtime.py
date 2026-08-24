@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import unittest
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -36,8 +37,17 @@ from intent_platform.application.understanding_runtime import UnderstandingRunti
 from intent_platform.domain.base import VersionedRef, fingerprint_text
 from intent_platform.domain.context import RunContext
 from intent_platform.domain.enums import VerificationDecision
+from intent_platform.observability import FlowEvent, FlowRecorder, set_flow_recorder
 
 NOW = datetime(2026, 8, 17, 12, 0, tzinfo=UTC)
+
+
+class _CaptureExporter:
+    def __init__(self) -> None:
+        self.events: list[FlowEvent] = []
+
+    def export(self, event: FlowEvent) -> None:
+        self.events.append(event)
 
 
 class _NoReadReservations:
@@ -147,6 +157,9 @@ def _runtime(
 
 
 class ReadOnlyRuntimeNoReadTests(unittest.TestCase):
+    def tearDown(self) -> None:
+        set_flow_recorder(None)
+
     def test_default_scenario_pins_the_exact_configured_model(self) -> None:
         lock = default_dependency_lock("configured-model")
         self.assertEqual(model_profile_ref("configured-model"), lock.model_profile)
@@ -216,6 +229,38 @@ class ReadOnlyRuntimeNoReadTests(unittest.TestCase):
         )
         self.assertFalse(result.outcome.response.clarification_required)
         self.assertIn("Здравствуйте", result.outcome.response.text)
+
+    def test_verify_stage_records_verdict_policy_and_response_references(self) -> None:
+        capture = _CaptureExporter()
+        logger = logging.getLogger("test.read-only-runtime.telemetry")
+        logger.handlers[:] = [logging.NullHandler()]
+        set_flow_recorder(
+            FlowRecorder(
+                service="worker",
+                environment="test",
+                logger=logger,
+                exporter=capture,
+            )
+        )
+
+        result = _runtime(_intent_response("greeting")).run(_context(), "Привет")
+
+        self.assertEqual("completed", result.status)
+        recorded = next(
+            event
+            for event in capture.events
+            if event.event == "runtime.verify.outcome"
+        )
+        self.assertTrue(recorded.verdict_refs)
+        self.assertTrue(recorded.policy_refs)
+        self.assertTrue(recorded.response_refs)
+        self.assertEqual(recorded.evidence_refs, ())
+        self.assertEqual(recorded.verification_decision, "approved")
+        self.assertTrue(
+            {"understand", "scenario_resolve", "verify"}.issubset(
+                {event.stage for event in capture.events}
+            )
+        )
 
     def test_trusted_source_language_mismatch_fails_before_reads(self) -> None:
         with self.assertRaises(ReadOnlyRuntimeError):

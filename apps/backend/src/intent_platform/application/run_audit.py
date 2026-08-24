@@ -13,6 +13,7 @@ from intent_platform.application.read_only_runtime import (
     ReadOnlyRuntimeOutcome,
 )
 from intent_platform.domain.base import ContractModel, OpaqueId, ReasonCode, VersionedRef
+from intent_platform.domain.decisions import aggregate_verification_decision
 from intent_platform.domain.enums import (
     ActionName,
     AuthorizationDecision,
@@ -32,6 +33,8 @@ class RunUsageAudit(ContractModel):
     total_tokens: Annotated[int, Field(ge=0)] = 0
     latency_ms: Annotated[int, Field(ge=0)] = 0
     cost_microunits: Annotated[int, Field(ge=0)] = 0
+    max_parallel_reads_observed: Annotated[int, Field(ge=0, le=4)] = 0
+    parallel_reads_observation_recorded: bool = False
 
 
 class UnderstoodIntentAudit(ContractModel):
@@ -85,6 +88,30 @@ class ReadCallAudit(ContractModel):
     evidence_ids: tuple[OpaqueId, ...] = ()
     duration_ms: Annotated[int, Field(ge=0)]
 
+    @model_validator(mode="after")
+    def validate_result_semantics(self) -> ReadCallAudit:
+        if self.status == ReadCallStatus.COMPLETED:
+            if not self.evidence_ids:
+                raise ValueError("a completed read requires recorded Evidence")
+            if self.error_code is not None:
+                raise ValueError("a completed read cannot contain an error")
+            return self
+        if self.status == ReadCallStatus.INSUFFICIENT:
+            if not self.error_code:
+                raise ValueError("an insufficient read requires an error code")
+            return self
+        if self.status in {
+            ReadCallStatus.FAILED,
+            ReadCallStatus.CANCELLED,
+            ReadCallStatus.SUPERSEDED,
+        }:
+            if not self.error_code:
+                raise ValueError("an unsuccessful read requires an error code")
+            if self.evidence_ids:
+                raise ValueError("an unsuccessful read cannot supply Evidence")
+            return self
+        raise ValueError("a recorded read result must be terminal")
+
 
 class IntentVerificationAudit(ContractModel):
     intent_id: IntentId
@@ -93,11 +120,33 @@ class IntentVerificationAudit(ContractModel):
     evidence_ids: tuple[OpaqueId, ...] = ()
     action_allowed: bool = False
 
+    @model_validator(mode="after")
+    def validate_action_flag(self) -> IntentVerificationAudit:
+        if self.action_allowed and self.decision != VerificationDecision.APPROVED:
+            raise ValueError("an action can be allowed only by an approved verification")
+        if self.action_allowed and not self.evidence_ids:
+            raise ValueError("an allowed action requires recorded Evidence")
+        return self
+
 
 class VerificationAudit(ContractModel):
     verifier_ref: VersionedRef
     aggregate_decision: VerificationDecision
-    intent_results: Annotated[tuple[IntentVerificationAudit, ...], Field(max_length=3)]
+    intent_results: Annotated[
+        tuple[IntentVerificationAudit, ...], Field(min_length=1, max_length=3)
+    ]
+
+    @model_validator(mode="after")
+    def validate_decisions(self) -> VerificationAudit:
+        intent_ids = tuple(item.intent_id for item in self.intent_results)
+        if len(intent_ids) != len(set(intent_ids)):
+            raise ValueError("verification audit cannot repeat an intent")
+        expected_aggregate = aggregate_verification_decision(
+            tuple(item.decision for item in self.intent_results)
+        )
+        if self.aggregate_decision != expected_aggregate:
+            raise ValueError("aggregate verification decision is inconsistent")
+        return self
 
 
 class AuthorizationAudit(ContractModel):
@@ -136,11 +185,36 @@ class RunAudit(ContractModel):
     def validate_audit(self) -> RunAudit:
         if self.understanding.outcome == "failed_closed" and self.verification is not None:
             raise ValueError("a fail-closed understanding cannot carry a verification")
-        if (
-            self.disposition == ActionPipelineDisposition.ENQUEUED
-            and self.authorization is None
-        ):
-            raise ValueError("an enqueued action must record its authorization")
+        authorization = self.authorization
+        if self.disposition in {None, ActionPipelineDisposition.NO_ACTION}:
+            if authorization is not None:
+                raise ValueError("a no-action audit cannot carry an authorization")
+            return self
+        if authorization is None:
+            raise ValueError("an action audit must record its authorization")
+        if self.disposition == ActionPipelineDisposition.DENIED:
+            if authorization.decision in {
+                AuthorizationDecision.ALLOWED,
+                AuthorizationDecision.APPROVAL_REQUIRED,
+            }:
+                raise ValueError("a denied disposition contradicts its authorization")
+            if authorization.command_id is not None:
+                raise ValueError("a denied action cannot name a command")
+        elif self.disposition == ActionPipelineDisposition.APPROVAL_REQUIRED:
+            if authorization.decision != AuthorizationDecision.APPROVAL_REQUIRED:
+                raise ValueError("approval disposition contradicts its authorization")
+            if authorization.command_id is not None:
+                raise ValueError("an approval-pending action cannot name a command")
+        elif self.disposition == ActionPipelineDisposition.COMMIT_REFUSED:
+            if authorization.decision != AuthorizationDecision.ALLOWED:
+                raise ValueError("a refused commit requires an allowed authorization")
+            if authorization.command_id is not None:
+                raise ValueError("a refused commit cannot attest a persisted command")
+        elif self.disposition == ActionPipelineDisposition.ENQUEUED:
+            if authorization.decision != AuthorizationDecision.ALLOWED:
+                raise ValueError("an enqueued disposition requires allowed authorization")
+            if authorization.command_id is None:
+                raise ValueError("an enqueued action must name its persisted command")
         return self
 
 
@@ -190,6 +264,12 @@ def build_run_audit(
                 total_tokens=understanding.usage.total_tokens,
                 latency_ms=understanding.usage.latency_ms,
                 cost_microunits=understanding.usage.cost_microunits,
+                max_parallel_reads_observed=(
+                    runtime.read_execution.reservation.parallel_reads_observed
+                    if runtime.read_execution is not None
+                    else 0
+                ),
+                parallel_reads_observation_recorded=True,
             ),
         ),
         reads=tuple(
@@ -248,6 +328,8 @@ def _failed_understanding(runtime: ReadOnlyRuntimeOutcome | None) -> Understandi
             total_tokens=runtime.understanding.usage.total_tokens,
             latency_ms=runtime.understanding.usage.latency_ms,
             cost_microunits=runtime.understanding.usage.cost_microunits,
+            max_parallel_reads_observed=0,
+            parallel_reads_observation_recorded=True,
         )
     return UnderstandingAudit(
         outcome="failed_closed",

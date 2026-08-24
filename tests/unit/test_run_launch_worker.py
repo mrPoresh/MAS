@@ -797,6 +797,13 @@ class RunAuditTests(unittest.TestCase):
             VerificationDecision.APPROVED,
             audit.verification.aggregate_decision,
         )
+        self.assertTrue(
+            audit.understanding.usage.parallel_reads_observation_recorded
+        )
+        self.assertLessEqual(
+            audit.understanding.usage.max_parallel_reads_observed,
+            len(audit.reads),
+        )
         self.assertIsNotNone(audit.response_text)
 
     def test_the_audit_never_carries_a_raw_evidence_value(self) -> None:

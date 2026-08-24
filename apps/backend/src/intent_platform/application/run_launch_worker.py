@@ -46,6 +46,12 @@ from intent_platform.domain.enums import (
 )
 from intent_platform.domain.execution import ActionCommand
 from intent_platform.domain.state_machine import InvalidRunTransition, assert_run_transition
+from intent_platform.observability import (
+    TraceContext,
+    activate_trace,
+    get_flow_recorder,
+    new_trace,
+)
 
 _OPAQUE_ID_ADAPTER = TypeAdapter(OpaqueId)
 _UTC_DATETIME_ADAPTER = TypeAdapter(UtcDateTime)
@@ -317,7 +323,39 @@ class RunLaunchWorker:
             worker_id=self._worker_id,
             observed_at=observed_at,
         )
-        return self._launch(sealed, observed_at=observed_at)
+        persisted_trace = getattr(sealed, "trace_context", None)
+        trace = persisted_trace if isinstance(persisted_trace, TraceContext) else new_trace()
+        with activate_trace(trace.child()) as active:
+            recorder = get_flow_recorder()
+            if recorder is None:
+                return self._launch(sealed, observed_at=observed_at)
+            fields = {
+                "tenant_id": self._tenant_id,
+                "conversation_id": sealed.conversation_id,
+                "turn_id": sealed.turn_id,
+                "worker_id": self._worker_id,
+                "attempt": sealed.attempt_count,
+            }
+            with recorder.stage(
+                event="run.launch",
+                stage="launch",
+                trace=active,
+                fields=fields,
+            ):
+                outcome = self._launch(sealed, observed_at=observed_at)
+            recorder.emit(
+                event="run.launch.outcome",
+                stage="launch",
+                status=outcome.disposition.value,
+                trace=active,
+                tenant_id=self._tenant_id,
+                conversation_id=outcome.conversation_id,
+                turn_id=outcome.turn_id,
+                run_id=outcome.run_id,
+                worker_id=self._worker_id,
+                attempt=outcome.attempt_count,
+            )
+            return outcome
 
     def _launch(
         self,

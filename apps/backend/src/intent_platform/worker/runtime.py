@@ -4,6 +4,7 @@ import argparse
 import logging
 import time
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, TextIO, cast
 
@@ -11,6 +12,16 @@ from intent_platform.application.turn_worker import (
     TurnAssemblyRepository,
     TurnAssemblyTickDisposition,
     TurnAssemblyWorker,
+)
+from intent_platform.observability import (
+    FlowRecorder,
+    LoggingSettings,
+    OtlpHttpExporterSettings,
+    OtlpHttpFlowExporter,
+    configure_flow_logging,
+    get_flow_recorder,
+    new_trace,
+    set_flow_recorder,
 )
 from intent_platform.storage.mongo_ingress import MongoIngressRepository
 
@@ -68,6 +79,17 @@ class ProcessorFactory(Protocol):
 
 MongoClientFactory = Callable[..., _SharedMongoClient]
 _LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
+_PROCESSOR_STAGES = {
+    "TurnAssemblyWorker": "assemble",
+    "RunLaunchWorker": "launch",
+    "ActionOutboxWorker": "execute",
+}
+
+
+def _processor_stage(processor: TurnProcessor) -> str:
+    """Return a bounded, low-cardinality name for the configured tick."""
+
+    return _PROCESSOR_STAGES.get(type(processor).__name__, "process")
 
 
 class WorkerRuntime:
@@ -82,6 +104,7 @@ class WorkerRuntime:
         clock: Clock,
         sleeper: Sleeper,
         logger: logging.Logger,
+        flow_recorder: FlowRecorder | None = None,
     ) -> None:
         # A tenant may own several ticks (assembly, run launch, dispatch), but no
         # tick may exist outside the allowlist and no allowlisted tenant may be
@@ -97,6 +120,7 @@ class WorkerRuntime:
         self._clock = clock
         self._sleeper = sleeper
         self._logger = logger
+        self._flow_recorder = flow_recorder
         self._closed = False
 
     @property
@@ -109,6 +133,7 @@ class WorkerRuntime:
         observed_at = self._clock()
         outcomes: list[WorkerTick] = []
         for tenant_id, processor in self._processors:
+            tick_started = time.monotonic()
             outcome = processor.process_once(observed_at)
             if outcome.tenant_id != tenant_id:
                 raise RuntimeError("worker outcome crossed its configured tenant scope")
@@ -123,6 +148,23 @@ class WorkerRuntime:
                 tenant_id,
                 outcome.disposition.value,
             )
+            if self._flow_recorder is not None:
+                processor_stage = _processor_stage(processor)
+                self._flow_recorder.emit(
+                    event=f"worker.{processor_stage}.tick.finished",
+                    stage=processor_stage,
+                    status=outcome.disposition.value,
+                    trace=new_trace(),
+                    tenant_id=tenant_id,
+                    worker_id=self._settings.worker_id,
+                    processor=processor_stage,
+                    duration_ms=(time.monotonic() - tick_started) * 1_000,
+                    attempt=getattr(outcome, "attempt_count", None),
+                    conversation_id=getattr(outcome, "conversation_id", None),
+                    turn_id=getattr(outcome, "turn_id", None),
+                    run_id=getattr(outcome, "run_id", None),
+                    command_id=getattr(outcome, "command_id", None),
+                )
         return tuple(outcomes)
 
     def run(self, *, once: bool) -> int:
@@ -137,6 +179,14 @@ class WorkerRuntime:
             "on" if self._settings.worker_action_path_enabled else "off",
             "once" if once else "continuous",
         )
+        if self._flow_recorder is not None:
+            self._flow_recorder.emit(
+                event="worker.started",
+                stage="process",
+                status="started",
+                trace=new_trace(),
+                worker_id=self._settings.worker_id,
+            )
         try:
             if once:
                 self.process_cycle()
@@ -180,9 +230,11 @@ def create_worker_runtime(
     clock: Clock = lambda: datetime.now(UTC),
     sleeper: Sleeper = time.sleep,
     logger: logging.Logger | None = None,
+    flow_recorder: FlowRecorder | None = None,
 ) -> WorkerRuntime:
     active_settings = settings or WorkerSettings()
     active_logger = logger or logging.getLogger("intent_platform.worker")
+    active_flow_recorder = flow_recorder or get_flow_recorder()
     client_factory = mongo_client_factory or _load_mongo_client_factory()
     build_repository = repository_factory or _build_mongo_repository
     build_processor = processor_factory or _build_processor
@@ -225,6 +277,7 @@ def create_worker_runtime(
             clock=clock,
             sleeper=sleeper,
             logger=active_logger,
+            flow_recorder=active_flow_recorder,
         )
     except Exception:
         if client is not None:
@@ -385,7 +438,10 @@ def _configure_process_logging(
     logging.getLogger("pymongo").setLevel(logging.WARNING)
 
     worker_logger = logging.getLogger("intent_platform.worker")
-    worker_logger.handlers.clear()
+    for handler in tuple(worker_logger.handlers):
+        worker_logger.removeHandler(handler)
+        with suppress(Exception):
+            handler.close()
     worker_handler = logging.StreamHandler(stream)
     worker_handler.setLevel(getattr(logging, level_name))
     worker_handler.setFormatter(logging.Formatter(_LOG_FORMAT))
@@ -399,8 +455,47 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = _argument_parser().parse_args(argv)
     settings = WorkerSettings(_env_file=arguments.env_file)
     logger = _configure_process_logging(settings.log_level)
-    runtime = create_worker_runtime(settings=settings, logger=logger)
-    return runtime.run(once=arguments.once)
+    exporter: OtlpHttpFlowExporter | None = None
+    flow_recorder: FlowRecorder | None = None
+    try:
+        exporter = (
+            OtlpHttpFlowExporter(
+                OtlpHttpExporterSettings(
+                    endpoint=settings.otlp_http_endpoint,
+                    include_logs=False,
+                )
+            )
+            if settings.otlp_http_endpoint is not None
+            else None
+        )
+        flow_recorder = configure_flow_logging(
+            LoggingSettings(
+                service="worker",
+                environment=settings.env,
+                level=settings.log_level,
+                directory=settings.log_directory,
+                max_bytes=settings.log_max_bytes,
+                backup_count=settings.log_backup_count,
+                console=settings.log_console,
+            ),
+            exporter=exporter,
+        )
+        set_flow_recorder(flow_recorder)
+    except Exception:
+        set_flow_recorder(None)
+        if flow_recorder is not None:
+            flow_recorder.close()
+        if exporter is not None:
+            exporter.close()
+        raise RuntimeError("worker telemetry initialization failed") from None
+    try:
+        runtime = create_worker_runtime(settings=settings, logger=logger)
+        return runtime.run(once=arguments.once)
+    finally:
+        set_flow_recorder(None)
+        flow_recorder.close()
+        if exporter is not None:
+            exporter.close()
 
 
 if __name__ == "__main__":

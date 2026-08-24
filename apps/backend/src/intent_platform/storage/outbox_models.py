@@ -13,6 +13,7 @@ from intent_platform.domain.base import (
     UtcDateTime,
 )
 from intent_platform.domain.execution import ActionCommand, ExecutionReceipt
+from intent_platform.observability.context import TraceContext
 
 
 class ActionOutboxEntry(ContractModel):
@@ -38,6 +39,7 @@ class ActionOutboxEntry(ContractModel):
     last_reason_code: ReasonCode | None = None
     created_at: UtcDateTime
     updated_at: UtcDateTime
+    trace_context: TraceContext | None = Field(default=None, exclude=True)
 
     @model_validator(mode="after")
     def validate_envelope(self) -> ActionOutboxEntry:
@@ -88,6 +90,7 @@ class ExecutionReceiptRecord(ContractModel):
     idempotency_key: OpaqueId
     receipt: ExecutionReceipt
     created_at: UtcDateTime
+    trace_context: TraceContext | None = Field(default=None, exclude=True)
 
     @model_validator(mode="after")
     def validate_envelope(self) -> ExecutionReceiptRecord:

@@ -15,6 +15,7 @@ from intent_platform.application.turn_worker import (
     TurnAssemblyTickDisposition,
     TurnAssemblyTickOutcome,
 )
+from intent_platform.observability import FlowEvent, FlowRecorder, get_flow_recorder
 from intent_platform.worker import runtime as worker_runtime
 from intent_platform.worker.runtime import (
     Sleeper,
@@ -27,6 +28,14 @@ from pydantic import SecretStr, ValidationError
 
 NOW = datetime(2026, 8, 17, 16, 0, tzinfo=UTC)
 SECRET_URI = "mongodb://worker-user:worker-password@mongo.internal:27017/"
+
+
+class _CaptureExporter:
+    def __init__(self) -> None:
+        self.events: list[FlowEvent] = []
+
+    def export(self, event: FlowEvent) -> None:
+        self.events.append(event)
 
 
 def _noop_sleep(seconds: float) -> None:
@@ -209,6 +218,40 @@ class WorkerSettingsTests(unittest.TestCase):
 
 
 class WorkerRuntimeTests(unittest.TestCase):
+    def test_valid_colon_ids_cannot_make_optional_telemetry_fail_a_tick(self) -> None:
+        capture = _CaptureExporter()
+        settings = _settings(
+            tenants=("tenant:a",),
+            worker_id="worker:1",
+        )
+        flow_logger = logging.getLogger("test.worker.colon-ids.flow")
+        flow_logger.handlers[:] = [logging.NullHandler()]
+        flow_logger.propagate = False
+        runtime = WorkerRuntime(
+            settings=settings,
+            client=_FakeClient(),
+            processors=(("tenant:a", _RecordingProcessor("tenant:a")),),
+            clock=lambda: NOW,
+            sleeper=_noop_sleep,
+            logger=logging.getLogger("test.worker.colon-ids"),
+            flow_recorder=FlowRecorder(
+                service="worker",
+                environment="test",
+                logger=flow_logger,
+                exporter=capture,
+            ),
+        )
+
+        outcomes = runtime.process_cycle()
+
+        self.assertEqual(len(outcomes), 1)
+        self.assertEqual(len(capture.events), 1)
+        self.assertEqual(capture.events[0].reason_code, "metadata_rejected")
+        self.assertIsNone(capture.events[0].tenant_id)
+        self.assertIsNone(capture.events[0].worker_id)
+        self.assertNotIn("tenant:a", repr(capture.events))
+        self.assertNotIn("worker:1", repr(capture.events))
+
     def test_idle_ticks_are_debug_and_work_ticks_are_info(self) -> None:
         settings = _settings()
         client = _FakeClient()
@@ -578,6 +621,50 @@ class WorkerCliTests(unittest.TestCase):
         settings_factory.assert_called_once_with(_env_file="C:/runtime/worker.env")
         configure_logging.assert_called_once_with(settings.log_level)
         create_runtime.assert_called_once_with(settings=settings, logger=logger)
+
+    def test_logging_configuration_failure_closes_optional_exporter(self) -> None:
+        settings = _settings(
+            tenants=("tenant-a",),
+            otlp_http_endpoint="http://127.0.0.1:4318",
+        )
+        logger = logging.getLogger("test.worker.cli.telemetry-failure")
+
+        class _FakeExporter:
+            def __init__(self) -> None:
+                self.close_calls = 0
+
+            def close(self) -> None:
+                self.close_calls += 1
+
+        exporter = _FakeExporter()
+        with (
+            patch.object(worker_runtime, "WorkerSettings", return_value=settings),
+            patch.object(
+                worker_runtime,
+                "_configure_process_logging",
+                return_value=logger,
+            ),
+            patch.object(
+                worker_runtime,
+                "OtlpHttpFlowExporter",
+                return_value=exporter,
+            ) as exporter_factory,
+            patch.object(
+                worker_runtime,
+                "configure_flow_logging",
+                side_effect=OSError("secret log path"),
+            ),
+            self.assertRaisesRegex(
+                RuntimeError,
+                "worker telemetry initialization failed",
+            ),
+        ):
+            worker_runtime.main(["--once"])
+
+        otlp_settings = exporter_factory.call_args.args[0]
+        self.assertFalse(otlp_settings.include_logs)
+        self.assertEqual(exporter.close_calls, 1)
+        self.assertIsNone(get_flow_recorder())
 
 
 if __name__ == "__main__":

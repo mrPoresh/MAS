@@ -1,0 +1,206 @@
+{
+  "annotations": {"list": []},
+  "description": "Redacted operational telemetry only. Durable Run Audit and receipts remain authoritative.",
+  "editable": false,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [
+    {
+      "icon": "external link",
+      "includeVars": false,
+      "keepTime": true,
+      "tags": [],
+      "targetBlank": true,
+      "title": "Admin Run Inspector",
+      "type": "link",
+      "url": "http://localhost:4200/runs/$run_id"
+    }
+  ],
+  "panels": [
+    {
+      "datasource": {"type": "loki", "uid": "loki"},
+      "description": "Redacted causal timeline. order_key is epoch/lane/local; different lanes in one epoch are concurrent and lane order is only a deterministic tie-break.",
+      "fieldConfig": {"defaults": {}, "overrides": []},
+      "gridPos": {"h": 12, "w": 24, "x": 0, "y": 0},
+      "id": 1,
+      "options": {
+        "dedupStrategy": "none",
+        "enableLogDetails": true,
+        "prettifyLogMessage": false,
+        "showCommonLabels": false,
+        "showLabels": false,
+        "showTime": true,
+        "sortOrder": "Ascending",
+        "wrapLogMessage": false
+      },
+      "targets": [
+        {
+          "datasource": {"type": "loki", "uid": "loki"},
+          "editorMode": "code",
+          "expr": "{service_name=~\"$service\"} | json | tenant_id=~\"$tenant_id\" | trace_id=~\"$trace_id\" | run_id=~\"$run_id\" | turn_id=~\"$turn_id\" | conversation_id=~\"$conversation_id\" | stage=~\"$stage\" | status=~\"$status\" | attempt=~\"$attempt\" | command_id=~\"$command_id\" | receipt_id=~\"$receipt_id\" | line_format \"{{.order_key}} event={{.event}} stage={{.stage}} status={{.status}} trace_id={{.trace_id}}\"",
+          "queryType": "range",
+          "refId": "A"
+        }
+      ],
+      "title": "Causal flow timeline - composite order_key",
+      "type": "logs"
+    },
+    {
+      "datasource": {"type": "loki", "uid": "loki"},
+      "description": "Failures are sanitized reason codes; raw exception messages are forbidden.",
+      "fieldConfig": {"defaults": {}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 12},
+      "id": 2,
+      "options": {
+        "dedupStrategy": "none",
+        "enableLogDetails": true,
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true
+      },
+      "targets": [
+        {
+          "datasource": {"type": "loki", "uid": "loki"},
+          "editorMode": "code",
+          "expr": "{service_name=~\"$service\"} | json | status=~\"failed|error|rejected|retry\"",
+          "queryType": "range",
+          "refId": "A"
+        }
+      ],
+      "title": "Failed and retrying flows",
+      "type": "logs"
+    },
+    {
+      "datasource": {"type": "loki", "uid": "loki"},
+      "description": "Receipt-backed action path correlations; telemetry itself is not proof of execution.",
+      "fieldConfig": {"defaults": {}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 12},
+      "id": 3,
+      "options": {
+        "dedupStrategy": "none",
+        "enableLogDetails": true,
+        "showTime": true,
+        "sortOrder": "Ascending",
+        "wrapLogMessage": true
+      },
+      "targets": [
+        {
+          "datasource": {"type": "loki", "uid": "loki"},
+          "editorMode": "code",
+          "expr": "{service_name=~\"$service\"} | json | stage=~\"propose|authorize|enqueue|execute|receipt|reply_store|delivery_projection\"",
+          "queryType": "range",
+          "refId": "A"
+        }
+      ],
+      "title": "State-changing action chain",
+      "type": "logs"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "description": "No tenant, trace, run, turn, conversation, command or receipt identifiers are metric labels.",
+      "fieldConfig": {
+        "defaults": {"unit": "ms"},
+        "overrides": []
+      },
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 20},
+      "id": 4,
+      "options": {
+        "legend": {"calcs": ["lastNotNull", "max"], "displayMode": "table", "placement": "bottom"},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "editorMode": "code",
+          "expr": "max by (service_name, stage) (mas_flow_stage_duration_milliseconds)",
+          "legendFormat": "{{service_name}} · {{stage}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Slow stages",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "description": "Bounded aggregate usage only; identifiers stay in logs and spans.",
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 20},
+      "id": 5,
+      "options": {
+        "legend": {"calcs": ["lastNotNull"], "displayMode": "table", "placement": "bottom"},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "editorMode": "code",
+          "expr": "sum by (service_name, usage_kind) (increase(mas_flow_usage_total[$__rate_interval]))",
+          "legendFormat": "{{service_name}} · {{usage_kind}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Token and cost usage",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "loki", "uid": "loki"},
+      "description": "Restart, expired-lease recovery, replay and retry signals.",
+      "fieldConfig": {"defaults": {}, "overrides": []},
+      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 28},
+      "id": 6,
+      "options": {
+        "dedupStrategy": "none",
+        "enableLogDetails": true,
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true
+      },
+      "targets": [
+        {
+          "datasource": {"type": "loki", "uid": "loki"},
+          "editorMode": "code",
+          "expr": "{service_name=\"intent-platform-worker\"} | json | event=~\".*(retry|replay|recovery|lease).*\"",
+          "queryType": "range",
+          "refId": "A"
+        }
+      ],
+      "title": "Retries and recovery",
+      "type": "logs"
+    }
+  ],
+  "refresh": "10s",
+  "schemaVersion": 41,
+  "tags": ["intent-platform", "p6", "observability"],
+  "templating": {
+    "list": [
+      {
+        "current": {"text": "intent-platform-(api|worker)", "value": "intent-platform-(api|worker)"},
+        "hide": 0,
+        "label": "Service",
+        "name": "service",
+        "options": [],
+        "query": "intent-platform-(api|worker)",
+        "type": "textbox"
+      },
+      {"current": {"text": ".*", "value": ".*"}, "label": "Tenant", "name": "tenant_id", "query": ".*", "type": "textbox"},
+      {"current": {"text": ".*", "value": ".*"}, "label": "Trace", "name": "trace_id", "query": ".*", "type": "textbox"},
+      {"current": {"text": ".*", "value": ".*"}, "label": "Run", "name": "run_id", "query": ".*", "type": "textbox"},
+      {"current": {"text": ".*", "value": ".*"}, "label": "Turn", "name": "turn_id", "query": ".*", "type": "textbox"},
+      {"current": {"text": ".*", "value": ".*"}, "label": "Conversation", "name": "conversation_id", "query": ".*", "type": "textbox"},
+      {"current": {"text": ".*", "value": ".*"}, "label": "Stage", "name": "stage", "query": ".*", "type": "textbox"},
+      {"current": {"text": ".*", "value": ".*"}, "label": "Status", "name": "status", "query": ".*", "type": "textbox"},
+      {"current": {"text": ".*", "value": ".*"}, "label": "Attempt", "name": "attempt", "query": ".*", "type": "textbox"},
+      {"current": {"text": ".*", "value": ".*"}, "label": "Command", "name": "command_id", "query": ".*", "type": "textbox"},
+      {"current": {"text": ".*", "value": ".*"}, "label": "Receipt", "name": "receipt_id", "query": ".*", "type": "textbox"}
+    ]
+  },
+  "time": {"from": "now-1h", "to": "now"},
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "Intent Platform · Flow observability",
+  "uid": "intent-platform-p6-flow",
+  "version": 1
+}

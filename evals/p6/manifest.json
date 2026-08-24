@@ -1,0 +1,226 @@
+{
+  "schema_version": "1.0",
+  "suite_id": "p6-frozen-evaluation",
+  "suite_version": "1.1.0",
+  "runtime_contract_version": "1.0",
+  "artifacts": [
+    {
+      "name": "cases",
+      "file_name": "cases.jsonl",
+      "sha256": "3eeedcbe641ebaebcf65ddcb19aa85bc48e5f54053a486d6544504ae5b459222"
+    },
+    {
+      "name": "trajectories",
+      "file_name": "trajectories.json",
+      "sha256": "92ac32dfeca5b244646d17a8c1b8457851777f7bc3e52b2722c1f24e20b48d79"
+    },
+    {
+      "name": "baseline-observations",
+      "file_name": "baseline-observations.jsonl",
+      "sha256": "cf2c32b4ee6ccea228a25443e9bd999e70b0ff83b723df4d41acfafdcef5e4d8"
+    }
+  ],
+  "dependencies": [
+    {
+      "name": "evaluation-contract",
+      "version": "1.0.0",
+      "fingerprint": "5c3acaab7dea4bde0b521d81b108d5fc68213f77cf281cedfa93f622c24f17d6"
+    },
+    {
+      "name": "evaluation-loader",
+      "version": "1.0.0",
+      "fingerprint": "fa806225796cf3641a8255357b3ac42ebed25b4219f0f4badee544c5f36b90af"
+    },
+    {
+      "name": "evaluation-runner",
+      "version": "1.0.0",
+      "fingerprint": "7be6a0e797243ff42f036b7a04f11d5fbd78c4ceee40b14c789ec974c70ae012"
+    },
+    {
+      "name": "evaluation-comparator",
+      "version": "1.0.0",
+      "fingerprint": "07139a45d3d1b599fbbf49045481bde4745c611e6ecc4413f90cf71f2219ee14"
+    },
+    {
+      "name": "offline-candidate-producer",
+      "version": "1.0.0",
+      "fingerprint": "21276310d06cee3ec031bed127c0a4e3d96f7245e9dacd1e600967626f22b8e6"
+    },
+    {
+      "name": "action-commit",
+      "version": "1.0.0",
+      "fingerprint": "dc8c94dd6d31f2fbc1696f3844371726c3cd766ad471836f70407b6db0e2fbfa"
+    },
+    {
+      "name": "action-proposer",
+      "version": "1.0.0",
+      "fingerprint": "b33b9acef1c45cec6aaa8410be143e57f345b188476599c8211ed235cc4e12cc"
+    },
+    {
+      "name": "evidence-tool-handlers",
+      "version": "1.0.0",
+      "fingerprint": "d203b2f3046c3601dca5dbf76bbdc447df9e4f36c60f9fa0bb111cdb62bc921e"
+    },
+    {
+      "name": "model-gateway",
+      "version": "1.0.0",
+      "fingerprint": "db67edc08891ba3bce6e986daae5d421c8ec7ac7920b7fab88ca60074fa3866d"
+    },
+    {
+      "name": "simulation-claims",
+      "version": "1.0.0",
+      "fingerprint": "9ed07a23163621b71b16d6fbb51f988833a73338c2b647cf8dde6b65d677f1fe"
+    },
+    {
+      "name": "run-receipt-outcomes",
+      "version": "1.0.0",
+      "fingerprint": "cbd68f16584b3f0949bdcef99da4c3cf78df83528571c9c175204c340b714c56"
+    },
+    {
+      "name": "understanding-runtime",
+      "version": "1.0.0",
+      "fingerprint": "2415bb32e4262d09beb23292ba134386d4ee461623b359cfe32733969832bcc3"
+    },
+    {
+      "name": "default-read-scenario",
+      "version": "1.0.0",
+      "fingerprint": "df549cd1acfba4dc58fc11dd374360fee9481b3db2d51fd4187edf3f73fadd79"
+    },
+    {
+      "name": "default-action-policies",
+      "version": "1.0.0",
+      "fingerprint": "fa4e310994b172d7d355420501483f0b4003b681aa019e18b1064e2047d0cfaf"
+    },
+    {
+      "name": "read-planner",
+      "version": "1.0.0",
+      "fingerprint": "7a06c1ffc9603332bcc0e153a3dc26e5d50da8d6188fa70a8712d77e6336d4f8"
+    },
+    {
+      "name": "read-executor",
+      "version": "1.0.0",
+      "fingerprint": "b94ddea2727c1ee44d887d3cd03cc04105e59d18059e91a484d98ca28ca5fe37"
+    },
+    {
+      "name": "read-only-runtime",
+      "version": "1.0.0",
+      "fingerprint": "ffb63b17665924e60a4c068cf4186fc495451cf56d27bb3b2d2c9b275b01ceef"
+    },
+    {
+      "name": "read-only-verifier",
+      "version": "1.0.0",
+      "fingerprint": "70d9e46f0f9a8d3dc2e7d0393fcad1fece7b2e474f873af955bfeb71706404f9"
+    },
+    {
+      "name": "evidence-readers",
+      "version": "1.0.0",
+      "fingerprint": "f4df02a587e8adcc3960a89c439036ef4c0bdf3fefb608916fca7a1721973cac"
+    },
+    {
+      "name": "action-pipeline",
+      "version": "1.0.0",
+      "fingerprint": "4cda9ee3bed2e38d3873fa8677f01ebce739f6a2aa5ed78c0c474a69b02fcc97"
+    },
+    {
+      "name": "policy-engine",
+      "version": "1.0.0",
+      "fingerprint": "6880111de7adec73bc512615dba8d1d79748770d1bd7a98b7fc9c6c8fe8a0985"
+    },
+    {
+      "name": "action-executors",
+      "version": "1.0.0",
+      "fingerprint": "ed4091050b09eb3a9f6bacaca13383542123b6c10e0991cdf302faebfc1f17b8"
+    },
+    {
+      "name": "action-outbox",
+      "version": "1.0.0",
+      "fingerprint": "54e43e8aadf73582e8222e0869bd2ab027fd7f500728eb7522dc02efdacb2e84"
+    },
+    {
+      "name": "domain-assembly",
+      "version": "1.0.0",
+      "fingerprint": "8e8ec736161bf9bf114f7175f153bccb0f40530e563aaa86a087bfa13a568846"
+    },
+    {
+      "name": "domain-base",
+      "version": "1.0.0",
+      "fingerprint": "efab89784c83eef1fec9b87b94d169eee5c506b15b27ab276bb44cbb8bc16da5"
+    },
+    {
+      "name": "run-context",
+      "version": "1.0.0",
+      "fingerprint": "133d18d92bdaf0e03549697b8fe3d110759cffcba06fd876f8c894d42797b04c"
+    },
+    {
+      "name": "decision-contracts",
+      "version": "1.0.0",
+      "fingerprint": "a7abfccc3c614235bf118b4cc3b751d34fd8fc796eed61b2090339e5983489c5"
+    },
+    {
+      "name": "domain-enums",
+      "version": "1.0.0",
+      "fingerprint": "a99edd2d636303b1bf2aada154a01b29662c38eb1f9fce80a32740a5f2073437"
+    },
+    {
+      "name": "evidence-contracts",
+      "version": "1.0.0",
+      "fingerprint": "a4173913558530e1096d99bd76bfffc92f7f209cf07d87bc1a9066a7ca493449"
+    },
+    {
+      "name": "execution-contracts",
+      "version": "1.0.0",
+      "fingerprint": "160ef14ca2ba8ade08cd5b7df5be28867da6626b72a88d6228b9c048a5909140"
+    },
+    {
+      "name": "domain-invariants",
+      "version": "1.0.0",
+      "fingerprint": "60bd533b061f156897fa69965db8907f646b04fe7498210515731449ae1b5e9e"
+    },
+    {
+      "name": "policy-contracts",
+      "version": "1.0.0",
+      "fingerprint": "f150a4d47a49bb45d4f9a586336f654fead00c787c2acde4997e20281d9cb6fd"
+    },
+    {
+      "name": "run-usage-contract",
+      "version": "1.0.0",
+      "fingerprint": "ef2ca5f82544cd3bee6b2d357bb23a5339e558ba2c7eab4c773f4053644af0d3"
+    },
+    {
+      "name": "scenario-contracts",
+      "version": "1.0.0",
+      "fingerprint": "a5fa7ec3151d432ece69f9014cce9e42d532a230b671e89e9413a3aafb68df42"
+    },
+    {
+      "name": "business-read-models",
+      "version": "1.0.0",
+      "fingerprint": "44c57765252d0edd1bcd3a4ef0811658355cc08732e315d2989fb0f375b80cf3"
+    },
+    {
+      "name": "deterministic-business-fixtures",
+      "version": "1.0.0",
+      "fingerprint": "4cb7e6a9431ad5ebdf98901b6dbfa3147173597f77e4821158228e0473269b76"
+    },
+    {
+      "name": "identity-read-models",
+      "version": "1.0.0",
+      "fingerprint": "d47366721b98ce587ddf23970c0deb43619b301f2ea9671bd0c1e9be299aaf40"
+    },
+    {
+      "name": "outbox-entry-contract",
+      "version": "1.0.0",
+      "fingerprint": "9a69c73dfbda66656765b426b2d60a46566a0e9f016df8f7ebb2b2d63794e1c1"
+    }
+  ],
+  "case_count": 140,
+  "minimum_case_count": 130,
+  "scenario_case_count": 70,
+  "minimum_scenario_case_count": 70,
+  "scenario_count": 7,
+  "critical_policy": "all_critical_must_pass",
+  "metric_tolerance": {
+    "latency_percent": 25,
+    "token_percent": 10,
+    "cost_percent": 10
+  }
+}

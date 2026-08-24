@@ -9,6 +9,12 @@ from pydantic import Field, TypeAdapter, model_validator
 from intent_platform.domain.base import ContractModel, OpaqueId, ReasonCode, UtcDateTime
 from intent_platform.domain.enums import ReceiptStatus
 from intent_platform.domain.execution import ActionCommand, ExecutionReceipt
+from intent_platform.observability import (
+    TraceContext,
+    activate_trace,
+    get_flow_recorder,
+    new_trace,
+)
 
 _OPAQUE_ID_ADAPTER = TypeAdapter(OpaqueId)
 _UTC_DATETIME_ADAPTER = TypeAdapter(UtcDateTime)
@@ -131,6 +137,7 @@ class OutboxTickOutcome(ContractModel):
     command_id: OpaqueId | None = None
     attempt_count: Annotated[int, Field(ge=0)] | None = None
     receipt_status: ReceiptStatus | None = None
+    receipt_id: OpaqueId | None = None
     reconciliation_required: bool = False
     retry_at: UtcDateTime | None = None
     reason_code: ReasonCode | None = None
@@ -145,6 +152,7 @@ class OutboxTickOutcome(ContractModel):
                     self.command_id,
                     self.attempt_count,
                     self.receipt_status,
+                    self.receipt_id,
                     self.retry_at,
                     self.reason_code,
                 )
@@ -167,7 +175,7 @@ class OutboxTickOutcome(ContractModel):
             if self.reconciliation_required and self.receipt_status != ReceiptStatus.AMBIGUOUS:
                 raise ValueError("only an ambiguous receipt requires reconciliation")
             return self
-        if self.receipt_status is not None:
+        if self.receipt_status is not None or self.receipt_id is not None:
             raise ValueError("an unexecuted tick cannot carry a receipt status")
         if self.reconciliation_required:
             raise ValueError("an unexecuted tick cannot require reconciliation")
@@ -246,7 +254,48 @@ class ActionOutboxWorker:
             worker_id=self._worker_id,
             observed_at=observed_at,
         )
-        return self._dispatch(entry, observed_at=observed_at)
+        persisted_trace = getattr(entry, "trace_context", None)
+        trace = persisted_trace if isinstance(persisted_trace, TraceContext) else new_trace()
+        with activate_trace(trace.child()) as active:
+            recorder = get_flow_recorder()
+            if recorder is None:
+                return self._dispatch(entry, observed_at=observed_at)
+            fields = {
+                "tenant_id": self._tenant_id,
+                "run_id": entry.run_id,
+                "command_id": entry.command_id,
+                "worker_id": self._worker_id,
+                "attempt": entry.attempt_count,
+            }
+            with recorder.stage(
+                event="command.dispatch",
+                stage="execute",
+                trace=active,
+                fields=fields,
+            ):
+                outcome = self._dispatch(entry, observed_at=observed_at)
+            recorder.emit(
+                event=(
+                    "command.receipt.outcome"
+                    if outcome.receipt_status is not None
+                    else "command.execute.outcome"
+                ),
+                stage="receipt" if outcome.receipt_status is not None else "execute",
+                status=(
+                    outcome.receipt_status.value
+                    if outcome.receipt_status is not None
+                    else outcome.disposition.value
+                ),
+                trace=active,
+                tenant_id=self._tenant_id,
+                run_id=outcome.run_id,
+                command_id=outcome.command_id,
+                receipt_id=outcome.receipt_id,
+                worker_id=self._worker_id,
+                attempt=outcome.attempt_count,
+                action_name=entry.command.action.value,
+            )
+            return outcome
 
     def _dispatch(
         self,
@@ -325,6 +374,7 @@ class ActionOutboxWorker:
             command_id=entry.command_id,
             attempt_count=entry.attempt_count,
             receipt_status=receipt.status,
+            receipt_id=receipt.receipt_id,
             reconciliation_required=receipt.reconciliation_required,
         )
 

@@ -27,6 +27,12 @@ from intent_platform.application.admin_users import (
     AdminUsersUnavailable,
     NewTestUser,
 )
+from intent_platform.application.audit_replay import (
+    AuditReplay,
+    AuditReplayService,
+    AuditReplayUnavailable,
+    ComparativeAuditReplay,
+)
 from intent_platform.application.ingress import (
     IngressConflictError,
     IngressRejectedError,
@@ -62,6 +68,7 @@ from intent_platform.domain.scenario_authoring import (
     ScenarioCompilerCatalog,
     ScenarioDraft,
 )
+from intent_platform.observability import FlowRecorder
 from intent_platform.storage.admin_catalog_mutation_models import (
     PromotionMutationOutcome,
     UserMutationOutcome,
@@ -75,6 +82,7 @@ from intent_platform.storage.identity import UserRecordPage
 from .admin_routes import create_admin_router
 from .dependencies import (
     Clock,
+    get_admin_audit_replay_service,
     get_admin_bonuses_service,
     get_admin_inspection_service,
     get_admin_promotions_service,
@@ -88,6 +96,7 @@ from .models import ApiErrorResponse
 from .routes import router
 from .scenario_editor_models import ScenarioEditorCompiler, ScenarioEditorUnavailable
 from .settings import AppSettings
+from .telemetry import FlowTelemetryMiddleware
 
 
 class _IngressNotComposed:
@@ -133,6 +142,22 @@ class _AdminInspectionNotComposed:
     def get_run(self, *, tenant_id: str, run_id: str) -> RunInspection:
         del tenant_id, run_id
         raise RunInspectionUnavailable("no admin inspection service was composed")
+
+
+class _AdminAuditReplayNotComposed:
+    def replay(self, *, tenant_id: str, run_id: str) -> AuditReplay:
+        del tenant_id, run_id
+        raise AuditReplayUnavailable("no admin audit replay service was composed")
+
+    def compare(
+        self,
+        *,
+        tenant_id: str,
+        baseline_run_id: str,
+        candidate_run_id: str,
+    ) -> ComparativeAuditReplay:
+        del tenant_id, baseline_run_id, candidate_run_id
+        raise AuditReplayUnavailable("no admin audit replay service was composed")
 
 
 class _AdminPromotionsNotComposed:
@@ -348,10 +373,12 @@ def create_app(
     admin_promotions_service: AdminPromotionsService | None = None,
     admin_bonuses_service: AdminBonusesService | None = None,
     admin_inspection_service: RunInspectionService | None = None,
+    admin_audit_replay_service: AuditReplayService | None = None,
     admin_scenario_editor_service: ScenarioEditorCompiler | None = None,
     admin_scenario_lifecycle_service: ScenarioLifecycleService | None = None,
     clock: Clock | None = None,
     lifespan: Lifespan[FastAPI] | None = None,
+    flow_recorder: FlowRecorder | None = None,
 ) -> FastAPI:
     active_settings = settings or AppSettings()
     application = FastAPI(
@@ -372,6 +399,9 @@ def create_app(
     application.state.admin_inspection_service = (
         admin_inspection_service or _AdminInspectionNotComposed()
     )
+    application.state.admin_audit_replay_service = (
+        admin_audit_replay_service or _AdminAuditReplayNotComposed()
+    )
     application.state.admin_scenario_editor_service = (
         admin_scenario_editor_service or _AdminScenarioEditorNotComposed()
     )
@@ -384,6 +414,8 @@ def create_app(
         max_bytes=active_settings.ingress_max_request_bytes,
         simulator_max_bytes=active_settings.simulator_max_request_bytes,
     )
+    if flow_recorder is not None:
+        application.add_middleware(FlowTelemetryMiddleware, recorder=flow_recorder)
     application.include_router(router)
     application.include_router(
         create_admin_router(
@@ -393,6 +425,7 @@ def create_app(
             promotion_service_dependency=get_admin_promotions_service,
             bonus_service_dependency=get_admin_bonuses_service,
             inspection_service_dependency=get_admin_inspection_service,
+            audit_replay_service_dependency=get_admin_audit_replay_service,
             scenario_editor_service_dependency=get_admin_scenario_editor_service,
             scenario_lifecycle_service_dependency=get_admin_scenario_lifecycle_service,
         )

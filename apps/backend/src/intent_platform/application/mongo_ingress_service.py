@@ -14,6 +14,7 @@ from intent_platform.application.ingress import (
     IngressUnavailableError,
 )
 from intent_platform.domain.context import InboundEnvelope
+from intent_platform.observability import current_trace, get_flow_recorder, new_trace
 from intent_platform.storage.errors import (
     DuplicateUserEmail,
     DuplicateUserId,
@@ -84,6 +85,31 @@ class MongoIngressApplicationService:
     def accept(self, envelope: InboundEnvelope) -> IngressResult:
         if not isinstance(envelope, InboundEnvelope):
             raise IngressRejectedError("ingress requires a strict InboundEnvelope")
+        recorder = get_flow_recorder()
+        if recorder is None:
+            return self._accept(envelope)
+        trace = current_trace() or new_trace()
+        result = recorder.observe(
+            event="ingress.accept",
+            stage="ingress",
+            operation=lambda: self._accept(envelope),
+            trace=trace,
+            fields={"tenant_id": envelope.tenant_id},
+        )
+        recorder.emit(
+            event="ingress.accept.outcome",
+            stage="ingress",
+            status=result.disposition.value,
+            trace=trace,
+            tenant_id=envelope.tenant_id,
+            conversation_id=result.conversation_id,
+            receipt_id=result.receipt_id,
+        )
+        return result
+
+    def _accept(self, envelope: InboundEnvelope) -> IngressResult:
+        if not isinstance(envelope, InboundEnvelope):
+            raise IngressRejectedError("ingress requires a strict InboundEnvelope")
         trusted_email = envelope.trusted_lookup_email
         if trusted_email is None:
             raise IngressRejectedError("trusted lookup email is required")
@@ -91,9 +117,24 @@ class MongoIngressApplicationService:
         try:
             ingress_repository = self._ingress_repository_factory(envelope.tenant_id)
             _assert_repository_scope(ingress_repository.tenant_id, envelope.tenant_id)
-            receipt = ingress_repository.get_receipt(
-                source=envelope.source,
-                source_event_id=envelope.source_event_id,
+            recorder = get_flow_recorder()
+            trace = current_trace() or new_trace()
+            receipt = (
+                recorder.observe(
+                    event="ingress.receipt_lookup",
+                    stage="persist",
+                    operation=lambda: ingress_repository.get_receipt(
+                        source=envelope.source,
+                        source_event_id=envelope.source_event_id,
+                    ),
+                    trace=trace,
+                    fields={"tenant_id": envelope.tenant_id},
+                )
+                if recorder is not None
+                else ingress_repository.get_receipt(
+                    source=envelope.source,
+                    source_event_id=envelope.source_event_id,
+                )
             )
             if receipt is not None:
                 return _replay_existing_receipt(
@@ -105,7 +146,19 @@ class MongoIngressApplicationService:
 
             identity_repository = self._identity_repository_factory(envelope.tenant_id)
             _assert_repository_scope(identity_repository.tenant_id, envelope.tenant_id)
-            user = identity_repository.get_active_by_email(trusted_email)
+            user = (
+                recorder.observe(
+                    event="ingress.identity_resolve",
+                    stage="identity",
+                    operation=lambda: identity_repository.get_active_by_email(
+                        trusted_email
+                    ),
+                    trace=trace,
+                    fields={"tenant_id": envelope.tenant_id},
+                )
+                if recorder is not None
+                else identity_repository.get_active_by_email(trusted_email)
+            )
             if user.tenant_id != envelope.tenant_id:
                 raise TenantScopeMismatch(envelope.tenant_id, user.tenant_id)
 
@@ -118,7 +171,17 @@ class MongoIngressApplicationService:
                 identity=identity,
             )
 
-            persisted = ingress_repository.persist(persistence_request)
+            persisted = (
+                recorder.observe(
+                    event="ingress.persist",
+                    stage="persist",
+                    operation=lambda: ingress_repository.persist(persistence_request),
+                    trace=trace,
+                    fields={"tenant_id": envelope.tenant_id},
+                )
+                if recorder is not None
+                else ingress_repository.persist(persistence_request)
+            )
             return _application_result(persisted, tenant_id=envelope.tenant_id)
         except IngressServiceError:
             raise
@@ -177,6 +240,7 @@ def _persistence_request(
         message_text=envelope.message_text,
         received_at=envelope.received_at,
         idempotency_key=envelope.idempotency_key,
+        trace_context=current_trace(),
     )
 
 

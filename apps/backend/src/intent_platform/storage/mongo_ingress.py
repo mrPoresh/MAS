@@ -19,6 +19,8 @@ from intent_platform.domain.assembly import (
 from intent_platform.domain.context import MessageRecord, TurnSnapshot
 from intent_platform.domain.enums import MessageAssemblyDisposition, TurnAssemblyStatus
 from intent_platform.domain.limits import ExecutionLimits
+from intent_platform.observability import current_trace
+from intent_platform.observability.context import TraceContext
 from intent_platform.storage.business_codec import (
     business_document_payload,
     conversation_from_document,
@@ -723,6 +725,9 @@ class MongoIngressRepository:
                     )
 
                 snapshot_document = turn_snapshot_document_payload(snapshot)
+                snapshot_trace = current_trace() or stored.trace_context
+                if snapshot_trace is not None:
+                    snapshot_document["trace_context"] = snapshot_trace.model_dump(mode="python")
                 snapshot_document["_id"] = {
                     "tenant_id": self._tenant_id,
                     "turn_id": snapshot.turn_id,
@@ -875,6 +880,7 @@ class MongoIngressRepository:
                 observed_at=observed_at,
                 limits=limits,
                 session=session,
+                trace_context=event.trace_context,
             )
         else:
             active = self._decode_candidate(active_document)
@@ -930,6 +936,7 @@ class MongoIngressRepository:
                     observed_at=observed_at,
                     limits=limits,
                     session=session,
+                    trace_context=event.trace_context,
                 )
             elif result.disposition == MessageAssemblyDisposition.DUPLICATE:
                 target = active
@@ -975,6 +982,7 @@ class MongoIngressRepository:
         observed_at: datetime,
         limits: ExecutionLimits,
         session: object,
+        trace_context: TraceContext | None,
     ) -> TurnCandidateRecord:
         result = start_candidate(
             message,
@@ -994,6 +1002,7 @@ class MongoIngressRepository:
             available_at=_candidate_due_at(candidate),
             created_at=observed_at,
             updated_at=observed_at,
+            trace_context=current_trace() or trace_context,
         )
         document = ingress_document_payload(record)
         document["_id"] = {
@@ -1112,6 +1121,7 @@ class MongoIngressRepository:
             due_at=persisted_at,
             created_at=persisted_at,
             updated_at=persisted_at,
+            trace_context=request.trace_context,
         )
         event_document = ingress_document_payload(event)
         event_document["_id"] = {
@@ -1135,6 +1145,7 @@ class MongoIngressRepository:
             identity=request.identity,
             received_at=request.received_at,
             persisted_at=persisted_at,
+            trace_context=request.trace_context,
         )
         receipt_document = ingress_document_payload(receipt)
         receipt_document["_id"] = {

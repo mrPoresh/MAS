@@ -21,6 +21,7 @@ from pydantic import (
 from intent_platform.application.admin_bonuses import AdminBonusesService
 from intent_platform.application.admin_promotions import AdminPromotionsService
 from intent_platform.application.admin_users import AdminUsersService
+from intent_platform.application.audit_replay import AuditReplayService
 from intent_platform.application.ingress import IngressService
 from intent_platform.application.run_inspection import RunInspectionService
 from intent_platform.application.scenario_lifecycle import ScenarioLifecycleService
@@ -198,6 +199,10 @@ def get_admin_bonuses_service(request: Request) -> AdminBonusesService:
 
 def get_admin_inspection_service(request: Request) -> RunInspectionService:
     return cast(RunInspectionService, request.app.state.admin_inspection_service)
+
+
+def get_admin_audit_replay_service(request: Request) -> AuditReplayService:
+    return cast(AuditReplayService, request.app.state.admin_audit_replay_service)
 
 
 def get_admin_scenario_editor_service(request: Request) -> ScenarioEditorCompiler:

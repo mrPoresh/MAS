@@ -17,6 +17,7 @@ from intent_platform.domain.base import (
     UtcDateTime,
     fingerprint_text,
 )
+from intent_platform.observability.context import TraceContext
 from intent_platform.storage.identity import normalize_email
 
 SourceName = Annotated[
@@ -80,12 +81,16 @@ class InboundPersistRequest(ContractModel):
     message_text: Annotated[str, StringConstraints(min_length=1, max_length=12_000)]
     received_at: UtcDateTime
     idempotency_key: OpaqueId
+    trace_context: TraceContext | None = Field(default=None, exclude=True)
 
     def idempotency_fingerprint(self) -> Fingerprint:
         """Fingerprint semantic ingress data while ignoring retry arrival time."""
 
         payload = json.dumps(
-            self.model_dump(mode="json", exclude={"received_at"}),
+            self.model_dump(
+                mode="json",
+                exclude={"received_at", "trace_context"},
+            ),
             ensure_ascii=False,
             separators=(",", ":"),
             sort_keys=True,
@@ -119,6 +124,7 @@ class IngressReceiptRecord(ContractModel):
     identity: TrustedIdentityPin
     received_at: UtcDateTime
     persisted_at: UtcDateTime
+    trace_context: TraceContext | None = Field(default=None, exclude=True)
 
     @model_validator(mode="after")
     def validate_timestamps(self) -> IngressReceiptRecord:
@@ -144,6 +150,7 @@ class AssemblySchedulingEvent(ContractModel):
     attempt_count: Annotated[int, Field(ge=0)] = 0
     created_at: UtcDateTime
     updated_at: UtcDateTime
+    trace_context: TraceContext | None = Field(default=None, exclude=True)
 
     @model_validator(mode="after")
     def validate_lifecycle(self) -> AssemblySchedulingEvent:
@@ -195,6 +202,7 @@ class TurnCandidateRecord(ContractModel):
     snapshot_id: OpaqueId | None = None
     created_at: UtcDateTime
     updated_at: UtcDateTime
+    trace_context: TraceContext | None = Field(default=None, exclude=True)
 
     @model_validator(mode="after")
     def validate_storage_envelope(self) -> TurnCandidateRecord:

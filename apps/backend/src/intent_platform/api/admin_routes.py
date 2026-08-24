@@ -33,6 +33,17 @@ from intent_platform.application.admin_users import (
     AdminUsersServiceError,
     AdminUsersUnavailable,
 )
+from intent_platform.application.audit_replay import (
+    AuditReplay,
+    AuditReplayIncomplete,
+    AuditReplayMalformed,
+    AuditReplayMissing,
+    AuditReplayRejected,
+    AuditReplayService,
+    AuditReplayServiceError,
+    AuditReplayUnavailable,
+    ComparativeAuditReplay,
+)
 from intent_platform.application.run_inspection import (
     ConversationDetail,
     ConversationPage,
@@ -94,6 +105,7 @@ ServiceDependency = Callable[..., AdminUsersService]
 PromotionServiceDependency = Callable[..., AdminPromotionsService]
 BonusServiceDependency = Callable[..., AdminBonusesService]
 InspectionServiceDependency = Callable[..., RunInspectionService]
+AuditReplayServiceDependency = Callable[..., AuditReplayService]
 ScenarioEditorServiceDependency = Callable[..., ScenarioEditorCompiler]
 ScenarioLifecycleServiceDependency = Callable[..., ScenarioLifecycleService]
 ClockDependency = Callable[..., Clock]
@@ -107,6 +119,7 @@ def create_admin_router(
     promotion_service_dependency: PromotionServiceDependency | None = None,
     bonus_service_dependency: BonusServiceDependency | None = None,
     inspection_service_dependency: InspectionServiceDependency | None = None,
+    audit_replay_service_dependency: AuditReplayServiceDependency | None = None,
     scenario_editor_service_dependency: ScenarioEditorServiceDependency | None = None,
     scenario_lifecycle_service_dependency: ScenarioLifecycleServiceDependency | None = None,
 ) -> APIRouter:
@@ -164,6 +177,13 @@ def create_admin_router(
 
     if inspection_service_dependency is not None:
         _add_inspection_routes(router, auth_dependency, inspection_service_dependency)
+
+    if audit_replay_service_dependency is not None:
+        _add_audit_replay_routes(
+            router,
+            auth_dependency,
+            audit_replay_service_dependency,
+        )
 
     if scenario_editor_service_dependency is not None:
         _add_scenario_editor_routes(
@@ -492,6 +512,104 @@ def _add_inspection_routes(
             return service.get_run(tenant_id=context.tenant_id, run_id=run_id)
         except Exception as exc:
             return _admin_error_response(exc)
+
+
+def _add_audit_replay_routes(
+    router: APIRouter,
+    auth_dependency: AuthDependency,
+    replay: AuditReplayServiceDependency,
+) -> None:
+    """Expose recorded-output replay only through authenticated GETs."""
+
+    @router.get(
+        "/runs/{run_id}/audit-replay",
+        response_model=AuditReplay,
+        operation_id="replay_admin_run_audit",
+        responses=_documented_error_responses(
+            conflicts=True,
+            missing=True,
+        ),
+    )
+    def replay_admin_run_audit(
+        run_id: Annotated[str, Path(min_length=1, max_length=160)],
+        context: Annotated[AdminTenantContext, Depends(auth_dependency)],
+        service: Annotated[AuditReplayService, Depends(replay)],
+    ) -> AuditReplay | JSONResponse:
+        try:
+            return service.replay(tenant_id=context.tenant_id, run_id=run_id)
+        except Exception as exc:
+            return _audit_replay_error_response(exc)
+
+    @router.get(
+        "/runs/{baseline_run_id}/comparative-replay",
+        response_model=ComparativeAuditReplay,
+        operation_id="compare_admin_run_audits",
+        responses=_documented_error_responses(
+            conflicts=True,
+            missing=True,
+        ),
+    )
+    def compare_admin_run_audits(
+        baseline_run_id: Annotated[str, Path(min_length=1, max_length=160)],
+        candidate_run_id: Annotated[
+            str,
+            Query(min_length=1, max_length=160),
+        ],
+        context: Annotated[AdminTenantContext, Depends(auth_dependency)],
+        service: Annotated[AuditReplayService, Depends(replay)],
+    ) -> ComparativeAuditReplay | JSONResponse:
+        try:
+            return service.compare(
+                tenant_id=context.tenant_id,
+                baseline_run_id=baseline_run_id,
+                candidate_run_id=candidate_run_id,
+            )
+        except Exception as exc:
+            return _audit_replay_error_response(exc)
+
+
+def _audit_replay_error_response(exc: Exception) -> JSONResponse:
+    if isinstance(exc, AuditReplayMissing):
+        return _error_response(
+            status_code=status.HTTP_404_NOT_FOUND,
+            code="audit_replay_not_found",
+            detail="the recorded run does not exist in this tenant",
+        )
+    if isinstance(exc, AuditReplayRejected):
+        return _error_response(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="audit_replay_rejected",
+            detail="the audit replay request is invalid",
+        )
+    if isinstance(exc, AuditReplayIncomplete):
+        return _error_response(
+            status_code=status.HTTP_409_CONFLICT,
+            code="audit_replay_incomplete",
+            detail="the run does not have a complete recorded trajectory",
+        )
+    if isinstance(exc, AuditReplayUnavailable):
+        return _error_response(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="audit_replay_unavailable",
+            detail="recorded outputs are unavailable",
+        )
+    if isinstance(exc, AuditReplayMalformed):
+        return _error_response(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            code="audit_replay_malformed",
+            detail="recorded outputs failed the replay contract",
+        )
+    if isinstance(exc, AuditReplayServiceError):
+        return _error_response(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            code="audit_replay_failed",
+            detail="audit replay failed safely",
+        )
+    return _error_response(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        code="audit_replay_failed",
+        detail="audit replay failed safely",
+    )
 
 
 def _documented_error_responses(

@@ -19,6 +19,7 @@ from intent_platform.application.run_receipt_outcomes import (
 )
 from intent_platform.domain.enums import ActionName, ReceiptStatus
 from intent_platform.domain.execution import ExecutionReceipt
+from intent_platform.observability import current_trace
 from intent_platform.storage.errors import RepositoryContractError
 from intent_platform.storage.outbox_codec import (
     outbox_document_payload,
@@ -361,10 +362,10 @@ class MongoActionOutboxRepository:
             }
         )
         # Validate the complete persisted contract before starting any write.
-        settled_run = RunRecord.model_validate(
-            settled_run.model_dump(mode="python"),
-            strict=True,
-        )
+        settled_values = settled_run.model_dump(mode="python")
+        if settled_run.trace_context is not None:
+            settled_values["trace_context"] = settled_run.trace_context
+        settled_run = RunRecord.model_validate(settled_values, strict=True)
         receipt_record = self._receipt_record(entry, receipt)
         self._insert_exact_receipt(receipt_record, session=session)
 
@@ -417,16 +418,20 @@ class MongoActionOutboxRepository:
         next_available = _require_aware_datetime(available_at, field_name="available_at")
         if next_available < observed_at:
             raise ValueError("available_at cannot precede now")
+        updates: dict[str, object] = {
+            "status": OutboxEntryStatus.PENDING.value,
+            "available_at": next_available,
+            "last_reason_code": _require_reason_code(reason_code),
+            "updated_at": observed_at,
+        }
+        trace = current_trace()
+        if trace is not None:
+            updates["trace_context"] = trace.model_dump(mode="python")
         try:
             document = self._database[_COMMANDS].find_one_and_update(
                 self._leased_filter(safe_command_id, safe_worker_id, observed_at),
                 {
-                    "$set": {
-                        "status": OutboxEntryStatus.PENDING.value,
-                        "available_at": next_available,
-                        "last_reason_code": _require_reason_code(reason_code),
-                        "updated_at": observed_at,
-                    },
+                    "$set": updates,
                     "$unset": {"lease_owner": "", "lease_until": ""},
                 },
                 return_document=True,
@@ -519,6 +524,7 @@ class MongoActionOutboxRepository:
             idempotency_key=receipt.idempotency_key,
             receipt=receipt,
             created_at=receipt.meta.created_at,
+            trace_context=current_trace(),
         )
 
     def _insert_exact_receipt(
@@ -536,7 +542,7 @@ class MongoActionOutboxRepository:
             session=session,
         )
         existing = tuple(item for item in (existing_by_key, existing_by_id) if item is not None)
-        if any(item != record for item in existing):
+        if any(not _same_authoritative_payload(item, record) for item in existing):
             raise OutboxReceiptConflict(self._tenant_id, record.idempotency_key)
         if existing:
             return
@@ -574,6 +580,7 @@ class MongoActionOutboxRepository:
             reply_plan=prepared.reply_plan,
             prepared_delivery=prepared,
             created_at=created_at,
+            trace_context=current_trace(),
         )
         child_document = run_document_payload(child)
         child_document["_id"] = {
@@ -589,6 +596,7 @@ class MongoActionOutboxRepository:
             available_at=created_at,
             created_at=created_at,
             updated_at=created_at,
+            trace_context=current_trace(),
         )
         existing_runs = tuple(
             item
@@ -598,7 +606,7 @@ class MongoActionOutboxRepository:
             )
             if item is not None
         )
-        if any(item != child for item in existing_runs):
+        if any(not _same_authoritative_payload(item, child) for item in existing_runs):
             raise OutboxReceiptConflict(
                 self._tenant_id,
                 prepared.source_receipt.idempotency_key,
@@ -624,7 +632,10 @@ class MongoActionOutboxRepository:
             )
             if item is not None
         )
-        if any(item != child_entry for item in existing_entries):
+        if any(
+            not _same_authoritative_payload(item, child_entry)
+            for item in existing_entries
+        ):
             raise OutboxReceiptConflict(
                 self._tenant_id,
                 prepared.source_receipt.idempotency_key,
@@ -870,3 +881,14 @@ def _is_retryable_transaction_error(exc: Exception) -> bool:
 def _raise_retryable_driver_error(exc: Exception, *, operation: str) -> None:
     if _is_retryable_transaction_error(exc):
         raise OutboxRetryableError(f"Mongo outbox {operation} must be retried") from exc
+
+
+def _same_authoritative_payload(
+    left: ActionOutboxEntry | ExecutionReceiptRecord | RunRecord,
+    right: ActionOutboxEntry | ExecutionReceiptRecord | RunRecord,
+) -> bool:
+    """Telemetry sidecars never participate in business replay identity."""
+
+    return left.model_dump(exclude={"trace_context"}) == right.model_dump(
+        exclude={"trace_context"}
+    )

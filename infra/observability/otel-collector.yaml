@@ -1,0 +1,193 @@
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  file_storage:
+    directory: /var/lib/otelcol/file_storage
+    create_directory: true
+    timeout: 1s
+    max_size: 16777216
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        max_recv_msg_size_mib: 4
+      http:
+        endpoint: 0.0.0.0:4318
+        max_request_body_size: 4194304
+
+  file_log/api:
+    include:
+      - /var/log/intent-platform/api.jsonl
+      - /var/log/intent-platform/api.jsonl.*
+    start_at: beginning
+    poll_interval: 500ms
+    include_file_name: false
+    include_file_path: false
+    max_concurrent_files: 2
+    max_log_size: 1MiB
+    storage: file_storage
+    operators:
+      - type: json_parser
+        parse_to: attributes
+        timestamp:
+          parse_from: attributes.timestamp
+          layout_type: strptime
+          layout: '%Y-%m-%dT%H:%M:%S.%fZ'
+          location: UTC
+        severity:
+          parse_from: attributes.severity
+      - type: add
+        field: resource["service.name"]
+        value: intent-platform-api
+      - type: add
+        field: resource["service.namespace"]
+        value: intent-platform
+
+  file_log/worker:
+    include:
+      - /var/log/intent-platform/worker.jsonl
+      - /var/log/intent-platform/worker.jsonl.*
+    start_at: beginning
+    poll_interval: 500ms
+    include_file_name: false
+    include_file_path: false
+    max_concurrent_files: 2
+    max_log_size: 1MiB
+    storage: file_storage
+    operators:
+      - type: json_parser
+        parse_to: attributes
+        timestamp:
+          parse_from: attributes.timestamp
+          layout_type: strptime
+          layout: '%Y-%m-%dT%H:%M:%S.%fZ'
+          location: UTC
+        severity:
+          parse_from: attributes.severity
+      - type: add
+        field: resource["service.name"]
+        value: intent-platform-worker
+      - type: add
+        field: resource["service.namespace"]
+        value: intent-platform
+
+  # Synthetic receiver used only by the live checkpoint/event-time gate. It
+  # shares the same parser and persistent storage extension as production.
+  file_log/smoke:
+    include:
+      - /var/log/intent-platform/observability-smoke.jsonl
+    start_at: beginning
+    poll_interval: 500ms
+    include_file_name: false
+    include_file_path: false
+    max_concurrent_files: 1
+    max_log_size: 1MiB
+    storage: file_storage
+    operators:
+      - type: json_parser
+        parse_to: attributes
+        timestamp:
+          parse_from: attributes.timestamp
+          layout_type: strptime
+          layout: '%Y-%m-%dT%H:%M:%S.%fZ'
+          location: UTC
+        severity:
+          parse_from: attributes.severity
+      - type: add
+        field: resource["service.name"]
+        value: intent-platform-smoke-file
+      - type: add
+        field: resource["service.namespace"]
+        value: intent-platform
+
+processors:
+  memory_limiter:
+    check_interval: 2s
+    limit_mib: 384
+    spike_limit_mib: 64
+  batch:
+    timeout: 1s
+    send_batch_size: 256
+    send_batch_max_size: 512
+
+exporters:
+  otlp_http/loki:
+    endpoint: http://loki:3100/otlp
+    compression: gzip
+    timeout: 5s
+    sending_queue:
+      enabled: true
+      num_consumers: 2
+      queue_size: 2048
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 5s
+      max_elapsed_time: 30s
+
+  otlp_http/tempo:
+    endpoint: http://tempo:4318
+    compression: gzip
+    timeout: 5s
+    sending_queue:
+      enabled: true
+      num_consumers: 2
+      queue_size: 2048
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 5s
+      max_elapsed_time: 30s
+
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    namespace: mas
+    enable_open_metrics: true
+    send_timestamps: true
+    resource_to_telemetry_conversion:
+      enabled: true
+
+service:
+  extensions:
+    - health_check
+    - file_storage
+  telemetry:
+    logs:
+      level: warn
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    logs:
+      receivers:
+        - file_log/api
+        - file_log/worker
+        - file_log/smoke
+        - otlp
+      processors:
+        - memory_limiter
+        - batch
+      exporters:
+        - otlp_http/loki
+    traces:
+      receivers:
+        - otlp
+      processors:
+        - memory_limiter
+        - batch
+      exporters:
+        - otlp_http/tempo
+    metrics:
+      receivers:
+        - otlp
+      processors:
+        - memory_limiter
+        - batch
+      exporters:
+        - prometheus

@@ -29,6 +29,7 @@ from intent_platform.domain.invariants import (
     InvariantViolation,
     assert_success_response_allowed,
 )
+from intent_platform.observability import current_trace, get_flow_recorder, new_trace
 
 BONUS_REQUEST_ROLE = "bonus_req"
 BONUS_BLOCKED_ROLE = "bonus_blocked"
@@ -482,6 +483,38 @@ class StoreReplyExecutor(_BaseExecutor):
         self._replies = replies
 
     def execute(self, command: ActionCommand, *, now: datetime) -> ExecutionReceipt:
+        recorder = get_flow_recorder()
+        if recorder is None:
+            return self._execute(command, now=now)
+        trace = current_trace() or new_trace()
+        receipt = recorder.observe(
+            event="reply.store",
+            stage="reply_store",
+            operation=lambda: self._execute(command, now=now),
+            trace=trace,
+            fields={
+                "tenant_id": command.meta.tenant_id,
+                "run_id": command.meta.run_id,
+                "command_id": command.command_id,
+                "action_name": command.action.value,
+                "dependency_fingerprint": command.dependency_fingerprint,
+            },
+        )
+        recorder.emit(
+            event="reply.store.outcome",
+            stage="reply_store",
+            status=receipt.status.value,
+            trace=trace,
+            tenant_id=command.meta.tenant_id,
+            run_id=command.meta.run_id,
+            command_id=command.command_id,
+            receipt_id=receipt.receipt_id,
+            action_name=command.action.value,
+            dependency_fingerprint=command.dependency_fingerprint,
+        )
+        return receipt
+
+    def _execute(self, command: ActionCommand, *, now: datetime) -> ExecutionReceipt:
         self._require_command(command)
         arguments = command.arguments
         if not isinstance(arguments, StoreReplyArgs):

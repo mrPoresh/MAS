@@ -18,6 +18,7 @@ from intent_platform.storage.errors import RepositoryContractError
 from intent_platform.storage.mongo_outbox import MongoActionOutboxRepository
 from intent_platform.storage.outbox_codec import (
     outbox_document_payload,
+    outbox_entry_from_document,
     receipt_document_payload,
 )
 from intent_platform.storage.outbox_models import (
@@ -330,6 +331,25 @@ class MongoOutboxLegacyQuarantineTests(unittest.TestCase):
 
 
 class MongoOutboxLeaseTests(unittest.TestCase):
+    def test_malformed_trace_sidecar_does_not_quarantine_a_command(self) -> None:
+        database = _FakeDatabase()
+        repository = _enqueued(database)
+        document = database["action_commands"].documents[0]
+        document["trace_context"] = {"trace_id": "private-malformed-value"}
+
+        decoded = outbox_entry_from_document(document)
+        claimed = repository.claim_due_command(
+            worker_id="worker-1",
+            now=NOW,
+            lease_until=NOW + LEASE,
+        )
+
+        self.assertEqual(COMMAND, decoded.command)
+        self.assertIsNone(decoded.trace_context)
+        assert claimed is not None
+        self.assertEqual(COMMAND, claimed.command)
+        self.assertIsNone(claimed.trace_context)
+
     def test_a_claim_is_atomic_and_counts_its_attempt(self) -> None:
         database = _FakeDatabase()
         repository = _enqueued(database)

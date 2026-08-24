@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import Field, SecretStr, StringConstraints, field_validator, model_validator
@@ -34,6 +35,11 @@ class AppSettings(BaseSettings):
 
     env: RuntimeEnvironment = RuntimeEnvironment.LOCAL
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    log_directory: Path = Path("logs")
+    log_max_bytes: Annotated[int, Field(ge=1_024, le=104_857_600)] = 10_485_760
+    log_backup_count: Annotated[int, Field(ge=1, le=20)] = 5
+    log_console: bool = True
+    otlp_http_endpoint: str | None = None
     # Which brands this deployment serves. Required, and deliberately without a
     # default: a tenant is a security boundary, and a boundary that falls back
     # to "whatever the caller typed" when unset is not one. Until this existed a
@@ -94,6 +100,7 @@ class AppSettings(BaseSettings):
         "local_ingress_token",
         "local_admin_tester_token",
         "local_admin_owner_token",
+        "otlp_http_endpoint",
         mode="before",
     )
     @classmethod

@@ -23,6 +23,7 @@ from intent_platform.application.mongo_ingress_service import (
     MongoIngressApplicationService,
 )
 from intent_platform.domain.context import InboundEnvelope
+from intent_platform.observability import get_flow_recorder
 from intent_platform.storage.errors import (
     DuplicateUserEmail,
     IdentityRepositoryError,
@@ -612,6 +613,47 @@ class RuntimeCompositionTests(unittest.TestCase):
             )
         self.assertNotIn(secret_uri, str(caught.exception))
         self.assertNotIn("runtime-password", str(caught.exception))
+
+    def test_runtime_initialization_failure_closes_optional_telemetry(self) -> None:
+        class Exporter:
+            def __init__(self) -> None:
+                self.close_calls = 0
+
+            def export(self, event: object) -> None:
+                del event
+
+            def close(self) -> None:
+                self.close_calls += 1
+
+        exporter = Exporter()
+
+        def failing_factory(uri: str, **kwargs: object) -> Never:
+            del uri, kwargs
+            raise OSError("unavailable")
+
+        settings = AppSettings.model_validate(
+            {
+                "env": RuntimeEnvironment.TEST,
+                "tenants": ("tenant-a",),
+                "local_ingress_token": SecretStr(TOKEN),
+                "otlp_http_endpoint": "http://127.0.0.1:4318",
+            }
+        )
+
+        with (
+            patch(
+                "intent_platform.api.runtime.OtlpHttpFlowExporter",
+                return_value=exporter,
+            ),
+            self.assertRaisesRegex(RuntimeError, "MongoDB runtime initialization failed"),
+        ):
+            create_runtime_app(
+                settings=settings,
+                mongo_client_factory=failing_factory,
+            )
+
+        self.assertEqual(1, exporter.close_calls)
+        self.assertIsNone(get_flow_recorder())
 
 
 if __name__ == "__main__":

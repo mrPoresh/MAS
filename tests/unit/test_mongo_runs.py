@@ -34,6 +34,7 @@ from intent_platform.domain.read_outcomes import (
     CombinedReadOnlyResponse,
     ResponseIntentPart,
 )
+from intent_platform.observability import TraceContext, new_trace
 from intent_platform.storage.errors import RepositoryContractError
 from intent_platform.storage.ingress_codec import turn_snapshot_document_payload
 from intent_platform.storage.mongo_run_budget import (
@@ -103,8 +104,7 @@ class _Collection:
         for fields in self.unique:
             key = tuple(_field(candidate, field) for field in fields)
             if any(
-                tuple(_field(item, field) for field in fields) == key
-                for item in self.documents
+                tuple(_field(item, field) for field in fields) == key for item in self.documents
             ):
                 raise _DuplicateKeyError(f"duplicate {self.name} {fields}")
         self.documents.append(candidate)
@@ -258,9 +258,16 @@ def _matches(document: Mapping[str, Any], query: Mapping[str, Any]) -> bool:
     return True
 
 
-def _seed(database: _Database, snapshot: TurnSnapshot | None = None) -> TurnSnapshot:
+def _seed(
+    database: _Database,
+    snapshot: TurnSnapshot | None = None,
+    *,
+    trace_context: TraceContext | None = None,
+) -> TurnSnapshot:
     sealed = snapshot if snapshot is not None else _snapshot()
     document = turn_snapshot_document_payload(sealed)
+    if trace_context is not None:
+        document["trace_context"] = trace_context.model_dump(mode="python")
     document["_id"] = {"tenant_id": sealed.tenant_id, "turn_id": sealed.turn_id}
     database["turn_snapshots"].insert_one(document)
     database["conversations"].insert_one(
@@ -271,9 +278,7 @@ def _seed(database: _Database, snapshot: TurnSnapshot | None = None) -> TurnSnap
             "preferred_language": "ru",
             "revision": sealed.conversation_revision,
             "last_message_sequence": sealed.high_watermark,
-            "clarification_episode": ClarificationEpisodeState().model_dump(
-                mode="python"
-            ),
+            "clarification_episode": ClarificationEpisodeState().model_dump(mode="python"),
             "requires_operator": False,
             "operator_required_at": None,
             "created_at": NOW - timedelta(minutes=1),
@@ -356,9 +361,7 @@ def _business_response(
     action: ActionName,
 ) -> CombinedReadOnlyResponse:
     intent_id = (
-        IntentId.BONUS_REQUEST
-        if action == ActionName.REQUEST_BONUS
-        else IntentId.HUMAN_OPERATOR
+        IntentId.BONUS_REQUEST if action == ActionName.REQUEST_BONUS else IntentId.HUMAN_OPERATOR
     )
     part_meta = ArtifactMeta(
         artifact_id="response-part-1",
@@ -543,6 +546,27 @@ class RunRecordTests(unittest.TestCase):
         self.assertEqual("read_only_run_completed", stored.reason_code)
         self.assertIsNone(stored.command)
         self.assertIsNone(stored.reply_plan)
+
+    def test_malformed_trace_sidecar_does_not_quarantine_a_run(self) -> None:
+        database = _Database()
+        repository = self._claimed(database)
+        context, fence = _prepared()
+        repository.record_run(
+            turn_id=context.turn_id,
+            worker_id="worker-1",
+            context=context,
+            fence=fence,
+            reason_code="read_only_run_completed",
+            now=NOW,
+        )
+        database["runs"].documents[0]["trace_context"] = {"trace_id": "private-malformed-value"}
+
+        stored = repository.get_run(run_id=context.run_id)
+
+        assert stored is not None
+        self.assertEqual(context, stored.context)
+        self.assertEqual(fence, stored.fence)
+        self.assertIsNone(stored.trace_context)
 
     def test_an_action_run_and_its_business_command_commit_together(self) -> None:
         database = _Database()
@@ -830,9 +854,7 @@ class RunRecordTests(unittest.TestCase):
         self.assertEqual(NOW, database["conversations"].documents[0]["updated_at"])
         self.assertEqual(
             transition.canonical_fingerprint(),
-            database["turn_snapshots"].documents[0][
-                "clarification_transition_fingerprint"
-            ],
+            database["turn_snapshots"].documents[0]["clarification_transition_fingerprint"],
         )
 
     def test_exact_clarification_replay_is_idempotent(self) -> None:
@@ -922,9 +944,7 @@ class RunRecordTests(unittest.TestCase):
                         current=ClarificationEpisodeState(),
                         started_at=NOW - timedelta(seconds=1),
                     )
-                    conversation["clarification_episode"] = prior.after.model_dump(
-                        mode="python"
-                    )
+                    conversation["clarification_episode"] = prior.after.model_dump(mode="python")
                 before = database.snapshot()
 
                 with self.assertRaises(RunCommitConflict):
@@ -1286,7 +1306,8 @@ class WorkerOverMongoTests(unittest.TestCase):
 
     def test_the_worker_launches_a_sealed_turn_and_records_its_run(self) -> None:
         database = _Database()
-        _seed(database)
+        trace = new_trace(trace_id="9" * 32)
+        _seed(database, trace_context=trace)
         repository = _repository(database)
 
         class _Conversations:
@@ -1330,6 +1351,16 @@ class WorkerOverMongoTests(unittest.TestCase):
         assert stored is not None
         self.assertEqual(2, stored.context.conversation_revision)
         self.assertEqual(RunStatus.VERIFIED, stored.fence.status)
+        assert stored.trace_context is not None
+        self.assertEqual(trace.trace_id, stored.trace_context.trace_id)
+        self.assertEqual(trace.span_id, stored.trace_context.parent_span_id)
+        self.assertNotIn("trace_context", stored.model_dump(mode="python"))
+        self.assertEqual(
+            stored.canonical_fingerprint(),
+            stored.model_copy(
+                update={"trace_context": stored.trace_context.child()}
+            ).canonical_fingerprint(),
+        )
 
 
 def _default_lock(*, tenant_id):  # type: ignore[no-untyped-def]

@@ -16,6 +16,7 @@ from intent_platform.application.turn_worker import (
     TurnAssemblyWorker,
 )
 from intent_platform.domain.assembly import evaluate_candidate, snapshot_candidate
+from intent_platform.observability import TraceContext, new_trace
 from intent_platform.storage.errors import IdentityRepositoryError, InvalidLookupKey
 from intent_platform.storage.ingress_codec import (
     assembly_event_from_document,
@@ -178,8 +179,7 @@ class _FakeCollection:
         for fields in _UNIQUE_KEYS.get(self.name, ()):
             key = tuple(_field(candidate, field) for field in fields)
             if any(
-                item is not exclude
-                and tuple(_field(item, field) for field in fields) == key
+                item is not exclude and tuple(_field(item, field) for field in fields) == key
                 for item in self.documents
             ):
                 raise DuplicateKeyError(f"duplicate {self.name} {fields}")
@@ -294,15 +294,13 @@ def _matches(document: Mapping[str, object], query: Mapping[str, object]) -> boo
     for field, expected in query.items():
         if field == "$or":
             if not isinstance(expected, list) or not any(
-                isinstance(item, Mapping) and _matches(document, item)
-                for item in expected
+                isinstance(item, Mapping) and _matches(document, item) for item in expected
             ):
                 return False
             continue
         if field == "$and":
             if not isinstance(expected, list) or not all(
-                isinstance(item, Mapping) and _matches(document, item)
-                for item in expected
+                isinstance(item, Mapping) and _matches(document, item) for item in expected
             ):
                 return False
             continue
@@ -385,6 +383,7 @@ def request(
     idempotency_key: str | None = None,
     conversation_key: str = "chat-shared",
     identity: TrustedIdentityPin | None = None,
+    trace_context: TraceContext | None = None,
 ) -> InboundPersistRequest:
     return InboundPersistRequest(
         source="test_chat",
@@ -399,6 +398,7 @@ def request(
         message_text=text,
         received_at=received_at or BASE + timedelta(seconds=event - 1),
         idempotency_key=idempotency_key or f"idempotency-{event}",
+        trace_context=trace_context,
     )
 
 
@@ -461,6 +461,75 @@ class MongoIngressTests(unittest.TestCase):
         self.assertEqual("pending", self.database["assembly_events"].documents[0]["status"])
         self.assertEqual(0, self.database["messages"].update_calls)
 
+    def test_trace_sidecar_survives_durable_event_and_candidate_handoffs(self) -> None:
+        trace = new_trace(trace_id="e" * 32)
+        self.repository.persist(request(trace_context=trace))
+
+        receipt = self.repository.get_receipt(
+            source="test_chat",
+            source_event_id="event-1",
+        )
+        self.assertEqual(trace, receipt.trace_context if receipt is not None else None)
+        event = self.repository.claim_due_event(
+            worker_id="worker-1",
+            now=BASE,
+            lease_until=BASE + timedelta(seconds=30),
+        )
+        assert event is not None
+        self.assertEqual(trace, event.trace_context)
+        candidate = self.repository.apply_leased_event(
+            event_id=event.event_id,
+            worker_id="worker-1",
+            observed_at=BASE,
+        )
+        self.assertEqual(trace, candidate.trace_context)
+
+        changed_trace = trace.child(span_id="f" * 16)
+        self.assertEqual(
+            request(trace_context=trace).idempotency_fingerprint(),
+            request(trace_context=changed_trace).idempotency_fingerprint(),
+        )
+        self.assertNotIn(
+            "trace_context",
+            request(trace_context=trace).model_dump(mode="python"),
+        )
+
+    def test_malformed_trace_sidecars_do_not_quarantine_ingress_records(self) -> None:
+        self.repository.persist(request(trace_context=new_trace(trace_id="c" * 32)))
+
+        receipt_document = self.database["ingress_receipts"].documents[0]
+        receipt_document["trace_context"] = {"trace_id": "private-malformed-value"}
+        receipt = self.repository.get_receipt(
+            source="test_chat",
+            source_event_id="event-1",
+        )
+        assert receipt is not None
+        self.assertEqual("tenant-a", receipt.tenant_id)
+        self.assertIsNone(receipt.trace_context)
+
+        event_document = self.database["assembly_events"].documents[0]
+        event_document["trace_context"] = {"trace_id": "private-malformed-value"}
+        event = self.repository.claim_due_event(
+            worker_id="worker-1",
+            now=BASE,
+            lease_until=BASE + timedelta(seconds=30),
+        )
+        assert event is not None
+        self.assertEqual("tenant-a", event.tenant_id)
+        self.assertIsNone(event.trace_context)
+        candidate = self.repository.apply_leased_event(
+            event_id=event.event_id,
+            worker_id="worker-1",
+            observed_at=BASE,
+        )
+        self.assertIsNone(candidate.trace_context)
+
+        candidate_document = self.database["turn_candidates"].documents[0]
+        candidate_document["trace_context"] = {"trace_id": "private-malformed-value"}
+        restored = candidate_record_from_document(candidate_document)
+        self.assertEqual("tenant-a", restored.tenant_id)
+        self.assertIsNone(restored.trace_context)
+
     def test_exact_replay_does_not_bump_or_schedule_again(self) -> None:
         first = self.repository.persist(request())
         replay = self.repository.persist(request())
@@ -473,9 +542,7 @@ class MongoIngressTests(unittest.TestCase):
 
     def test_retry_receive_time_is_not_part_of_semantic_idempotency(self) -> None:
         first = self.repository.persist(request(received_at=BASE))
-        retry = self.repository.persist(
-            request(received_at=BASE + timedelta(seconds=30))
-        )
+        retry = self.repository.persist(request(received_at=BASE + timedelta(seconds=30)))
 
         self.assertTrue(retry.replayed)
         self.assertEqual(first.receipt_id, retry.receipt_id)
@@ -499,9 +566,7 @@ class MongoIngressTests(unittest.TestCase):
             request(2, idempotency_key="idempotency-1"),
         )
         for variant in variants:
-            with self.subTest(variant=variant), self.assertRaises(
-                IngressIdempotencyConflict
-            ):
+            with self.subTest(variant=variant), self.assertRaises(IngressIdempotencyConflict):
                 self.repository.persist(variant)
         self.assertEqual(1, len(self.database["messages"].documents))
 
@@ -967,9 +1032,7 @@ class MongoIngressTests(unittest.TestCase):
         for collection, decoder in decoders.items():
             payload = self.database[collection].documents[0]
             restored = decoder(
-                BSON.encode(payload).decode(
-                    codec_options=CodecOptions(tz_aware=True, tzinfo=UTC)
-                )
+                BSON.encode(payload).decode(codec_options=CodecOptions(tz_aware=True, tzinfo=UTC))
             )
             self.assertEqual(
                 ingress_document_payload(restored),

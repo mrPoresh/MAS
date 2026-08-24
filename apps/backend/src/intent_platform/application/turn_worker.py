@@ -15,6 +15,12 @@ from intent_platform.domain.base import ContractModel, OpaqueId, ReasonCode, Utc
 from intent_platform.domain.context import TurnSnapshot
 from intent_platform.domain.enums import TurnAssemblyStatus
 from intent_platform.domain.limits import ExecutionLimits
+from intent_platform.observability import (
+    TraceContext,
+    activate_trace,
+    get_flow_recorder,
+    new_trace,
+)
 
 _OPAQUE_ID_ADAPTER = TypeAdapter(OpaqueId)
 _UTC_DATETIME_ADAPTER = TypeAdapter(UtcDateTime)
@@ -253,7 +259,40 @@ class TurnAssemblyWorker:
             )
 
         if event is not None:
-            return self._process_event(event, observed_at=observed_at)
+            persisted_trace = getattr(event, "trace_context", None)
+            trace = (
+                persisted_trace
+                if isinstance(persisted_trace, TraceContext)
+                else new_trace()
+            )
+            with activate_trace(trace.child()) as active:
+                recorder = get_flow_recorder()
+                if recorder is None:
+                    return self._process_event(event, observed_at=observed_at)
+                fields = {
+                    "tenant_id": self._tenant_id,
+                    "conversation_id": event.conversation_id,
+                    "worker_id": self._worker_id,
+                    "attempt": getattr(event, "attempt_count", None),
+                }
+                with recorder.stage(
+                    event="assembly.event",
+                    stage="assemble",
+                    trace=active,
+                    fields=fields,
+                ):
+                    outcome = self._process_event(event, observed_at=observed_at)
+                recorder.emit(
+                    event="assembly.event.outcome",
+                    stage="assemble",
+                    status=outcome.disposition.value,
+                    trace=active,
+                    tenant_id=self._tenant_id,
+                    conversation_id=outcome.conversation_id,
+                    turn_id=outcome.turn_id,
+                    worker_id=self._worker_id,
+                )
+                return outcome
 
         try:
             record = self._repository.claim_due_candidate(
@@ -271,7 +310,38 @@ class TurnAssemblyWorker:
                 disposition=TurnAssemblyTickDisposition.IDLE,
                 tenant_id=self._tenant_id,
             )
-        return self._process_candidate(record, observed_at=observed_at)
+        persisted_trace = getattr(record, "trace_context", None)
+        trace = (
+            persisted_trace if isinstance(persisted_trace, TraceContext) else new_trace()
+        )
+        with activate_trace(trace.child()) as active:
+            recorder = get_flow_recorder()
+            if recorder is None:
+                return self._process_candidate(record, observed_at=observed_at)
+            fields = {
+                "tenant_id": self._tenant_id,
+                "conversation_id": record.conversation_id,
+                "turn_id": record.turn_id,
+                "worker_id": self._worker_id,
+            }
+            with recorder.stage(
+                event="assembly.candidate",
+                stage="assemble",
+                trace=active,
+                fields=fields,
+            ):
+                outcome = self._process_candidate(record, observed_at=observed_at)
+            recorder.emit(
+                event="assembly.candidate.outcome",
+                stage="assemble",
+                status=outcome.disposition.value,
+                trace=active,
+                tenant_id=self._tenant_id,
+                conversation_id=outcome.conversation_id,
+                turn_id=outcome.turn_id,
+                worker_id=self._worker_id,
+            )
+            return outcome
 
     def _process_event(
         self,

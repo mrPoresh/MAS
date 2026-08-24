@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import Field, SecretStr, StringConstraints, field_validator, model_validator
@@ -28,6 +29,7 @@ class WorkerSettings(BaseSettings):
 
     worker_tenants: Annotated[tuple[TenantId, ...], NoDecode]
     worker_id: WorkerId
+    env: Literal["local", "test", "development", "production"] = "local"
     worker_poll_seconds: Annotated[
         float,
         Field(gt=0, le=60, allow_inf_nan=False),
@@ -57,6 +59,18 @@ class WorkerSettings(BaseSettings):
         StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,62}$"),
     ] = "intent_platform"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    log_directory: Path = Path("logs")
+    log_max_bytes: Annotated[int, Field(ge=1_024, le=104_857_600)] = 10_485_760
+    log_backup_count: Annotated[int, Field(ge=1, le=20)] = 5
+    log_console: bool = True
+    otlp_http_endpoint: str | None = None
+
+    @field_validator("otlp_http_endpoint", mode="before")
+    @classmethod
+    def empty_endpoint_is_unset(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @field_validator("worker_tenants", mode="before")
     @classmethod

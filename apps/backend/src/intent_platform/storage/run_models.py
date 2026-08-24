@@ -19,6 +19,7 @@ from intent_platform.domain.context import RunContext, TurnSnapshot
 from intent_platform.domain.delivery import ReplyPlan
 from intent_platform.domain.enums import ActionName, ReceiptStatus, RunStatus
 from intent_platform.domain.execution import ActionCommand, ExecutionReceipt
+from intent_platform.observability.context import TraceContext
 
 
 class SealedTurnRecord(ContractModel):
@@ -41,6 +42,7 @@ class SealedTurnRecord(ContractModel):
     lease_until: UtcDateTime | None = None
     dead_lettered_at: UtcDateTime | None = None
     last_reason_code: ReasonCode | None = None
+    trace_context: TraceContext | None = Field(default=None, exclude=True)
 
     @model_validator(mode="after")
     def validate_envelope(self) -> SealedTurnRecord:
@@ -87,6 +89,7 @@ class RunRecord(ContractModel):
     receipt: ExecutionReceipt | None = None
     audit: RunAudit | None = None
     created_at: UtcDateTime
+    trace_context: TraceContext | None = Field(default=None, exclude=True)
 
     @model_validator(mode="after")
     def validate_record(self) -> RunRecord:

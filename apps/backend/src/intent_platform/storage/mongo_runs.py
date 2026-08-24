@@ -18,6 +18,7 @@ from intent_platform.domain.context import RunContext
 from intent_platform.domain.delivery import ReplyPlan
 from intent_platform.domain.enums import ActionName
 from intent_platform.domain.execution import ActionCommand
+from intent_platform.observability import current_trace
 from intent_platform.storage.business_codec import conversation_from_document
 from intent_platform.storage.business_models import ConversationRecord
 from intent_platform.storage.errors import RepositoryContractError
@@ -214,6 +215,7 @@ class MongoSealedTurnRepository:
             reply_plan=reply_plan,
             audit=audit,
             created_at=observed_at,
+            trace_context=current_trace(),
         )
         document = run_document_payload(record)
         document["_id"] = {"tenant_id": self._tenant_id, "run_id": record.run_id}
@@ -227,6 +229,7 @@ class MongoSealedTurnRepository:
                 available_at=observed_at,
                 created_at=observed_at,
                 updated_at=observed_at,
+                trace_context=current_trace(),
             )
             if command is not None
             else None
@@ -684,7 +687,10 @@ class MongoSealedTurnRepository:
         *,
         turn_id: str,
     ) -> None:
-        if existing.model_copy(update={"created_at": proposed.created_at}) != proposed:
+        replay = existing.model_copy(update={"created_at": proposed.created_at})
+        if replay.model_dump(exclude={"trace_context"}) != proposed.model_dump(
+            exclude={"trace_context"}
+        ):
             raise RunCommitConflict(
                 self._tenant_id,
                 turn_id,
@@ -743,6 +749,15 @@ class MongoSealedTurnRepository:
         next_available = _require_aware_datetime(available_at, field_name="available_at")
         if next_available < observed_at:
             raise ValueError("available_at cannot precede now")
+        updates: dict[str, object] = {
+            "available_at": next_available,
+            "last_reason_code": _require_reason_code(reason_code),
+            "lease_owner": None,
+            "lease_until": None,
+        }
+        trace = current_trace()
+        if trace is not None:
+            updates["trace_context"] = trace.model_dump(mode="python")
         document = self._database[_SNAPSHOTS].find_one_and_update(
             tenant_filter(
                 self._tenant_id,
@@ -753,12 +768,7 @@ class MongoSealedTurnRepository:
                 },
             ),
             {
-                "$set": {
-                    "available_at": next_available,
-                    "last_reason_code": _require_reason_code(reason_code),
-                    "lease_owner": None,
-                    "lease_until": None,
-                },
+                "$set": updates,
             },
             return_document=True,
         )

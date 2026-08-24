@@ -36,6 +36,14 @@ from intent_platform.domain.read_outcomes import (
 from intent_platform.domain.retrieval import ReadCallResult, ReadCallSpec
 from intent_platform.domain.run import RunUsage
 from intent_platform.domain.scenarios import ReadToolDefinition
+from intent_platform.observability import (
+    TraceContext,
+    activate_trace,
+    bind_current_context,
+    current_trace,
+    get_flow_recorder,
+    new_trace,
+)
 
 
 class ReadRegistryError(LookupError):
@@ -373,11 +381,14 @@ class ReadExecutor:
         try:
             futures = tuple(
                 pool.submit(
-                    self._invoke,
-                    context,
-                    call,
-                    contracts_by_id[call.call_id],
-                    registrations[call.call_id],
+                    bind_current_context(
+                        self._invoke_observed,
+                        context,
+                        call,
+                        contracts_by_id[call.call_id],
+                        registrations[call.call_id],
+                        _read_trace(),
+                    )
                 )
                 for call in calls
             )
@@ -408,6 +419,40 @@ class ReadExecutor:
             # timeout may finish in the background, but it cannot hold the API
             # response or mutate application state.
             pool.shutdown(wait=False, cancel_futures=True)
+
+    @staticmethod
+    def _invoke_observed(
+        context: RunContext,
+        call: ReadCallSpec,
+        contract: PlannedReadContract,
+        registration: RegisteredReadTool,
+        trace: TraceContext,
+    ) -> ReadToolOutput:
+        with activate_trace(trace):
+            recorder = get_flow_recorder()
+            if recorder is None:
+                return ReadExecutor._invoke(context, call, contract, registration)
+            with recorder.stage(
+                event="read.call",
+                stage="read_execute",
+                trace=trace,
+                fields={
+                    "tenant_id": context.tenant_id,
+                    "run_id": context.run_id,
+                    "call_id": call.call_id,
+                },
+            ):
+                output = ReadExecutor._invoke(context, call, contract, registration)
+            recorder.emit(
+                event="read.call.outcome",
+                stage="read_execute",
+                status=output.result.status.value,
+                trace=trace,
+                tenant_id=context.tenant_id,
+                run_id=context.run_id,
+                call_id=call.call_id,
+            )
+            return output
 
     @staticmethod
     def _invoke(
@@ -441,6 +486,11 @@ class ReadExecutor:
             output,
         )
         return output
+
+
+def _read_trace() -> TraceContext:
+    parent = current_trace()
+    return parent.child() if parent is not None else new_trace()
 
 
 def _validate_and_build_waves(batch: PlannedReadBatch) -> tuple[tuple[str, ...], ...]:

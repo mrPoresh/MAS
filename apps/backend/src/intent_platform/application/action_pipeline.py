@@ -23,6 +23,7 @@ from intent_platform.domain.base import (
     ContractModel,
     OpaqueId,
     ReasonCode,
+    VersionedRef,
     fingerprint_text,
 )
 from intent_platform.domain.context import RunContext
@@ -38,6 +39,7 @@ from intent_platform.domain.evidence import EvidenceItem
 from intent_platform.domain.execution import ActionCommand
 from intent_platform.domain.invariants import expected_idempotency_key
 from intent_platform.domain.state_machine import InvalidRunTransition, assert_run_transition
+from intent_platform.observability import current_trace, get_flow_recorder, new_trace
 
 
 class ActionPipelineError(RuntimeError):
@@ -131,13 +133,52 @@ class ActionPipeline:
         if active_run.status != RunStatus.VERIFIED:
             raise ActionPipelineError("action pipeline requires a verified run")
 
-        proposed = self._proposer.propose(
-            context,
-            verification,
-            evidence_items,
-            now=now,
+        recorder = get_flow_recorder()
+        trace = current_trace() or new_trace()
+        common = {
+            "tenant_id": context.tenant_id,
+            "conversation_id": context.conversation_id,
+            "turn_id": context.turn_id,
+            "run_id": context.run_id,
+            "verification_ref": verification.meta.artifact_id,
+            "verdict_refs": tuple(
+                item.meta.artifact_id for item in verification.intent_results
+            ),
+            "evidence_refs": tuple(item.meta.artifact_id for item in evidence_items),
+            "policy_refs": tuple(_telemetry_ref(item) for item in verification.policy_refs),
+            "verification_decision": verification.aggregate_decision.value,
+            "dependency_fingerprint": context.dependency_lock.canonical_fingerprint(),
+        }
+        proposed = (
+            recorder.observe(
+                event="action.propose",
+                stage="propose",
+                operation=lambda: self._proposer.propose(
+                    context,
+                    verification,
+                    evidence_items,
+                    now=now,
+                ),
+                trace=trace,
+                fields=common,
+            )
+            if recorder is not None
+            else self._proposer.propose(
+                context,
+                verification,
+                evidence_items,
+                now=now,
+            )
         )
         if proposed.disposition == ProposalDisposition.NO_ACTION:
+            if recorder is not None:
+                recorder.emit_metadata(
+                    event="action.propose.outcome",
+                    stage="propose",
+                    status="no_action",
+                    trace=trace,
+                    fields=common,
+                )
             return ActionPipelineOutcome(
                 disposition=ActionPipelineDisposition.NO_ACTION,
                 reason_code=proposed.reason_code,
@@ -153,13 +194,46 @@ class ActionPipeline:
         )
         proposed_fence = _advance(active_run, RunStatus.PROPOSED)
 
-        authorization = self._engine.authorize(
-            context,
-            proposal,
-            now=now,
-            approval=approval,
-            approver_principal=approver_principal,
+        authorization = (
+            recorder.observe(
+                event="action.authorize",
+                stage="authorize",
+                operation=lambda: self._engine.authorize(
+                    context,
+                    proposal,
+                    now=now,
+                    approval=approval,
+                    approver_principal=approver_principal,
+                ),
+                trace=trace,
+                fields={**common, "proposal_id": proposal.proposal_id},
+            )
+            if recorder is not None
+            else self._engine.authorize(
+                context,
+                proposal,
+                now=now,
+                approval=approval,
+                approver_principal=approver_principal,
+            )
         )
+        if recorder is not None:
+            recorder.emit_metadata(
+                event="action.authorize.outcome",
+                stage="authorize",
+                status=authorization.decision.value,
+                trace=trace,
+                fields={
+                    **common,
+                    "proposal_id": proposal.proposal_id,
+                    "authorization_id": authorization.authorization_id,
+                    "authorization_decision": authorization.decision.value,
+                    "action_name": proposal.action.value,
+                    "policy_refs": tuple(
+                        _telemetry_ref(item) for item in authorization.policy_refs
+                    ),
+                },
+            )
         if authorization.decision != AuthorizationDecision.ALLOWED:
             approval_required = (
                 authorization.decision == AuthorizationDecision.APPROVAL_REQUIRED
@@ -200,7 +274,28 @@ class ActionPipeline:
             approval=approval,
             approver_principal=approver_principal,
         )
-        commit = self._gate.commit(context, chain, active_run=authorized_fence, now=now)
+        commit = (
+            recorder.observe(
+                event="action.enqueue",
+                stage="enqueue",
+                operation=lambda: self._gate.commit(
+                    context,
+                    chain,
+                    active_run=authorized_fence,
+                    now=now,
+                ),
+                trace=trace,
+                fields={
+                    **common,
+                    "proposal_id": proposal.proposal_id,
+                    "authorization_id": authorization.authorization_id,
+                    "command_id": command.command_id,
+                    "action_name": command.action.value,
+                },
+            )
+            if recorder is not None
+            else self._gate.commit(context, chain, active_run=authorized_fence, now=now)
+        )
         if commit.disposition != ActionCommitDisposition.COMMITTED:
             return ActionPipelineOutcome(
                 disposition=ActionPipelineDisposition.COMMIT_REFUSED,
@@ -213,6 +308,22 @@ class ActionPipeline:
                 commit=commit,
             )
         assert commit.committed_fence is not None
+
+        if recorder is not None:
+            recorder.emit_metadata(
+                event="action.enqueue.outcome",
+                stage="enqueue",
+                status="enqueued",
+                trace=trace,
+                fields={
+                    **common,
+                    "proposal_id": proposal.proposal_id,
+                    "authorization_id": authorization.authorization_id,
+                    "command_id": command.command_id,
+                    "authorization_decision": authorization.decision.value,
+                    "action_name": command.action.value,
+                },
+            )
 
         return ActionPipelineOutcome(
             disposition=ActionPipelineDisposition.ENQUEUED,
@@ -237,6 +348,12 @@ def _advance(fence: ActiveRunFence, target: RunStatus) -> ActiveRunFence:
     return fence.model_copy(
         update={"status": target, "run_revision": fence.run_revision + 1}
     )
+
+
+def _telemetry_ref(ref: VersionedRef) -> str:
+    # The fingerprint pins the exact version without copying potentially
+    # free-form definition/version text into an operational log.
+    return f"{ref.kind}.{ref.fingerprint}"
 
 
 def _build_command(

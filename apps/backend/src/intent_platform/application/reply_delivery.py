@@ -51,6 +51,7 @@ from intent_platform.domain.enums import (
 from intent_platform.domain.execution import ActionCommand, ExecutionReceipt
 from intent_platform.domain.policies import ActionPolicy
 from intent_platform.domain.read_outcomes import CombinedReadOnlyResponse
+from intent_platform.observability import current_trace, get_flow_recorder, new_trace
 
 SupportedReplyLanguage = Literal["en", "pl", "de", "ru"]
 SupportedBusinessAction = Literal[
@@ -523,6 +524,70 @@ def prepare_receipt_backed_delivery(
 ) -> PreparedDeliveryRun:
     """Build one deterministic, command-ready delivery child without performing I/O."""
 
+    recorder = get_flow_recorder()
+    if recorder is None:
+        return _prepare_receipt_backed_delivery(
+            parent_context,
+            reply_plan,
+            source_command,
+            source_receipt,
+            now,
+        )
+    trace = current_trace() or new_trace()
+    prepared = recorder.observe(
+        event="delivery.project",
+        stage="delivery_projection",
+        operation=lambda: _prepare_receipt_backed_delivery(
+            parent_context,
+            reply_plan,
+            source_command,
+            source_receipt,
+            now,
+        ),
+        trace=trace,
+        fields={
+            "tenant_id": parent_context.tenant_id,
+            "conversation_id": parent_context.conversation_id,
+            "turn_id": parent_context.turn_id,
+            "run_id": parent_context.run_id,
+            "command_id": source_command.command_id,
+            "receipt_id": source_receipt.receipt_id,
+            "response_refs": (reply_plan.meta.artifact_id,),
+            "dependency_fingerprint": parent_context.dependency_lock.canonical_fingerprint(),
+        },
+    )
+    recorder.emit(
+        event="delivery.project.outcome",
+        stage="delivery_projection",
+        status="completed",
+        trace=trace,
+        tenant_id=prepared.child_context.tenant_id,
+        conversation_id=prepared.child_context.conversation_id,
+        turn_id=prepared.child_context.turn_id,
+        run_id=prepared.child_context.run_id,
+        proposal_id=prepared.proposal.proposal_id,
+        authorization_id=prepared.authorization.authorization_id,
+        command_id=prepared.command.command_id,
+        receipt_id=source_receipt.receipt_id,
+        response_refs=(prepared.reply_plan.meta.artifact_id,),
+        authorization_decision=prepared.authorization.decision.value,
+        action_name=prepared.command.action.value,
+        policy_refs=tuple(
+            _telemetry_ref(item) for item in prepared.authorization.policy_refs
+        ),
+        dependency_fingerprint=prepared.child_context.dependency_lock.canonical_fingerprint(),
+    )
+    return prepared
+
+
+def _prepare_receipt_backed_delivery(
+    parent_context: RunContext,
+    reply_plan: ReplyPlan,
+    source_command: ActionCommand,
+    source_receipt: ExecutionReceipt,
+    now: datetime,
+) -> PreparedDeliveryRun:
+
     prepared_at = _as_utc(now, label="delivery preparation clock")
     if source_command.action not in _ACTION_INTENTS:
         raise ValueError("StoreReply and unsupported actions cannot spawn delivery children")
@@ -697,6 +762,10 @@ def _success_template(action: ActionName, language: str) -> SuccessReplyTemplate
             raise ValueError("action has no final-success reply template")
         raise ValueError("reply language is not allowlisted")
     return match
+
+
+def _telemetry_ref(ref: VersionedRef) -> str:
+    return f"{ref.kind}.{ref.fingerprint}"
 
 
 def _delivery_policy(context: RunContext) -> ActionPolicy:

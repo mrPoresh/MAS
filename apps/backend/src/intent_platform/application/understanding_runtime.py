@@ -17,6 +17,7 @@ from intent_platform.application.model_gateway import (
     ModelUsageMetadata,
     ModelUsageTotals,
     StructuredModelRequest,
+    StructuredModelResponse,
 )
 from intent_platform.domain.base import (
     ArtifactMeta,
@@ -28,6 +29,7 @@ from intent_platform.domain.base import (
 from intent_platform.domain.context import RunContext
 from intent_platform.domain.enums import IntentId, SemanticStatus
 from intent_platform.domain.inference import EntityValue, IntentHypothesis, UnderstandingResult
+from intent_platform.observability import current_trace, get_flow_recorder, new_trace
 
 
 class UnderstandingEntityOutput(ContractModel):
@@ -344,7 +346,11 @@ class UnderstandingRuntime:
                 repair_feedback=repair_feedback,
             )
             try:
-                response = self._gateway.invoke(request)
+                response = self._invoke_gateway_observed(
+                    request,
+                    context=context,
+                    attempt_number=attempt_number,
+                )
             except Exception:
                 attempts.append(
                     ModelAttemptRecord(
@@ -404,6 +410,49 @@ class UnderstandingRuntime:
             else UnderstandingFailureReason.GATEWAY_UNAVAILABLE
         )
         return self._failure(reason, attempts)
+
+    def _invoke_gateway_observed(
+        self,
+        request: StructuredModelRequest,
+        *,
+        context: RunContext,
+        attempt_number: int,
+    ) -> StructuredModelResponse:
+        recorder = get_flow_recorder()
+        if recorder is None:
+            return self._gateway.invoke(request)
+        parent = current_trace() or new_trace()
+        fields = {
+            "tenant_id": context.tenant_id,
+            "run_id": context.run_id,
+            "attempt": attempt_number,
+            "model_call_count": 1,
+            "dependency_fingerprint": context.dependency_lock.canonical_fingerprint(),
+        }
+        with recorder.stage(
+            event="model.call",
+            stage="understand",
+            trace=parent,
+            fields=fields,
+        ):
+            response = self._gateway.invoke(request)
+        usage = response.usage
+        recorder.emit(
+            event="model.call.usage",
+            stage="understand",
+            status="completed",
+            trace=parent,
+            tenant_id=context.tenant_id,
+            run_id=context.run_id,
+            attempt=attempt_number,
+            model_call_count=1,
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            cached_input_tokens=usage.cached_input_tokens,
+            cost_microunits=usage.cost_microunits,
+            dependency_fingerprint=context.dependency_lock.canonical_fingerprint(),
+        )
+        return response
 
     @staticmethod
     def _usage(attempts: tuple[ModelAttemptRecord, ...]) -> ModelUsageTotals:
