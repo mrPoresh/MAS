@@ -15,6 +15,7 @@ from intent_platform.application.ingress import IngressService
 from intent_platform.application.run_inspection import RunInspectionService
 from intent_platform.application.simulator import SimulatorServicePort
 
+from .scenario_editor_models import ScenarioEditorCompiler
 from .settings import AppSettings, RuntimeEnvironment
 
 Clock = Callable[[], datetime]
@@ -95,6 +96,13 @@ def get_admin_promotions_service(request: Request) -> AdminPromotionsService:
 
 def get_admin_inspection_service(request: Request) -> RunInspectionService:
     return cast(RunInspectionService, request.app.state.admin_inspection_service)
+
+
+def get_admin_scenario_editor_service(request: Request) -> ScenarioEditorCompiler:
+    return cast(
+        ScenarioEditorCompiler,
+        request.app.state.admin_scenario_editor_service,
+    )
 
 
 def get_clock(request: Request) -> Clock:

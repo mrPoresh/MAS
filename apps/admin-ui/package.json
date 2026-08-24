@@ -28,13 +28,5 @@
   },
   "engines": {
     "node": ">=20.19 <21 || >=22.12 <23 || >=24 <25"
-  },
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "@parcel/watcher",
-      "esbuild",
-      "lmdb",
-      "msgpackr-extract"
-    ]
   }
 }

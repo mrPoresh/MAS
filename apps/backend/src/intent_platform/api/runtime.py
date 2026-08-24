@@ -49,6 +49,10 @@ from intent_platform.application.read_only_runtime import ReadOnlyIntentRuntime
 from intent_platform.application.read_only_verifier import DeterministicReadOnlyVerifier
 from intent_platform.application.read_planner import ReadPlanner, ScenarioResolver
 from intent_platform.application.run_inspection import RunInspectionApplicationService
+from intent_platform.application.scenario_compiler import (
+    ScenarioCompiler,
+    default_scenario_compiler,
+)
 from intent_platform.application.simulator import (
     InMemorySimulationRunClaims,
     ReadOnlySimulatorService,
@@ -60,6 +64,11 @@ from intent_platform.application.simulator import (
 )
 from intent_platform.application.understanding_runtime import UnderstandingRuntime
 from intent_platform.domain.context import RunContext
+from intent_platform.domain.scenario_authoring import (
+    ScenarioCompilation,
+    ScenarioCompilerCatalog,
+    ScenarioDraft,
+)
 from intent_platform.storage.errors import (
     IdentityRepositoryError,
     InactiveUser,
@@ -92,6 +101,37 @@ class _SharedMongoClient(Protocol):
 
 
 MongoClientFactory = Callable[..., _SharedMongoClient]
+
+
+class _TenantScenarioEditorCompiler:
+    """Build the exact code-owned compiler for each authenticated tenant."""
+
+    def __init__(self, *, model_name: str, max_output_tokens: int) -> None:
+        self._model_name = model_name
+        self._max_output_tokens = max_output_tokens
+
+    def catalog_for(self, tenant_id: str) -> ScenarioCompilerCatalog:
+        return self._for_tenant(tenant_id).catalog_for(tenant_id)
+
+    def compile(
+        self,
+        *,
+        tenant_id: str,
+        draft: ScenarioDraft,
+        created_at: datetime,
+    ) -> ScenarioCompilation:
+        return self._for_tenant(tenant_id).compile(
+            tenant_id=tenant_id,
+            draft=draft,
+            created_at=created_at,
+        )
+
+    def _for_tenant(self, tenant_id: str) -> ScenarioCompiler:
+        return default_scenario_compiler(
+            tenant_id,
+            model_name=self._model_name,
+            max_output_tokens=self._max_output_tokens,
+        )
 
 
 class _MongoSimulatorIdentity:
@@ -305,6 +345,10 @@ def create_runtime_app(
             tenant_id=tenant_id,
         ),
     )
+    admin_scenario_editor_service = _TenantScenarioEditorCompiler(
+        model_name=active_settings.openai_model,
+        max_output_tokens=active_settings.openai_max_output_tokens,
+    )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -327,6 +371,7 @@ def create_runtime_app(
             admin_users_service=admin_users_service,
             admin_promotions_service=admin_promotions_service,
             admin_inspection_service=admin_inspection_service,
+            admin_scenario_editor_service=admin_scenario_editor_service,
             lifespan=lifespan,
         )
     except Exception:

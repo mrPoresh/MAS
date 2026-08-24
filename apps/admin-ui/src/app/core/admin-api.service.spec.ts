@@ -147,4 +147,70 @@ describe('AdminApiService', () => {
       intent_results: [],
     });
   });
+
+  it('loads the tenant-filtered scenario editor catalog', () => {
+    api.getScenarioEditorCatalog().subscribe();
+
+    const request = http.expectOne('/api/v1/admin/scenario-editor/catalog');
+    expect(request.request.method).toBe('GET');
+    request.flush({
+      tenant_id: 'tenant-a',
+      compiler_ref: {
+        kind: 'scenario-compiler',
+        definition_id: 'bounded',
+        version: '1.0.0',
+        fingerprint: 'a'.repeat(64),
+      },
+      base_profiles: [],
+      tools: [],
+      ceilings: {
+        max_intents_per_run: 3,
+        max_read_calls_per_run: 4,
+        max_parallel_reads_per_run: 4,
+      },
+    });
+  });
+
+  it('posts only the structured scenario draft to the compiler', () => {
+    const payload = {
+      definition_id: 'customer-support',
+      version: '1.0.0',
+      base_profile_id: 'read-only',
+      supported_intents: ['greeting' as const],
+      read_bindings: [],
+    };
+    api.compileScenarioDraft(payload).subscribe();
+
+    const request = http.expectOne('/api/v1/admin/scenario-editor/compile');
+    expect(request.request.method).toBe('POST');
+    expect(request.request.body).toEqual(payload);
+    expect(request.request.body).not.toHaveProperty('tenant_id');
+    expect(request.request.body).not.toHaveProperty('lifecycle_status');
+    expect(request.request.body).not.toHaveProperty('publication_status');
+    request.flush({
+      status: 'rejected',
+      audit_trace: {
+        compilation_id: 'compile-1',
+        tenant_id: 'tenant-a',
+        compiler_ref: {
+          kind: 'scenario-compiler',
+          definition_id: 'bounded',
+          version: '1.0.0',
+          fingerprint: 'a'.repeat(64),
+        },
+        base_profile_id: 'read-only',
+        draft_fingerprint: 'b'.repeat(64),
+        catalog_fingerprint: 'c'.repeat(64),
+        created_at: '2026-08-24T12:00:00Z',
+      },
+      diagnostics: [
+        {
+          code: 'unsupported_intent',
+          path: ['supported_intents', '0'],
+          message: 'Intent is outside the profile.',
+        },
+      ],
+      scenario: null,
+    });
+  });
 });

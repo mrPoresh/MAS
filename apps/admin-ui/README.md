@@ -9,7 +9,8 @@ contains:
 - tenant-scoped promotion catalog create/list/enable controls;
 - persist-first live chat and conversation/turn inspection;
 - a bounded run inspector for verification, authorization, commands, and receipts;
-- a read-only message/history simulator with an allowlisted trace view.
+- a read-only message/history simulator with an allowlisted trace view;
+- a structured, compile-only Scenario Editor backed by a tenant-filtered allowlist.
 
 The visual hierarchy follows the useful parts of `C:\Work\auto-support\admin-ui`, but this app does
 not include Firebase, hostname-based auth bypasses, numeric domain IDs, legacy support models, or a
@@ -57,6 +58,8 @@ any application service is called.
 - `GET /v1/admin/conversations/{conversation_id}`
 - `GET /v1/admin/runs/{run_id}`
 - `POST /v1/admin/simulator/runs`
+- `GET /v1/admin/scenario-editor/catalog`
+- `POST /v1/admin/scenario-editor/compile`
 - `POST /v1/ingress/messages`
 
 User amounts are decimal strings. IDs, tenant scope, revisions, and timestamps are server-owned.
@@ -64,8 +67,13 @@ The simulator request carries stable simulation/conversation/message IDs, up to 
 and one to ten current-turn fragments. Its inspector renders only the explicit safe response DTO;
 it never dumps arbitrary provider or repository payloads.
 
-The simulator is deliberately unavailable in the backend's production environment. The UI has no
-raw scenario/policy editor, arbitrary endpoint runner, or secret-bearing configuration surface.
+The simulator is deliberately unavailable in the backend's production environment. The Scenario
+Editor accepts only structured selections from exact server-owned
+`intent + tool + purpose` capabilities and their pinned schema/artifact metadata.
+Compilation is side-effect free and always returns either typed diagnostics or an immutable
+`inactive` + `draft` scenario with an audit trace. This slice cannot store, publish, activate,
+revoke, resolve, or execute a compiled result. The UI has no raw scenario/policy editor, arbitrary
+endpoint runner, or secret-bearing configuration surface.
 
 ## Verification
 
@@ -76,4 +84,5 @@ corepack pnpm build
 
 Tests cover runtime configuration, session-only credential storage, header isolation, exact API
 query/header contracts, tenant mismatch handling, page state, payload parsing, and simulator and
-ingress ceilings.
+ingress ceilings. Scenario Editor tests cover exact catalog-derived payloads, typed diagnostics,
+safe lifecycle display, request invalidation on tenant changes, and bounded client-side validation.

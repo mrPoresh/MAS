@@ -32,6 +32,10 @@ from intent_platform.application.run_inspection import (
     RunInspectionServiceError,
     RunInspectionUnavailable,
 )
+from intent_platform.domain.scenario_authoring import (
+    ScenarioCompilation,
+    ScenarioCompilerCatalog,
+)
 
 from .admin_models import (
     AdminConversationListQuery,
@@ -46,6 +50,11 @@ from .admin_models import (
     AdminUserResponse,
 )
 from .models import ApiErrorResponse
+from .scenario_editor_models import (
+    AdminScenarioCompileRequest,
+    ScenarioEditorCompiler,
+    ScenarioEditorUnavailable,
+)
 
 Clock = Callable[[], datetime]
 
@@ -59,6 +68,7 @@ AuthDependency = Callable[..., AdminTenantContext]
 ServiceDependency = Callable[..., AdminUsersService]
 PromotionServiceDependency = Callable[..., AdminPromotionsService]
 InspectionServiceDependency = Callable[..., RunInspectionService]
+ScenarioEditorServiceDependency = Callable[..., ScenarioEditorCompiler]
 ClockDependency = Callable[..., Clock]
 
 
@@ -69,6 +79,7 @@ def create_admin_router(
     clock_dependency: ClockDependency,
     promotion_service_dependency: PromotionServiceDependency | None = None,
     inspection_service_dependency: InspectionServiceDependency | None = None,
+    scenario_editor_service_dependency: ScenarioEditorServiceDependency | None = None,
 ) -> APIRouter:
     """Build admin routes without coupling them to a concrete auth/runtime module."""
 
@@ -120,6 +131,14 @@ def create_admin_router(
 
     if inspection_service_dependency is not None:
         _add_inspection_routes(router, auth_dependency, inspection_service_dependency)
+
+    if scenario_editor_service_dependency is not None:
+        _add_scenario_editor_routes(
+            router,
+            auth_dependency,
+            scenario_editor_service_dependency,
+            clock_dependency,
+        )
 
     if promotion_service_dependency is None:
         return router
@@ -191,6 +210,63 @@ def create_admin_router(
             return _admin_error_response(exc)
 
     return router
+
+
+def _add_scenario_editor_routes(
+    router: APIRouter,
+    auth: AuthDependency,
+    scenario_editor: ScenarioEditorServiceDependency,
+    clock_dependency: ClockDependency,
+) -> None:
+    """Expose only the safe catalog and pure structured compiler."""
+
+    @router.get(
+        "/scenario-editor/catalog",
+        response_model=ScenarioCompilerCatalog,
+        operation_id="get_admin_scenario_editor_catalog",
+        responses=_documented_error_responses(conflicts=False),
+    )
+    def get_scenario_editor_catalog(
+        context: Annotated[AdminTenantContext, Depends(auth)],
+        compiler: Annotated[ScenarioEditorCompiler, Depends(scenario_editor)],
+    ) -> ScenarioCompilerCatalog | JSONResponse:
+        try:
+            catalog = compiler.catalog_for(context.tenant_id)
+            if (
+                not isinstance(catalog, ScenarioCompilerCatalog)
+                or catalog.tenant_id != context.tenant_id
+            ):
+                raise RuntimeError("scenario catalog crossed the authenticated tenant")
+            return catalog
+        except Exception as exc:
+            return _scenario_editor_error_response(exc)
+
+    @router.post(
+        "/scenario-editor/compile",
+        response_model=ScenarioCompilation,
+        operation_id="compile_admin_scenario",
+        responses=_documented_error_responses(conflicts=False),
+    )
+    def compile_scenario(
+        payload: Annotated[AdminScenarioCompileRequest, Body()],
+        context: Annotated[AdminTenantContext, Depends(auth)],
+        compiler: Annotated[ScenarioEditorCompiler, Depends(scenario_editor)],
+        clock: Annotated[Clock, Depends(clock_dependency)],
+    ) -> ScenarioCompilation | JSONResponse:
+        try:
+            compilation = compiler.compile(
+                tenant_id=context.tenant_id,
+                draft=payload.to_domain(),
+                created_at=clock(),
+            )
+            if (
+                not isinstance(compilation, ScenarioCompilation)
+                or compilation.audit_trace.tenant_id != context.tenant_id
+            ):
+                raise RuntimeError("scenario compilation crossed the authenticated tenant")
+            return compilation
+        except Exception as exc:
+            return _scenario_editor_error_response(exc)
 
 
 def _add_inspection_routes(
@@ -377,6 +453,20 @@ def _admin_error_response(exc: Exception) -> JSONResponse:
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         code="admin_users_failed",
         detail="the admin users request failed safely",
+    )
+
+
+def _scenario_editor_error_response(exc: Exception) -> JSONResponse:
+    if isinstance(exc, ScenarioEditorUnavailable):
+        return _error_response(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="scenario_editor_unavailable",
+            detail="the scenario editor compiler is unavailable",
+        )
+    return _error_response(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        code="scenario_editor_failed",
+        detail="scenario compilation failed safely",
     )
 
 

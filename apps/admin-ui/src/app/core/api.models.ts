@@ -367,3 +367,146 @@ export interface SimulatorRunResponse {
   readonly response_text: string | null;
   readonly intent_results: readonly SimulatorIntentResult[];
 }
+
+export type ScenarioIntentId =
+  | 'bonus_eligibility'
+  | 'bonus_request'
+  | 'promotions'
+  | 'payout_status'
+  | 'document_status'
+  | 'technical_issue'
+  | 'human_operator'
+  | 'greeting'
+  | 'unknown';
+
+export interface ScenarioCompilerCeilings {
+  readonly max_intents_per_run: number;
+  readonly max_read_calls_per_run: number;
+  readonly max_parallel_reads_per_run: number;
+}
+
+export interface ScenarioCatalogBaseProfile {
+  readonly profile_id: string;
+  readonly allowed_intents: readonly ScenarioIntentId[];
+  /** Exact authoring grants; tool-level purpose unions cannot grant an intent a read. */
+  readonly read_capabilities: readonly ScenarioCatalogReadCapability[];
+}
+
+export interface ScenarioCatalogReadCapability {
+  readonly intent_id: ScenarioIntentId;
+  readonly tool_ref: VersionedReference;
+  readonly purpose: string;
+}
+
+export interface ScenarioCatalogTool {
+  readonly tool_ref: VersionedReference;
+  readonly input_schema_ref: VersionedReference;
+  readonly output_schema_ref: VersionedReference;
+  readonly input_artifact_kinds: readonly string[];
+  /** Exact tenant grant values. The editor never accepts a free-form purpose. */
+  readonly purposes: readonly string[];
+}
+
+export interface ScenarioCompilerCatalog {
+  readonly tenant_id: string;
+  readonly compiler_ref: VersionedReference;
+  readonly base_profiles: readonly ScenarioCatalogBaseProfile[];
+  readonly tools: readonly ScenarioCatalogTool[];
+  readonly ceilings: ScenarioCompilerCeilings;
+}
+
+export interface ScenarioDraftReadBinding {
+  readonly binding_id: string;
+  readonly intent_id: ScenarioIntentId;
+  readonly tool_ref: VersionedReference;
+  readonly purpose: string;
+  readonly input_schema_ref: VersionedReference;
+  readonly output_schema_ref: VersionedReference;
+  readonly argument_artifact_kinds: readonly string[];
+  readonly depends_on: readonly string[];
+  readonly timeout_ms: number;
+  readonly output_limit_bytes: number;
+}
+
+export interface ScenarioDraft {
+  readonly definition_id: string;
+  readonly version: string;
+  readonly base_profile_id: string;
+  readonly supported_intents: readonly ScenarioIntentId[];
+  readonly read_bindings: readonly ScenarioDraftReadBinding[];
+}
+
+export type ScenarioCompilationDiagnosticCode =
+  | 'unknown_base_profile'
+  | 'duplicate_supported_intent'
+  | 'unsupported_intent'
+  | 'duplicate_binding_id'
+  | 'binding_intent_not_supported'
+  | 'tool_not_allowlisted'
+  | 'tool_reference_mismatch'
+  | 'tool_outside_base_profile'
+  | 'read_capability_not_allowed'
+  | 'schema_mismatch'
+  | 'argument_shape_mismatch'
+  | 'tenant_grant_denied'
+  | 'duplicate_dependency'
+  | 'unknown_dependency'
+  | 'dependency_cycle'
+  | 'dependency_depth_exceeded'
+  | 'cross_intent_dependency'
+  | 'read_call_limit_exceeded'
+  | 'parallel_read_limit_exceeded'
+  | 'invalid_scenario_definition';
+
+export interface ScenarioCompilationDiagnostic {
+  readonly code: ScenarioCompilationDiagnosticCode;
+  readonly path: readonly string[];
+  readonly message: string;
+}
+
+export interface ScenarioActionBindingLock {
+  readonly action: string;
+  readonly action_ref: VersionedReference;
+  readonly binding_ref: VersionedReference;
+  readonly executor_ref: VersionedReference;
+}
+
+export interface ScenarioDependencyLock {
+  readonly scenario: VersionedReference;
+  readonly prompt_bundle: VersionedReference;
+  readonly model_profile: VersionedReference;
+  readonly policies: readonly VersionedReference[];
+  readonly tools: readonly VersionedReference[];
+  readonly verifiers: readonly VersionedReference[];
+  readonly authenticators: readonly VersionedReference[];
+  readonly approval_roles: readonly string[];
+  readonly actions: readonly VersionedReference[];
+  readonly action_bindings: readonly ScenarioActionBindingLock[];
+}
+
+export interface CompiledScenarioDefinition {
+  readonly tenant_id: string;
+  readonly scenario_ref: VersionedReference;
+  readonly lifecycle_status: 'active' | 'inactive';
+  readonly publication_status: 'draft' | 'published';
+  readonly supported_intents: readonly ScenarioIntentId[];
+  readonly dependency_lock: ScenarioDependencyLock;
+  readonly read_bindings: readonly ScenarioDraftReadBinding[];
+}
+
+export interface ScenarioCompilationAudit {
+  readonly compilation_id: string;
+  readonly tenant_id: string;
+  readonly compiler_ref: VersionedReference;
+  readonly base_profile_id: string;
+  readonly draft_fingerprint: string;
+  readonly catalog_fingerprint: string;
+  readonly created_at: string;
+}
+
+export interface ScenarioCompilationResponse {
+  readonly status: 'compiled' | 'rejected';
+  readonly audit_trace: ScenarioCompilationAudit;
+  readonly diagnostics: readonly ScenarioCompilationDiagnostic[];
+  readonly scenario: CompiledScenarioDefinition | null;
+}

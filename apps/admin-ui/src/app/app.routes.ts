@@ -43,5 +43,13 @@ export const routes: Routes = [
     loadComponent: () =>
       import('./pages/simulator.page').then((module) => module.SimulatorPage),
   },
+  {
+    path: 'scenario-editor',
+    title: 'Scenario editor · Intent Platform Lab',
+    loadComponent: () =>
+      import('./pages/scenario-editor.page').then(
+        (module) => module.ScenarioEditorPage,
+      ),
+  },
   { path: '**', redirectTo: 'environment' },
 ];

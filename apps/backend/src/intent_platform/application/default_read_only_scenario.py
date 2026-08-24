@@ -5,6 +5,7 @@ from intent_platform.application.read_planner import ScenarioRepository
 from intent_platform.domain.base import VersionedRef, fingerprint_text
 from intent_platform.domain.context import DependencyLock
 from intent_platform.domain.enums import IntentId
+from intent_platform.domain.scenario_authoring import ScenarioReadCapability
 from intent_platform.domain.scenarios import (
     ReadToolDefinition,
     ReadToolGrant,
@@ -136,6 +137,128 @@ READ_TOOL_REFS = (
     HISTORY_TOOL_REF,
 )
 
+_BONUS_ELIGIBILITY_PROFILE = ScenarioReadCapability(
+    intent_id=IntentId.BONUS_ELIGIBILITY,
+    tool_ref=ACCOUNT_PROFILE_TOOL_REF,
+    purpose=f"read authoritative account profile for {IntentId.BONUS_ELIGIBILITY.value}",
+)
+_BONUS_REQUEST_PROFILE = ScenarioReadCapability(
+    intent_id=IntentId.BONUS_REQUEST,
+    tool_ref=ACCOUNT_PROFILE_TOOL_REF,
+    purpose=f"read authoritative account profile for {IntentId.BONUS_REQUEST.value}",
+)
+_ELIGIBLE_PROMOTIONS = ScenarioReadCapability(
+    intent_id=IntentId.PROMOTIONS,
+    tool_ref=PROMOTIONS_TOOL_REF,
+    purpose="read promotions eligible for the exact account country and language",
+)
+_LATEST_PAYOUT = ScenarioReadCapability(
+    intent_id=IntentId.PAYOUT_STATUS,
+    tool_ref=PAYOUT_TOOL_REF,
+    purpose="read the latest payout status for the exact account",
+)
+_DOCUMENT_STATUSES = ScenarioReadCapability(
+    intent_id=IntentId.DOCUMENT_STATUS,
+    tool_ref=DOCUMENTS_TOOL_REF,
+    purpose="read current document statuses for the exact account",
+)
+_TECHNICAL_ISSUE_HISTORY = ScenarioReadCapability(
+    intent_id=IntentId.TECHNICAL_ISSUE,
+    tool_ref=HISTORY_TOOL_REF,
+    purpose=(
+        f"read bounded recent conversation context for {IntentId.TECHNICAL_ISSUE.value}"
+    ),
+)
+_HUMAN_OPERATOR_HISTORY = ScenarioReadCapability(
+    intent_id=IntentId.HUMAN_OPERATOR,
+    tool_ref=HISTORY_TOOL_REF,
+    purpose=(
+        f"read bounded recent conversation context for {IntentId.HUMAN_OPERATOR.value}"
+    ),
+)
+
+_DEFAULT_READ_BINDING_SPECS = (
+    (
+        "bonus-eligibility-profile",
+        _BONUS_ELIGIBILITY_PROFILE,
+        ACCOUNT_PROFILE_INPUT_REF,
+        ACCOUNT_PROFILE_OUTPUT_REF,
+    ),
+    (
+        "bonus-request-profile",
+        _BONUS_REQUEST_PROFILE,
+        ACCOUNT_PROFILE_INPUT_REF,
+        ACCOUNT_PROFILE_OUTPUT_REF,
+    ),
+    (
+        "eligible-promotions",
+        _ELIGIBLE_PROMOTIONS,
+        PROMOTIONS_INPUT_REF,
+        PROMOTIONS_OUTPUT_REF,
+    ),
+    ("latest-payout", _LATEST_PAYOUT, PAYOUT_INPUT_REF, PAYOUT_OUTPUT_REF),
+    (
+        "document-statuses",
+        _DOCUMENT_STATUSES,
+        DOCUMENTS_INPUT_REF,
+        DOCUMENTS_OUTPUT_REF,
+    ),
+    (
+        "technical-issue-current-history",
+        _TECHNICAL_ISSUE_HISTORY,
+        HISTORY_INPUT_REF,
+        HISTORY_OUTPUT_REF,
+    ),
+    (
+        "operator-request-current-history",
+        _HUMAN_OPERATOR_HISTORY,
+        HISTORY_INPUT_REF,
+        HISTORY_OUTPUT_REF,
+    ),
+)
+
+DEFAULT_READ_CAPABILITIES: tuple[ScenarioReadCapability, ...] = (
+    *tuple(spec[1] for spec in _DEFAULT_READ_BINDING_SPECS),
+    ScenarioReadCapability(
+        intent_id=IntentId.BONUS_ELIGIBILITY,
+        tool_ref=HISTORY_TOOL_REF,
+        purpose=(
+            "read bounded recent conversation context for "
+            f"{IntentId.BONUS_ELIGIBILITY.value}"
+        ),
+    ),
+    ScenarioReadCapability(
+        intent_id=IntentId.BONUS_REQUEST,
+        tool_ref=HISTORY_TOOL_REF,
+        purpose=(
+            f"read bounded recent conversation context for {IntentId.BONUS_REQUEST.value}"
+        ),
+    ),
+    ScenarioReadCapability(
+        intent_id=IntentId.PROMOTIONS,
+        tool_ref=HISTORY_TOOL_REF,
+        purpose=f"read bounded recent conversation context for {IntentId.PROMOTIONS.value}",
+    ),
+    ScenarioReadCapability(
+        intent_id=IntentId.PAYOUT_STATUS,
+        tool_ref=HISTORY_TOOL_REF,
+        purpose=f"read bounded recent conversation context for {IntentId.PAYOUT_STATUS.value}",
+    ),
+    ScenarioReadCapability(
+        intent_id=IntentId.DOCUMENT_STATUS,
+        tool_ref=HISTORY_TOOL_REF,
+        purpose=(
+            f"read bounded recent conversation context for {IntentId.DOCUMENT_STATUS.value}"
+        ),
+    ),
+)
+
+
+def default_read_capabilities() -> tuple[ScenarioReadCapability, ...]:
+    """Return the exact intent/tool/purpose mapping owned by the server."""
+
+    return DEFAULT_READ_CAPABILITIES
+
 
 def default_dependency_lock(
     model_name: str = DEFAULT_MODEL_NAME,
@@ -171,63 +294,14 @@ def default_scenario(
 def default_read_bindings() -> tuple[ScenarioReadBinding, ...]:
     """The pinned reads shared by every scenario that answers these intents."""
 
-    return (
-        _binding(
-            "bonus-eligibility-profile",
-            IntentId.BONUS_ELIGIBILITY,
-            ACCOUNT_PROFILE_TOOL_REF,
-            f"read authoritative account profile for {IntentId.BONUS_ELIGIBILITY.value}",
-            ACCOUNT_PROFILE_INPUT_REF,
-            ACCOUNT_PROFILE_OUTPUT_REF,
-        ),
-        _binding(
-            "bonus-request-profile",
-            IntentId.BONUS_REQUEST,
-            ACCOUNT_PROFILE_TOOL_REF,
-            f"read authoritative account profile for {IntentId.BONUS_REQUEST.value}",
-            ACCOUNT_PROFILE_INPUT_REF,
-            ACCOUNT_PROFILE_OUTPUT_REF,
-        ),
-        _binding(
-            "eligible-promotions",
-            IntentId.PROMOTIONS,
-            PROMOTIONS_TOOL_REF,
-            "read promotions eligible for the exact account country and language",
-            PROMOTIONS_INPUT_REF,
-            PROMOTIONS_OUTPUT_REF,
-        ),
-        _binding(
-            "latest-payout",
-            IntentId.PAYOUT_STATUS,
-            PAYOUT_TOOL_REF,
-            "read the latest payout status for the exact account",
-            PAYOUT_INPUT_REF,
-            PAYOUT_OUTPUT_REF,
-        ),
-        _binding(
-            "document-statuses",
-            IntentId.DOCUMENT_STATUS,
-            DOCUMENTS_TOOL_REF,
-            "read current document statuses for the exact account",
-            DOCUMENTS_INPUT_REF,
-            DOCUMENTS_OUTPUT_REF,
-        ),
-        _binding(
-            "technical-issue-current-history",
-            IntentId.TECHNICAL_ISSUE,
-            HISTORY_TOOL_REF,
-            f"read bounded recent conversation context for {IntentId.TECHNICAL_ISSUE.value}",
-            HISTORY_INPUT_REF,
-            HISTORY_OUTPUT_REF,
-        ),
-        _binding(
-            "operator-request-current-history",
-            IntentId.HUMAN_OPERATOR,
-            HISTORY_TOOL_REF,
-            f"read bounded recent conversation context for {IntentId.HUMAN_OPERATOR.value}",
-            HISTORY_INPUT_REF,
-            HISTORY_OUTPUT_REF,
-        ),
+    return tuple(
+        _binding(binding_id, capability, input_schema_ref, output_schema_ref)
+        for (
+            binding_id,
+            capability,
+            input_schema_ref,
+            output_schema_ref,
+        ) in _DEFAULT_READ_BINDING_SPECS
     )
 
 
@@ -266,16 +340,12 @@ def default_tool_definitions(
     model_name: str = DEFAULT_MODEL_NAME,
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
 ) -> tuple[ReadToolDefinition, ...]:
-    scenario = default_scenario(tenant_id, model_name, max_output_tokens)
+    # Kept in the stable factory signature because callers configure all
+    # defaults together; tool contracts themselves are provider-independent.
+    del model_name, max_output_tokens
     purposes_by_tool: dict[VersionedRef, list[str]] = {tool: [] for tool in READ_TOOL_REFS}
-    for binding in scenario.read_bindings:
-        purposes_by_tool[binding.tool_ref].append(binding.purpose)
-    purposes_by_tool[HISTORY_TOOL_REF].extend(
-        f"read bounded recent conversation context for {intent.value}"
-        for intent in IntentId
-        # Neither answers from stored data, so neither is granted a read.
-        if intent not in {IntentId.UNKNOWN, IntentId.GREETING}
-    )
+    for capability in DEFAULT_READ_CAPABILITIES:
+        purposes_by_tool[capability.tool_ref].append(capability.purpose)
     schemas = {
         ACCOUNT_PROFILE_TOOL_REF: (ACCOUNT_PROFILE_INPUT_REF, ACCOUNT_PROFILE_OUTPUT_REF),
         PROMOTIONS_TOOL_REF: (PROMOTIONS_INPUT_REF, PROMOTIONS_OUTPUT_REF),
@@ -301,17 +371,15 @@ def default_tool_definitions(
 
 def _binding(
     binding_id: str,
-    intent_id: IntentId,
-    tool_ref: VersionedRef,
-    purpose: str,
+    capability: ScenarioReadCapability,
     input_schema_ref: VersionedRef,
     output_schema_ref: VersionedRef,
 ) -> ScenarioReadBinding:
     return ScenarioReadBinding(
         binding_id=binding_id,
-        intent_id=intent_id,
-        tool_ref=tool_ref,
-        purpose=purpose,
+        intent_id=capability.intent_id,
+        tool_ref=capability.tool_ref,
+        purpose=capability.purpose,
         input_schema_ref=input_schema_ref,
         output_schema_ref=output_schema_ref,
     )

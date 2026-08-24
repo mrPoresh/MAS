@@ -39,6 +39,9 @@ import { RUNTIME_CONFIG } from './core/runtime-config';
           <a routerLink="/simulator" routerLinkActive="active">
             <span aria-hidden="true">06</span> Simulator
           </a>
+          <a routerLink="/scenario-editor" routerLinkActive="active">
+            <span aria-hidden="true">07</span> Scenario editor
+          </a>
         </nav>
 
         <section class="tenant-switcher" aria-labelledby="tenant-switcher-title">
@@ -196,7 +199,7 @@ import { RUNTIME_CONFIG } from './core/runtime-config';
       .shell { grid-template-columns: 1fr; }
       .sidebar { position: static; min-height: auto; height: auto; }
       .brand { padding-bottom: 18px; }
-      nav { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+      nav { grid-template-columns: repeat(4, minmax(0, 1fr)); }
       nav a { display: grid; justify-items: center; gap: 5px; text-align: center; }
       .tenant-switcher { margin-top: 18px; }
       .session-state { display: none; }

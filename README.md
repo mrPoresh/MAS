@@ -228,16 +228,19 @@ corepack pnpm start
 ```
 
 `pnpm-lock.yaml` is committed, so `--frozen-lockfile` must succeed without rewriting it. The
-`pnpm.onlyBuiltDependencies` allowlist names the exact packages permitted to run install scripts;
-anything not on that list is installed without executing code.
+`apps/admin-ui/pnpm-workspace.yaml` uses `allowBuilds` to name the exact packages permitted to run
+install scripts; anything not on that list is installed without executing code.
 
 Open `http://localhost:4200`. On **Environment**, enter `tenant-a` and the same local bearer token
 from `.env`. **Test users** exposes tenant-scoped keyset list/create. **Catalogs** manages the
 tenant's promotion catalog. **Live chat** sends real persist-first ingress messages;
 **Conversations** and **Run inspector** expose stored turns, bounded audit stages, durable commands,
 and receipts without raw provider payloads. **Simulator** accepts optional history plus 1–10
-current-turn fragments and renders only the allowlisted understanding/read/verification trace. For
-the seeded combined example, use `shared@example.test`, language `ru`, and two fragments:
+current-turn fragments and renders only the allowlisted understanding/read/verification trace.
+**Scenario Editor** builds a structured draft from tenant-filtered, server-owned
+`intent + tool + purpose` capabilities and compiles it to an immutable `inactive` + `draft`
+scenario; it cannot persist, publish, activate, or run the result. For the seeded combined
+example, use `shared@example.test`, language `ru`, and two fragments:
 `Когда моя выплата?` and `И могу ли я получить бонус?`. Generate a new `simulation_id` for each
 experiment; reuse is rejected with `409` until durable result replay is implemented.
 
@@ -282,7 +285,8 @@ $env:MAS_RUN_LIVE_MONGO_TESTS = "1"
 
 The current admin slice includes shell, tenant selection, environment health, test-user and
 promotion management, live ingress chat, conversation/run persistence views, command/receipt
-inspection, and the read-only simulator. A bounded Scenario Editor, durable scenario lifecycle,
-and an operator approval workspace remain open work. The normative specification, implementation
-plan, current task statuses, and stabilization snapshots are maintained in Notion; repository code
-and executable tests remain the delivery evidence.
+inspection, the read-only simulator, and a compile-only structured Scenario Editor. Durable
+scenario storage/resolution, scenario lifecycle and RBAC, and an operator approval workspace remain
+open work. The normative specification, implementation plan, current task statuses, and
+stabilization snapshots are maintained in Notion; repository code and executable tests remain the
+delivery evidence.

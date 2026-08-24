@@ -46,6 +46,11 @@ from intent_platform.application.simulator import (
     SimulatorUnavailableError,
 )
 from intent_platform.domain.context import InboundEnvelope
+from intent_platform.domain.scenario_authoring import (
+    ScenarioCompilation,
+    ScenarioCompilerCatalog,
+    ScenarioDraft,
+)
 from intent_platform.storage.business_models import PromotionRecord, PromotionRecordPage
 from intent_platform.storage.identity import UserRecord, UserRecordPage
 
@@ -54,12 +59,14 @@ from .dependencies import (
     Clock,
     get_admin_inspection_service,
     get_admin_promotions_service,
+    get_admin_scenario_editor_service,
     get_admin_users_service,
     get_clock,
     require_local_admin_context,
 )
 from .models import ApiErrorResponse
 from .routes import router
+from .scenario_editor_models import ScenarioEditorCompiler, ScenarioEditorUnavailable
 from .settings import AppSettings
 
 
@@ -161,6 +168,22 @@ class _AdminUsersNotComposed:
         raise AdminUsersUnavailable("no admin users service was composed")
 
 
+class _AdminScenarioEditorNotComposed:
+    def catalog_for(self, tenant_id: str) -> ScenarioCompilerCatalog:
+        del tenant_id
+        raise ScenarioEditorUnavailable("no scenario editor compiler was composed")
+
+    def compile(
+        self,
+        *,
+        tenant_id: str,
+        draft: ScenarioDraft,
+        created_at: datetime,
+    ) -> ScenarioCompilation:
+        del tenant_id, draft, created_at
+        raise ScenarioEditorUnavailable("no scenario editor compiler was composed")
+
+
 class _RequestBodyTooLarge(RuntimeError):
     pass
 
@@ -243,6 +266,7 @@ def create_app(
     admin_users_service: AdminUsersService | None = None,
     admin_promotions_service: AdminPromotionsService | None = None,
     admin_inspection_service: RunInspectionService | None = None,
+    admin_scenario_editor_service: ScenarioEditorCompiler | None = None,
     clock: Clock | None = None,
     lifespan: Lifespan[FastAPI] | None = None,
 ) -> FastAPI:
@@ -266,6 +290,9 @@ def create_app(
     application.state.admin_inspection_service = (
         admin_inspection_service or _AdminInspectionNotComposed()
     )
+    application.state.admin_scenario_editor_service = (
+        admin_scenario_editor_service or _AdminScenarioEditorNotComposed()
+    )
     application.state.clock = clock or _utc_now
     application.add_middleware(
         RequestBodyLimitMiddleware,
@@ -280,6 +307,7 @@ def create_app(
             clock_dependency=get_clock,
             promotion_service_dependency=get_admin_promotions_service,
             inspection_service_dependency=get_admin_inspection_service,
+            scenario_editor_service_dependency=get_admin_scenario_editor_service,
         )
     )
     _register_exception_handlers(application)

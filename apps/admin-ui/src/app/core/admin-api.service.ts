@@ -17,6 +17,9 @@ import {
   IngressMessageRequest,
   IngressMessageResponse,
   PublicConfigResponse,
+  ScenarioCompilationResponse,
+  ScenarioCompilerCatalog,
+  ScenarioDraft,
   SetAdminPromotionEnabledRequest,
   SimulatorRunResponse,
 } from './api.models';
@@ -135,6 +138,21 @@ export class AdminApiService {
       `${this.baseUrl}/v1/admin/simulator/runs`,
       payload,
       { headers },
+    );
+  }
+
+  getScenarioEditorCatalog(): Observable<ScenarioCompilerCatalog> {
+    return this.http.get<ScenarioCompilerCatalog>(
+      `${this.baseUrl}/v1/admin/scenario-editor/catalog`,
+    );
+  }
+
+  compileScenarioDraft(
+    payload: ScenarioDraft,
+  ): Observable<ScenarioCompilationResponse> {
+    return this.http.post<ScenarioCompilationResponse>(
+      `${this.baseUrl}/v1/admin/scenario-editor/compile`,
+      payload,
     );
   }
 }
