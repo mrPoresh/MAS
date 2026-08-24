@@ -8,6 +8,7 @@ from typing import Any, Protocol, cast
 from pydantic import ValidationError
 
 from intent_platform.storage.business_codec import (
+    bonus_from_document,
     conversation_from_document,
     document_from_document,
     message_from_document,
@@ -15,6 +16,7 @@ from intent_platform.storage.business_codec import (
     promotion_from_document,
 )
 from intent_platform.storage.business_models import (
+    BonusRecord,
     BusinessMessageRecord,
     ConversationRecord,
     DocumentRecord,
@@ -36,6 +38,7 @@ from intent_platform.storage.tenant import (
 _COUNTRY_CODE = re.compile(r"^[A-Z]{2}$")
 _LANGUAGE_CODE = re.compile(r"^[a-z]{2}(?:-[A-Z]{2})?$")
 _MAX_PROMOTIONS = 20
+_MAX_BONUSES = 20
 _MAX_DOCUMENTS = 20
 _MAX_CONVERSATIONS = 5
 _MAX_MESSAGES = 10
@@ -151,6 +154,42 @@ class MongoBusinessReadRepository:
                 )
             eligible.append(record)
         return tuple(sorted(eligible, key=lambda item: item.promotion_id))
+
+    def active_bonus_catalog(
+        self,
+        *,
+        country: str,
+        limit: int,
+    ) -> tuple[BonusRecord, ...]:
+        """Read bounded active catalog facts; never decide user eligibility.
+
+        The query intentionally accepts no subject or user roles.  A matching
+        catalog record is authoritative metadata only; the deterministic
+        verifier/policy boundary remains the sole eligibility authority.
+        """
+
+        exact_country = _require_country(country)
+        bounded_limit = _require_limit(limit, maximum=_MAX_BONUSES)
+        documents = self._find(
+            "bonuses",
+            tenant_filter(
+                self._tenant_id,
+                {"active": True, "country": exact_country},
+            ),
+            sort=[("bonus_id", 1)],
+            limit=bounded_limit,
+        )
+        records: tuple[BonusRecord, ...] = tuple(
+            self._decode("bonus", document, bonus_from_document)
+            for document in documents
+        )
+        for record in records:
+            self._assert_record_tenant(record.tenant_id)
+            if not record.active or record.country != exact_country:
+                raise RepositoryContractError(
+                    "stored bonus contradicts the exact active catalog query"
+                )
+        return tuple(sorted(records, key=lambda item: item.bonus_id))
 
     def latest_payout(self, *, user_id: str) -> PayoutRecord | None:
         exact_user_id = require_opaque_lookup_id(user_id, field_name="user_id")

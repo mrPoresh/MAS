@@ -1,12 +1,32 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Protocol
 
 from pydantic import Field, ValidationError
 
+from intent_platform.application.admin_config_mutations import (
+    AdminConfigMutationForbidden,
+    AdminConfigMutationRejected,
+    AdminConfigMutationUnavailable,
+    build_admin_config_execution,
+)
+from intent_platform.domain.admin_config_mutations import (
+    AdminConfigExecution,
+    AdminConfigOperation,
+    AdminConfigPrincipal,
+    AdminConfigResourceKind,
+    AdminConfigTargetRef,
+    admin_promotion_create_payload_fingerprint,
+    state_payload_fingerprint,
+)
 from intent_platform.domain.base import ContractModel, OpaqueId
+from intent_platform.domain.enums import ReceiptStatus
+from intent_platform.storage.admin_catalog_mutation_models import (
+    AdminCatalogMutationContractError,
+    PromotionMutationOutcome,
+)
 from intent_platform.storage.business_models import (
     CountryCode,
     PromotionPresentation,
@@ -14,10 +34,12 @@ from intent_platform.storage.business_models import (
     PromotionRecordPage,
 )
 from intent_platform.storage.errors import (
-    DuplicatePromotionId,
+    AdminConfigIdempotencyConflict,
     IdentityRepositoryError,
     InvalidLookupKey,
-    PromotionNotFound,
+)
+from intent_platform.storage.errors import (
+    AdminConfigMutationConflict as AdminConfigStorageConflict,
 )
 
 
@@ -39,9 +61,13 @@ class AdminPromotionRepository(Protocol):
     @property
     def tenant_id(self) -> str: ...
 
-    def create(self, promotion: PromotionRecord) -> PromotionRecord: ...
-
-    def set_enabled(self, *, promotion_id: str, enabled: bool) -> PromotionRecord: ...
+    def execute_mutation(
+        self,
+        execution: AdminConfigExecution,
+        *,
+        create_record: PromotionRecord | None,
+        completed_at: datetime,
+    ) -> PromotionMutationOutcome: ...
 
     def list_page(
         self,
@@ -58,17 +84,22 @@ class AdminPromotionsService(Protocol):
     def create_promotion(
         self,
         *,
-        tenant_id: str,
+        principal: AdminConfigPrincipal,
         draft: NewPromotion,
-    ) -> PromotionRecord: ...
+        idempotency_key: str,
+        now: datetime,
+    ) -> PromotionMutationOutcome: ...
 
     def set_promotion_enabled(
         self,
         *,
-        tenant_id: str,
+        principal: AdminConfigPrincipal,
         promotion_id: str,
         enabled: bool,
-    ) -> PromotionRecord: ...
+        expected_revision: int,
+        idempotency_key: str,
+        now: datetime,
+    ) -> PromotionMutationOutcome: ...
 
     def list_promotions(
         self,
@@ -80,7 +111,7 @@ class AdminPromotionsService(Protocol):
 
 
 class AdminPromotionsServiceError(RuntimeError):
-    """Base error exposed by the local promotion catalog use case."""
+    """Base safe error for the local promotion catalog use case."""
 
 
 class AdminPromotionsRejected(AdminPromotionsServiceError):
@@ -88,19 +119,23 @@ class AdminPromotionsRejected(AdminPromotionsServiceError):
 
 
 class AdminPromotionConflict(AdminPromotionsServiceError):
-    """The promotion id already exists in this tenant."""
+    """Idempotency or concurrent state conflicts with this request."""
 
 
 class AdminPromotionMissing(AdminPromotionsServiceError):
-    """The promotion does not exist in this tenant."""
+    """The requested tenant-scoped promotion does not exist."""
 
 
 class AdminPromotionsUnavailable(AdminPromotionsServiceError):
-    """The tenant-scoped repository cannot safely serve this request."""
+    """The tenant-scoped persistence boundary cannot safely respond."""
+
+
+class AdminPromotionsForbidden(AdminPromotionsServiceError):
+    """The authenticated admin principal is not permitted to mutate promotions."""
 
 
 class AdminPromotionsApplicationService:
-    """Manage the promotion catalog without accepting client-owned tenant scope."""
+    """Manage promotions only through owner-authorized receipt-backed commands."""
 
     def __init__(self, *, repository_factory: AdminPromotionRepositoryFactory) -> None:
         self._repository_factory = repository_factory
@@ -108,79 +143,133 @@ class AdminPromotionsApplicationService:
     def create_promotion(
         self,
         *,
-        tenant_id: str,
+        principal: AdminConfigPrincipal,
         draft: NewPromotion,
-    ) -> PromotionRecord:
+        idempotency_key: str,
+        now: datetime,
+    ) -> PromotionMutationOutcome:
         if not isinstance(draft, NewPromotion):
             raise AdminPromotionsRejected("create requires a strict NewPromotion")
+        if not isinstance(principal, AdminConfigPrincipal):
+            raise AdminPromotionsRejected("create requires an authenticated principal")
         try:
-            repository = self._scoped_repository(tenant_id)
             record = PromotionRecord(
-                tenant_id=tenant_id,
+                tenant_id=principal.tenant_id,
                 promotion_id=draft.promotion_id,
                 eligible_countries=draft.eligible_countries,
                 presentations=draft.presentations,
                 enabled=draft.enabled,
-                active_from=draft.active_from,
-                active_until=draft.active_until,
+                active_from=_persisted_instant(draft.active_from),
+                active_until=(
+                    _persisted_instant(draft.active_until)
+                    if draft.active_until is not None
+                    else None
+                ),
                 revision=1,
             )
-            persisted = repository.create(record)
-            if not isinstance(persisted, PromotionRecord) or persisted != record:
-                raise AdminPromotionsUnavailable(
-                    "promotion repository returned a contradictory create result"
-                )
-            return persisted
-        except DuplicatePromotionId as exc:
-            raise AdminPromotionConflict("promotion id already exists") from exc
+            execution = build_admin_config_execution(
+                principal=principal,
+                operation=AdminConfigOperation.CREATE,
+                target=AdminConfigTargetRef(
+                    tenant_id=principal.tenant_id,
+                    resource_kind=AdminConfigResourceKind.PROMOTION,
+                    resource_id=record.promotion_id,
+                ),
+                expected_revision=0,
+                desired_state=None,
+                payload_fingerprint=admin_promotion_create_payload_fingerprint(record),
+                idempotency_key=idempotency_key,
+                now=now,
+            )
+            repository = self._scoped_repository(principal.tenant_id)
+            outcome = repository.execute_mutation(
+                execution,
+                create_record=record,
+                completed_at=now,
+            )
+            outcome.validate_for(execution)
+            if outcome.receipt.status == ReceiptStatus.COMPLETED:
+                self._validate_completed_create(outcome.promotion, draft=draft)
+            return outcome
+        except AdminConfigMutationForbidden as exc:
+            raise AdminPromotionsForbidden(str(exc)) from exc
+        except AdminConfigMutationRejected as exc:
+            raise AdminPromotionsRejected(str(exc)) from exc
+        except AdminConfigMutationUnavailable as exc:
+            raise AdminPromotionsUnavailable(str(exc)) from exc
+        except AdminCatalogMutationContractError as exc:
+            raise AdminPromotionsUnavailable(str(exc)) from exc
+        except (AdminConfigIdempotencyConflict, AdminConfigStorageConflict) as exc:
+            raise AdminPromotionConflict("promotion mutation conflicts with stored state") from exc
         except AdminPromotionsServiceError:
             raise
-        except ValidationError as exc:
-            # A rejected promotion is a caller mistake: every field on the draft
-            # is client-supplied, so this is never a server-owned contract break.
-            raise AdminPromotionsRejected("promotion input was rejected") from exc
-        except InvalidLookupKey as exc:
+        except (ValidationError, InvalidLookupKey) as exc:
             raise AdminPromotionsRejected("promotion input was rejected") from exc
         except IdentityRepositoryError as exc:
             raise AdminPromotionsUnavailable("promotion repository is unavailable") from exc
-        except Exception as exc:
-            if _is_provider_failure(exc):
-                raise AdminPromotionsUnavailable(
-                    "promotion repository is unavailable"
-                ) from exc
-            raise
 
     def set_promotion_enabled(
         self,
         *,
-        tenant_id: str,
+        principal: AdminConfigPrincipal,
         promotion_id: str,
         enabled: bool,
-    ) -> PromotionRecord:
+        expected_revision: int,
+        idempotency_key: str,
+        now: datetime,
+    ) -> PromotionMutationOutcome:
         if type(enabled) is not bool:
             raise AdminPromotionsRejected("enabled must be a boolean")
+        if not isinstance(principal, AdminConfigPrincipal):
+            raise AdminPromotionsRejected("enable switch requires an authenticated principal")
         try:
-            repository = self._scoped_repository(tenant_id)
-            record = repository.set_enabled(promotion_id=promotion_id, enabled=enabled)
-            if not isinstance(record, PromotionRecord) or record.tenant_id != tenant_id:
+            execution = build_admin_config_execution(
+                principal=principal,
+                operation=AdminConfigOperation.SET_ENABLED,
+                target=AdminConfigTargetRef(
+                    tenant_id=principal.tenant_id,
+                    resource_kind=AdminConfigResourceKind.PROMOTION,
+                    resource_id=promotion_id,
+                ),
+                expected_revision=expected_revision,
+                desired_state=enabled,
+                payload_fingerprint=state_payload_fingerprint(
+                    operation=AdminConfigOperation.SET_ENABLED,
+                    state=enabled,
+                ),
+                idempotency_key=idempotency_key,
+                now=now,
+            )
+            repository = self._scoped_repository(principal.tenant_id)
+            outcome = repository.execute_mutation(
+                execution,
+                create_record=None,
+                completed_at=now,
+            )
+            outcome.validate_for(execution)
+            if outcome.receipt.status == ReceiptStatus.COMPLETED and (
+                outcome.promotion is None or outcome.promotion.enabled is not enabled
+            ):
                 raise AdminPromotionsUnavailable(
-                    "promotion repository returned a contradictory record scope"
+                    "completed promotion mutation contradicts the requested state"
                 )
-            return record
-        except PromotionNotFound as exc:
-            raise AdminPromotionMissing("promotion does not exist") from exc
+            return outcome
+        except AdminConfigMutationForbidden as exc:
+            raise AdminPromotionsForbidden(str(exc)) from exc
+        except AdminConfigMutationRejected as exc:
+            raise AdminPromotionsRejected(str(exc)) from exc
+        except AdminConfigMutationUnavailable as exc:
+            raise AdminPromotionsUnavailable(str(exc)) from exc
+        except AdminCatalogMutationContractError as exc:
+            raise AdminPromotionsUnavailable(str(exc)) from exc
+        except (AdminConfigIdempotencyConflict, AdminConfigStorageConflict) as exc:
+            raise AdminPromotionConflict("promotion mutation conflicts with stored state") from exc
         except AdminPromotionsServiceError:
             raise
         except InvalidLookupKey as exc:
             raise AdminPromotionsRejected("promotion input was rejected") from exc
         except IdentityRepositoryError as exc:
             raise AdminPromotionsUnavailable("promotion repository is unavailable") from exc
-        except Exception as exc:
-            if _is_provider_failure(exc):
-                raise AdminPromotionsUnavailable(
-                    "promotion repository is unavailable"
-                ) from exc
-            raise
 
     def list_promotions(
         self,
@@ -206,27 +295,35 @@ class AdminPromotionsApplicationService:
             raise AdminPromotionsRejected("pagination input was rejected") from exc
         except IdentityRepositoryError as exc:
             raise AdminPromotionsUnavailable("promotion repository is unavailable") from exc
-        except Exception as exc:
-            if _is_provider_failure(exc):
-                raise AdminPromotionsUnavailable(
-                    "promotion repository is unavailable"
-                ) from exc
-            raise
 
     def _scoped_repository(self, tenant_id: str) -> AdminPromotionRepository:
         repository = self._repository_factory(tenant_id)
         if repository.tenant_id != tenant_id:
-            raise AdminPromotionsUnavailable(
-                "promotion repository tenant scope does not match"
-            )
+            raise AdminPromotionsUnavailable("promotion repository tenant scope does not match")
         return repository
 
+    @staticmethod
+    def _validate_completed_create(
+        record: PromotionRecord | None,
+        *,
+        draft: NewPromotion,
+    ) -> None:
+        if record is None or (
+            record.promotion_id != draft.promotion_id
+            or record.eligible_countries != draft.eligible_countries
+            or record.presentations != draft.presentations
+            or record.enabled is not draft.enabled
+            or record.active_from != _persisted_instant(draft.active_from)
+            or record.active_until
+            != (_persisted_instant(draft.active_until) if draft.active_until is not None else None)
+        ):
+            raise AdminPromotionsUnavailable(
+                "completed promotion mutation contradicts the requested payload"
+            )
+def _persisted_instant(value: datetime) -> datetime:
+    """Canonicalize mutable catalog instants to MongoDB millisecond precision."""
 
-def _is_provider_failure(exc: Exception) -> bool:
-    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
-        return True
-    try:
-        from pymongo.errors import PyMongoError
-    except (ImportError, ModuleNotFoundError):
-        return False
-    return isinstance(exc, PyMongoError)
+    remainder = value.microsecond % 1_000
+    if remainder == 0:
+        return value
+    return value + timedelta(microseconds=1_000 - remainder)

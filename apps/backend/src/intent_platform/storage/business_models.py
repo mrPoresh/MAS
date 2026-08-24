@@ -15,6 +15,7 @@ from intent_platform.domain.base import (
     UtcDateTime,
 )
 from intent_platform.domain.enums import ClarificationEpisodeStatus
+from intent_platform.storage.identity import RoleCode
 
 CountryCode = Annotated[str, StringConstraints(pattern=r"^[A-Z]{2}$")]
 LanguageCode = Annotated[
@@ -167,6 +168,56 @@ class PromotionRecordPage(ContractModel):
             not self.items or self.next_after_promotion_id != self.items[-1].promotion_id
         ):
             raise ValueError("next cursor must identify the last returned promotion")
+        return self
+
+
+class BonusRecord(ContractModel):
+    """Authoritative tenant catalog metadata, never an eligibility grant.
+
+    The record deliberately mirrors the fields covered by the pre-existing
+    Mongo indexes.  ``required_roles`` is descriptive policy input: callers
+    must not infer ``bonus_eligibility`` from this record without the
+    deterministic verifier/policy boundary.
+    """
+
+    tenant_id: OpaqueId
+    bonus_id: OpaqueId
+    country: CountryCode
+    required_roles: Annotated[tuple[RoleCode, ...], Field(max_length=32)] = ()
+    active: bool = True
+    revision: Annotated[int, Field(ge=1)] = 1
+
+    @field_validator("required_roles")
+    @classmethod
+    def reject_duplicate_required_roles(
+        cls,
+        value: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        if len(value) != len(set(value)):
+            raise ValueError("bonus contains duplicate required roles")
+        return value
+
+
+class BonusRecordPage(ContractModel):
+    """One stable, tenant-scoped keyset page of bonus catalog records."""
+
+    tenant_id: OpaqueId
+    items: tuple[BonusRecord, ...]
+    next_after_bonus_id: OpaqueId | None = None
+
+    @model_validator(mode="after")
+    def validate_page_scope_and_order(self) -> BonusRecordPage:
+        bonus_ids = tuple(item.bonus_id for item in self.items)
+        if any(item.tenant_id != self.tenant_id for item in self.items):
+            raise ValueError("bonus page contains a cross-tenant record")
+        if len(bonus_ids) != len(set(bonus_ids)):
+            raise ValueError("bonus page contains duplicate bonus ids")
+        if bonus_ids != tuple(sorted(bonus_ids)):
+            raise ValueError("bonus page must be ordered by bonus_id")
+        if self.next_after_bonus_id is not None and (
+            not self.items or self.next_after_bonus_id != self.items[-1].bonus_id
+        ):
+            raise ValueError("next cursor must identify the last returned bonus")
         return self
 
 

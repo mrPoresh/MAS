@@ -10,6 +10,7 @@ from intent_platform.domain.enums import (
     ClarificationQuestionType,
 )
 from intent_platform.storage.business_models import (
+    BonusRecord,
     BusinessMessageRecord,
     ConversationRecord,
     DeliveryProvenance,
@@ -26,7 +27,8 @@ from intent_platform.storage.business_models import (
 _MISSING = object()
 
 type BusinessRecord = (
-    PromotionRecord
+    BonusRecord
+    | PromotionRecord
     | PayoutRecord
     | DocumentRecord
     | ConversationRecord
@@ -42,6 +44,7 @@ def business_document_payload(record: BusinessRecord) -> dict[str, object]:
     """Encode one strict business record into provider-neutral document values."""
 
     supported = (
+        BonusRecord,
         PromotionRecord,
         PayoutRecord,
         DocumentRecord,
@@ -54,6 +57,15 @@ def business_document_payload(record: BusinessRecord) -> dict[str, object]:
     if not isinstance(payload, dict):
         raise TypeError("business record must encode to a document")
     return payload
+
+
+def bonus_from_document(payload: Mapping[str, object]) -> BonusRecord:
+    values = _document_without_mongo_id(payload)
+    values["required_roles"] = _tuple_field(
+        values.get("required_roles"),
+        field_name="required_roles",
+    )
+    return BonusRecord.model_validate(values)
 
 
 def promotion_from_document(payload: Mapping[str, object]) -> PromotionRecord:

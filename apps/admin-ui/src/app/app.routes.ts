@@ -21,6 +21,12 @@ export const routes: Routes = [
       import('./pages/catalogs.page').then((module) => module.CatalogsPage),
   },
   {
+    path: 'bonuses',
+    title: 'Bonus catalog · Intent Platform Lab',
+    loadComponent: () =>
+      import('./pages/bonuses.page').then((module) => module.BonusesPage),
+  },
+  {
     path: 'conversations',
     title: 'Conversations · Intent Platform Lab',
     loadComponent: () =>
@@ -49,6 +55,14 @@ export const routes: Routes = [
     loadComponent: () =>
       import('./pages/scenario-editor.page').then(
         (module) => module.ScenarioEditorPage,
+      ),
+  },
+  {
+    path: 'scenario-lifecycle',
+    title: 'Scenario versions · Intent Platform Lab',
+    loadComponent: () =>
+      import('./pages/scenario-lifecycle.page').then(
+        (module) => module.ScenarioLifecyclePage,
       ),
   },
   { path: '**', redirectTo: 'environment' },

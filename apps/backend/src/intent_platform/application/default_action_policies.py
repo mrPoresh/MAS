@@ -149,8 +149,12 @@ def _binding(action: ActionName) -> ActionBindingLock:
 def default_action_dependency_lock(
     model_name: str = DEFAULT_MODEL_NAME,
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+    *,
+    tenant_id: str | None = None,
 ) -> DependencyLock:
     """The read-only lock plus the pinned actions, policies, and approval authority."""
+
+    del tenant_id
 
     return DependencyLock(
         scenario=action_scenario_ref(model_name, max_output_tokens),

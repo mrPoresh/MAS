@@ -12,6 +12,8 @@ from intent_platform.application.run_inspection import (
     ConversationMessage,
     ConversationPage,
     ConversationSummary,
+    ReplyDeliveryStatus,
+    ReplyDeliverySummary,
     RunInspection,
     RunInspectionLost,
     RunInspectionMissing,
@@ -108,6 +110,10 @@ class _InspectionService:
                     turn_id="turn-1",
                     status=RunStatus.VERIFIED,
                     reason_code="read_only_run_completed",
+                    delivery=ReplyDeliverySummary(
+                        status=ReplyDeliveryStatus.MISSING,
+                        reason_code="receipt_backed_delivery_not_requested",
+                    ),
                     created_at=NOW,
                 ),
             ),
@@ -178,6 +184,7 @@ class AdminInspectionApiTests(unittest.TestCase):
         self.assertEqual(CONVERSATION, body["conversation"]["conversation_id"])
         self.assertEqual("inbound", body["messages"][0]["direction"])
         self.assertEqual("run-1", body["runs"][0]["run_id"])
+        self.assertEqual("missing", body["runs"][0]["delivery"]["status"])
         self.assertEqual([("tenant-a", CONVERSATION)], self.service.conversation_calls)
 
     def test_a_run_exposes_every_stage_the_inspector_must_show(self) -> None:

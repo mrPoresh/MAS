@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
@@ -15,6 +14,7 @@ from intent_platform.application.action_executors import (
     ReplyReplayConflict,
     SubjectRoleGrant,
     operator_handoff_content_fingerprint,
+    reply_content_fingerprint,
     subject_role_grant_content_fingerprint,
 )
 from intent_platform.domain.base import fingerprint_text
@@ -721,11 +721,11 @@ class MongoReplyStore:
         expected = _require_revision(expected_revision, field_name="expected_revision")
         if expected < 1:
             raise RepositoryContractError("expected_revision must be at least one")
-        content_fingerprint = _reply_content_fingerprint(
-            safe_language,
-            safe_text,
-            safe_command_fingerprint,
-            deadline,
+        content_fingerprint = reply_content_fingerprint(
+            language=safe_language,
+            text=safe_text,
+            command_fingerprint=safe_command_fingerprint,
+            deadline_at=deadline,
         )
         message_id = "message-reply-" + fingerprint_text("\x1f".join((self._tenant_id, safe_key)))
 
@@ -1151,27 +1151,6 @@ def _require_fingerprint(value: object, *, field_name: str) -> str:
     if type(value) is not str or _FINGERPRINT.fullmatch(value) is None:
         raise RepositoryContractError(f"{field_name} must be a canonical fingerprint")
     return value
-
-
-def _reply_content_fingerprint(
-    language: str,
-    text: str,
-    command_fingerprint: str,
-    deadline_at: datetime,
-) -> str:
-    return fingerprint_text(
-        json.dumps(
-            {
-                "deadline_at": deadline_at.astimezone(UTC).isoformat(),
-                "language": language,
-                "text": text,
-                "command_fingerprint": command_fingerprint,
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-    )
 
 
 def _utc_now() -> datetime:

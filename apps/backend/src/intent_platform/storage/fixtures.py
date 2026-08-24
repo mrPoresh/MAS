@@ -8,6 +8,7 @@ from pydantic import Field, model_validator
 
 from intent_platform.domain.base import ContractModel, OpaqueId
 from intent_platform.storage.business_models import (
+    BonusRecord,
     BusinessMessageRecord,
     ConversationRecord,
     DocumentRecord,
@@ -30,6 +31,7 @@ class TenantBusinessSeed(ContractModel):
     tenant_id: OpaqueId
     users: Annotated[tuple[UserRecord, ...], Field(min_length=1)]
     promotions: tuple[PromotionRecord, ...] = ()
+    bonuses: tuple[BonusRecord, ...] = ()
     payouts: tuple[PayoutRecord, ...] = ()
     documents: tuple[DocumentRecord, ...] = ()
     conversations: tuple[ConversationRecord, ...] = ()
@@ -40,6 +42,7 @@ class TenantBusinessSeed(ContractModel):
         has_cross_tenant_record = (
             any(user.tenant_id != self.tenant_id for user in self.users)
             or any(item.tenant_id != self.tenant_id for item in self.promotions)
+            or any(item.tenant_id != self.tenant_id for item in self.bonuses)
             or any(item.tenant_id != self.tenant_id for item in self.payouts)
             or any(item.tenant_id != self.tenant_id for item in self.documents)
             or any(item.tenant_id != self.tenant_id for item in self.conversations)
@@ -54,6 +57,7 @@ class TenantBusinessSeed(ContractModel):
             "promotion ids",
             tuple(item.promotion_id for item in self.promotions),
         )
+        _require_unique("bonus ids", tuple(item.bonus_id for item in self.bonuses))
         _require_unique("payout ids", tuple(item.payout_id for item in self.payouts))
         _require_unique(
             "document ids",
@@ -176,6 +180,16 @@ def deterministic_business_seed() -> BusinessSeedCatalog:
                 revision=2,
             ),
         ),
+        bonuses=(
+            BonusRecord(
+                tenant_id="tenant-a",
+                bonus_id="welcome-bonus",
+                country="PL",
+                required_roles=("vip",),
+                active=True,
+                revision=2,
+            ),
+        ),
         payouts=(
             PayoutRecord(
                 tenant_id="tenant-a",
@@ -250,6 +264,16 @@ def deterministic_business_seed() -> BusinessSeedCatalog:
                 ),
                 active_from=SEED_TIME - timedelta(days=1),
                 active_until=SEED_TIME + timedelta(days=30),
+                revision=2,
+            ),
+        ),
+        bonuses=(
+            BonusRecord(
+                tenant_id="tenant-b",
+                bonus_id="welcome-bonus",
+                country="DE",
+                required_roles=(),
+                active=True,
                 revision=2,
             ),
         ),

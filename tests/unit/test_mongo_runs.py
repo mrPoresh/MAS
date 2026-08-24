@@ -1332,7 +1332,8 @@ class WorkerOverMongoTests(unittest.TestCase):
         self.assertEqual(RunStatus.VERIFIED, stored.fence.status)
 
 
-def _default_lock():  # type: ignore[no-untyped-def]
+def _default_lock(*, tenant_id):  # type: ignore[no-untyped-def]
+    del tenant_id
     from intent_platform.application.default_read_only_scenario import (
         default_dependency_lock,
     )

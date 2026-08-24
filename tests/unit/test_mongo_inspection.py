@@ -5,19 +5,32 @@ from collections.abc import Mapping
 from datetime import timedelta
 from typing import Any
 
+from intent_platform.application.action_executors import reply_content_fingerprint
 from intent_platform.application.action_pipeline import ActionPipelineDisposition
 from intent_platform.application.default_action_policies import (
     DENY_BY_DEFAULT_POLICY_REF,
 )
 from intent_platform.application.outbox import OutboxEntryStatus
+from intent_platform.application.reply_delivery import prepare_receipt_backed_delivery
 from intent_platform.application.run_audit import (
     AuthorizationAudit,
     RunAudit,
     UnderstandingAudit,
 )
-from intent_platform.application.run_inspection import ConversationPage, RunInspection
+from intent_platform.application.run_inspection import (
+    ConversationPage,
+    ReplyDeliveryStatus,
+    ReplyDeliverySummary,
+    RunInspection,
+)
+from intent_platform.application.run_receipt_outcomes import (
+    mark_run_executing,
+    settle_run_from_receipt,
+)
 from intent_platform.domain.assembly import ActiveRunFence
+from intent_platform.domain.base import fingerprint_text
 from intent_platform.domain.context import TurnSnapshot
+from intent_platform.domain.decisions import StoreReplyArgs
 from intent_platform.domain.enums import (
     ActionName,
     AuthorizationDecision,
@@ -31,9 +44,14 @@ from intent_platform.storage.business_codec import business_document_payload
 from intent_platform.storage.business_models import (
     BusinessMessageRecord,
     ConversationRecord,
+    DeliveryProvenance,
     MessageDirection,
 )
-from intent_platform.storage.errors import InvalidLookupKey, RepositoryContractError
+from intent_platform.storage.errors import (
+    IdentityRepositoryError,
+    InvalidLookupKey,
+    RepositoryContractError,
+)
 from intent_platform.storage.ingress_codec import turn_snapshot_document_payload
 from intent_platform.storage.mongo_inspection import MongoRunInspectionRepository
 from intent_platform.storage.outbox_codec import (
@@ -51,6 +69,8 @@ from pydantic import ValidationError
 from tests.unit.factories import NOW
 from tests.unit.test_action_pipeline import _context
 from tests.unit.test_invariants import chain, receipt_for
+from tests.unit.test_mongo_delivery_outcomes import _receipt as _action_receipt
+from tests.unit.test_mongo_runs import _prepared_action
 
 TENANT = "tenant-a"
 CONVERSATION = "conversation-1"
@@ -60,8 +80,11 @@ USER = "user-1"
 class _Collection:
     def __init__(self) -> None:
         self.documents: list[dict[str, Any]] = []
+        self.find_one_calls = 0
+        self.find_calls = 0
 
     def find_one(self, query: Mapping[str, Any]) -> dict[str, Any] | None:
+        self.find_one_calls += 1
         return next((item for item in self.documents if _matches(item, query)), None)
 
     def find(
@@ -71,6 +94,7 @@ class _Collection:
         sort: list[tuple[str, int]] | None = None,
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
+        self.find_calls += 1
         matches = [item for item in self.documents if _matches(item, query)]
         if sort:
             for field, direction in reversed(sort):
@@ -96,6 +120,8 @@ def _matches(document: Mapping[str, Any], query: Mapping[str, Any]) -> bool:
         if isinstance(expected, Mapping):
             for operator, boundary in expected.items():
                 if operator == "$gt" and not (actual is not None and actual > boundary):
+                    return False
+                if operator == "$in" and actual not in boundary:
                     return False
         elif actual != expected:
             return False
@@ -288,6 +314,126 @@ def _repository(
     return MongoRunInspectionRepository(database, tenant_id=tenant_id)  # type: ignore[arg-type]
 
 
+def _receipt_backed_delivery_records(
+    *,
+    child_receipt_status: ReceiptStatus | None,
+    include_message: bool,
+) -> tuple[RunRecord, RunRecord, BusinessMessageRecord | None]:
+    _, context, fence, source_command, reply_plan = _prepared_action()
+    source_receipt = _action_receipt(source_command, ReceiptStatus.COMPLETED)
+    parent_fence = settle_run_from_receipt(
+        mark_run_executing(fence, source_command),
+        source_command,
+        source_receipt,
+    )
+    parent = RunRecord(
+        tenant_id=context.tenant_id,
+        run_id=context.run_id,
+        conversation_id=context.conversation_id,
+        turn_id=context.turn_id,
+        context=context,
+        fence=parent_fence,
+        reason_code=source_receipt.result_code,
+        command=source_command,
+        reply_plan=reply_plan,
+        receipt=source_receipt,
+        audit=_audit().model_copy(update={"response_text": reply_plan.text}),
+        created_at=NOW,
+    )
+    prepared = prepare_receipt_backed_delivery(
+        context,
+        reply_plan,
+        source_command,
+        source_receipt,
+        NOW,
+    )
+    child_fence = prepared.child_fence
+    child_receipt = None
+    if child_receipt_status is not None:
+        child_receipt = _action_receipt(prepared.command, child_receipt_status)
+        child_fence = settle_run_from_receipt(
+            mark_run_executing(child_fence, prepared.command),
+            prepared.command,
+            child_receipt,
+        )
+    child = RunRecord(
+        tenant_id=context.tenant_id,
+        run_id=prepared.child_context.run_id,
+        conversation_id=context.conversation_id,
+        turn_id=prepared.child_context.turn_id,
+        context=prepared.child_context,
+        fence=child_fence,
+        reason_code=(
+            child_receipt.result_code
+            if child_receipt is not None
+            else "receipt_backed_delivery_prepared"
+        ),
+        command=prepared.command,
+        reply_plan=prepared.reply_plan,
+        prepared_delivery=prepared,
+        receipt=child_receipt,
+        created_at=NOW,
+    )
+    message = None
+    if include_message:
+        assert child_receipt is not None
+        arguments = prepared.command.arguments
+        assert isinstance(arguments, StoreReplyArgs)
+        assert arguments.tenant_id == TENANT
+        message_id = "message-reply-" + fingerprint_text(
+            "\x1f".join((TENANT, prepared.command.idempotency_key))
+        )
+        message = BusinessMessageRecord(
+            tenant_id=TENANT,
+            message_id=message_id,
+            conversation_id=CONVERSATION,
+            user_id=USER,
+            sequence=3,
+            direction=MessageDirection.OUTBOUND,
+            text=arguments.text,
+            language=arguments.language,
+            delivery_provenance=DeliveryProvenance(
+                idempotency_key=prepared.command.idempotency_key,
+                content_fingerprint=reply_content_fingerprint(
+                    language=arguments.language,
+                    text=arguments.text,
+                    command_fingerprint=prepared.command.canonical_fingerprint(),
+                    deadline_at=prepared.command.deadline_at,
+                ),
+                minimum_conversation_revision=(
+                    prepared.command.revision_fence.expected_conversation_revision
+                ),
+                before_conversation_revision=(
+                    child_receipt.before_conversation_revision
+                ),
+                after_conversation_revision=child_receipt.after_conversation_revision,
+            ),
+            created_at=child_receipt.meta.created_at,
+        )
+    return parent, child, message
+
+
+def _delivery_database(
+    *,
+    child_receipt_status: ReceiptStatus | None,
+    include_message: bool,
+) -> _Database:
+    parent, child, message = _receipt_backed_delivery_records(
+        child_receipt_status=child_receipt_status,
+        include_message=include_message,
+    )
+    database = _Database()
+    database["conversations"].documents.append(
+        business_document_payload(_conversation(revision=9))
+    )
+    database["runs"].documents.extend(
+        (run_document_payload(parent), run_document_payload(child))
+    )
+    if message is not None:
+        database["messages"].documents.append(business_document_payload(message))
+    return database
+
+
 class ConversationListTests(unittest.TestCase):
     def test_a_page_is_keyset_ordered_and_bounded(self) -> None:
         database = _Database()
@@ -380,6 +526,124 @@ class ConversationDetailTests(unittest.TestCase):
 
         assert detail is not None
         self.assertIsNone(detail.runs[0].response_text)
+
+    def test_delivery_requires_a_completed_receipt_and_its_exact_stored_reply(self) -> None:
+        detail = _repository(
+            _delivery_database(
+                child_receipt_status=ReceiptStatus.COMPLETED,
+                include_message=True,
+            )
+        ).get_conversation(conversation_id=CONVERSATION)
+
+        assert detail is not None
+        parent = next(item for item in detail.runs if item.turn_id == "turn-1")
+        self.assertEqual("delivered", parent.delivery.status)
+        self.assertIsNotNone(parent.delivery.receipt_id)
+        self.assertIsNotNone(parent.delivery.message_id)
+        self.assertEqual(parent.response_text, parent.delivery.text)
+        self.assertEqual(3, parent.delivery.message_sequence)
+
+    def test_a_completed_receipt_without_the_exact_message_is_missing_not_delivered(
+        self,
+    ) -> None:
+        detail = _repository(
+            _delivery_database(
+                child_receipt_status=ReceiptStatus.COMPLETED,
+                include_message=False,
+            )
+        ).get_conversation(conversation_id=CONVERSATION)
+
+        assert detail is not None
+        parent = next(item for item in detail.runs if item.turn_id == "turn-1")
+        self.assertEqual("missing", parent.delivery.status)
+        self.assertEqual("delivery_message_proof_missing", parent.delivery.reason_code)
+        self.assertIsNone(parent.delivery.text)
+        self.assertIsNone(parent.delivery.message_id)
+
+    def test_matching_text_with_other_provenance_is_not_delivery_proof(self) -> None:
+        database = _delivery_database(
+            child_receipt_status=ReceiptStatus.COMPLETED,
+            include_message=True,
+        )
+        provenance = database["messages"].documents[0]["delivery_provenance"]
+        assert isinstance(provenance, dict)
+        provenance["idempotency_key"] = "other-delivery-key"
+
+        detail = _repository(database).get_conversation(conversation_id=CONVERSATION)
+
+        assert detail is not None
+        parent = next(item for item in detail.runs if item.turn_id == "turn-1")
+        self.assertEqual("missing", parent.delivery.status)
+        self.assertIsNone(parent.delivery.text)
+
+    def test_a_mismatched_content_fingerprint_is_not_delivery_proof(self) -> None:
+        database = _delivery_database(
+            child_receipt_status=ReceiptStatus.COMPLETED,
+            include_message=True,
+        )
+        provenance = database["messages"].documents[0]["delivery_provenance"]
+        assert isinstance(provenance, dict)
+        provenance["content_fingerprint"] = fingerprint_text("another reply payload")
+
+        detail = _repository(database).get_conversation(conversation_id=CONVERSATION)
+
+        assert detail is not None
+        parent = next(item for item in detail.runs if item.turn_id == "turn-1")
+        self.assertEqual("missing", parent.delivery.status)
+        self.assertEqual("delivery_message_proof_missing", parent.delivery.reason_code)
+        self.assertIsNone(parent.delivery.text)
+
+    def test_delivery_projection_uses_a_fixed_batch_query_budget(self) -> None:
+        database = _delivery_database(
+            child_receipt_status=ReceiptStatus.COMPLETED,
+            include_message=True,
+        )
+
+        detail = _repository(database).get_conversation(conversation_id=CONVERSATION)
+
+        assert detail is not None
+        self.assertEqual(2, database["runs"].find_calls)
+        self.assertEqual(0, database["runs"].find_one_calls)
+        self.assertEqual(2, database["messages"].find_calls)
+        self.assertEqual(0, database["messages"].find_one_calls)
+        total_reads = sum(
+            collection.find_calls + collection.find_one_calls
+            for collection in database.collections.values()
+        )
+        self.assertEqual(6, total_reads)
+
+    def test_a_delivery_child_without_a_receipt_is_pending_even_if_text_was_composed(
+        self,
+    ) -> None:
+        detail = _repository(
+            _delivery_database(
+                child_receipt_status=None,
+                include_message=False,
+            )
+        ).get_conversation(conversation_id=CONVERSATION)
+
+        assert detail is not None
+        parent = next(item for item in detail.runs if item.turn_id == "turn-1")
+        self.assertIsNotNone(parent.response_text)
+        self.assertEqual("pending", parent.delivery.status)
+        self.assertIsNotNone(parent.delivery.child_run_id)
+        self.assertIsNone(parent.delivery.receipt_id)
+        self.assertIsNone(parent.delivery.text)
+
+    def test_a_failed_store_reply_receipt_is_reported_without_message_content(self) -> None:
+        detail = _repository(
+            _delivery_database(
+                child_receipt_status=ReceiptStatus.FAILED,
+                include_message=False,
+            )
+        ).get_conversation(conversation_id=CONVERSATION)
+
+        assert detail is not None
+        parent = next(item for item in detail.runs if item.turn_id == "turn-1")
+        self.assertEqual("failed", parent.delivery.status)
+        self.assertIsNotNone(parent.delivery.receipt_id)
+        self.assertIsNone(parent.delivery.message_id)
+        self.assertIsNone(parent.delivery.text)
 
     def test_a_turn_says_which_messages_it_folded_and_why_it_stopped(self) -> None:
         detail = _repository(_seeded()).get_conversation(conversation_id=CONVERSATION)
@@ -574,6 +838,44 @@ class RunInspectionTests(unittest.TestCase):
 
 
 class InspectionContractTests(unittest.TestCase):
+    def test_provider_failure_is_translated_by_the_mongo_adapter(self) -> None:
+        class FailingCollection:
+            def find_one(self, query: Mapping[str, Any]) -> None:
+                del query
+                raise ConnectionError("provider details")
+
+            def find(self, query: Mapping[str, Any], **kwargs: object) -> None:
+                del query, kwargs
+                raise ConnectionError("provider details")
+
+        class FailingDatabase:
+            def __getitem__(self, name: str) -> FailingCollection:
+                del name
+                return FailingCollection()
+
+        repository = MongoRunInspectionRepository(
+            FailingDatabase(),  # type: ignore[arg-type]
+            tenant_id=TENANT,
+        )
+
+        with self.assertRaises(IdentityRepositoryError):
+            repository.list_conversations(after_conversation_id=None, limit=10)
+        with self.assertRaises(IdentityRepositoryError):
+            repository.get_run(run_id="run-1")
+
+    def test_non_delivered_states_cannot_expose_message_content(self) -> None:
+        with self.assertRaises(ValidationError):
+            ReplyDeliverySummary(
+                status=ReplyDeliveryStatus.PENDING,
+                reason_code="store_reply_pending",
+                text="unproven text",
+            )
+        with self.assertRaises(ValidationError):
+            ReplyDeliverySummary(
+                status=ReplyDeliveryStatus.DELIVERED,
+                reason_code="reply_stored",
+            )
+
     def test_a_page_must_stay_ordered_and_single_tenant(self) -> None:
         summaries = _repository(_seeded()).list_conversations(
             after_conversation_id=None,

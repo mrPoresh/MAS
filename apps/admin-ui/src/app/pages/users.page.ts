@@ -1,4 +1,4 @@
-import { Component, effect, inject, signal } from '@angular/core';
+import { Component, computed, effect, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 
 import { AdminApiService } from '../core/admin-api.service';
@@ -13,6 +13,11 @@ interface UserForm {
   turnover: string;
   totalDeposit: string;
   isActive: boolean;
+}
+
+interface CreateAttempt {
+  readonly semantic: string;
+  readonly idempotencyKey: string;
 }
 
 const EMPTY_FORM = (): UserForm => ({
@@ -49,6 +54,10 @@ const ROLE = /^[a-z][a-z0-9_.-]{1,63}$/;
     @if (!session.configured()) {
       <p class="notice" role="status">
         Configure a tenant and bearer token on the Environment page before using admin routes.
+      </p>
+    } @else if (!canMutate()) {
+      <p class="notice" role="status">
+        User mutations require the server-authenticated Owner credential. Tester access is read-only.
       </p>
     }
 
@@ -124,7 +133,7 @@ const ROLE = /^[a-z][a-z0-9_.-]{1,63}$/;
             <button
               class="btn primary"
               type="submit"
-              [disabled]="saving() || !session.configured()"
+              [disabled]="saving() || !canMutate()"
             >
               {{ saving() ? 'Creating…' : 'Create test user' }}
             </button>
@@ -210,6 +219,9 @@ const ROLE = /^[a-z][a-z0-9_.-]{1,63}$/;
 export class UsersPage {
   private readonly api = inject(AdminApiService);
   readonly session = inject(AdminSessionService);
+  readonly canMutate = computed(
+    () => this.session.configured() && this.session.adminRole() === 'owner',
+  );
   readonly users = signal<readonly AdminUser[]>([]);
   readonly nextAfterUserId = signal<string | null>(null);
   readonly loading = signal(false);
@@ -219,19 +231,35 @@ export class UsersPage {
   readonly createdMessage = signal('');
   form = EMPTY_FORM();
   private loadedTenant = '';
+  private loadedRole = '';
   private listGeneration = 0;
   private saveGeneration = 0;
+  private createAttempt: CreateAttempt | null = null;
 
   private readonly tenantReload = effect(() => {
     const tenantId = this.session.tenantId();
+    const role = this.session.adminRole();
     if (!tenantId) {
       this.listGeneration += 1;
+      this.saveGeneration += 1;
       this.loadedTenant = '';
+      this.loadedRole = role;
+      this.createAttempt = null;
       this.users.set([]);
       this.nextAfterUserId.set(null);
       this.loading.set(false);
+      this.saving.set(false);
     } else if (tenantId !== this.loadedTenant) {
+      this.saveGeneration += 1;
+      this.saving.set(false);
+      this.loadedRole = role;
+      this.createAttempt = null;
       this.loadFirstPage();
+    } else if (role !== this.loadedRole) {
+      this.loadedRole = role;
+      this.saveGeneration += 1;
+      this.saving.set(false);
+      this.createAttempt = null;
     }
   });
 
@@ -255,7 +283,7 @@ export class UsersPage {
   createUser(): void {
     this.formError.set('');
     this.createdMessage.set('');
-    if (!this.requireSession()) {
+    if (!this.requireMutationAuthority()) {
       return;
     }
     const payload = this.validatedPayload();
@@ -263,21 +291,63 @@ export class UsersPage {
       return;
     }
     const expectedTenant = this.session.tenantId();
+    const semantic = JSON.stringify(payload);
+    if (this.createAttempt?.semantic !== semantic) {
+      this.createAttempt = {
+        semantic,
+        idempotencyKey: mutationKey('user-create'),
+      };
+    }
+    const attempt = this.createAttempt;
     const generation = ++this.saveGeneration;
     this.saving.set(true);
-    this.api.createUser(payload).subscribe({
-      next: (user) => {
+    this.api.createUser(payload, attempt.idempotencyKey).subscribe({
+      next: (response) => {
         if (generation !== this.saveGeneration) {
           return;
         }
         this.saving.set(false);
+        const user = response.user;
         if (
           this.session.tenantId() !== expectedTenant ||
-          user.tenant_id !== expectedTenant
+          this.session.adminRole() !== 'owner' ||
+          response.receipt.tenant_id !== expectedTenant ||
+          response.receipt.target.tenant_id !== expectedTenant ||
+          response.receipt.target.resource_kind !== 'user' ||
+          response.receipt.operation !== 'create' ||
+          response.receipt.idempotency_key !== attempt.idempotencyKey
         ) {
-          this.formError.set('The tenant changed while the user was being created.');
+          this.createAttempt = null;
+          this.formError.set('The API returned a receipt outside this authenticated mutation.');
           return;
         }
+        if (response.receipt.status !== 'completed') {
+          this.createAttempt = null;
+          this.formError.set(`User was not created: ${response.receipt.result_code}.`);
+          this.loadFirstPage();
+          return;
+        }
+        if (
+          !user ||
+          user.tenant_id !== expectedTenant ||
+          !user.user_id ||
+          response.receipt.target.resource_id !== user.user_id ||
+          user.email !== payload.email ||
+          user.country !== payload.country ||
+          !sameValues(user.roles, payload.roles) ||
+          user.turnover !== payload.turnover ||
+          user.total_deposit !== payload.total_deposit ||
+          user.is_active !== payload.is_active ||
+          user.revision !== 1 ||
+          response.receipt.before_revision !== 0 ||
+          response.receipt.after_revision !== 1 ||
+          !response.receipt.result_fingerprint
+        ) {
+          this.createAttempt = null;
+          this.formError.set('The API returned a user that contradicts the create request.');
+          return;
+        }
+        this.createAttempt = null;
         this.createdMessage.set(`Created ${user.email} as ${user.user_id}.`);
         this.form = EMPTY_FORM();
         this.loadFirstPage();
@@ -304,6 +374,7 @@ export class UsersPage {
     this.form = EMPTY_FORM();
     this.formError.set('');
     this.createdMessage.set('');
+    this.createAttempt = null;
   }
 
   private loadPage(afterUserId: string | null, append: boolean): void {
@@ -319,7 +390,8 @@ export class UsersPage {
         this.loading.set(false);
         if (
           this.session.tenantId() !== expectedTenant ||
-          page.tenant_id !== expectedTenant
+          page.tenant_id !== expectedTenant ||
+          page.items.some((item) => item.tenant_id !== expectedTenant)
         ) {
           this.listError.set('The API returned a page for another tenant.');
           return;
@@ -389,4 +461,29 @@ export class UsersPage {
     this.listError.set('Configure the tenant and bearer token first.');
     return false;
   }
+
+  private requireMutationAuthority(): boolean {
+    if (!this.requireSession()) {
+      return false;
+    }
+    if (this.session.adminRole() === 'owner') {
+      return true;
+    }
+    this.formError.set('Owner authority is required for user mutations.');
+    return false;
+  }
+}
+
+function sameValues(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+let mutationSequence = 0;
+
+function mutationKey(prefix: string): string {
+  mutationSequence += 1;
+  const random = globalThis.crypto?.randomUUID?.();
+  return random
+    ? `${prefix}-${random}`
+    : `${prefix}-${Date.now().toString(36)}-${mutationSequence.toString(36)}`;
 }

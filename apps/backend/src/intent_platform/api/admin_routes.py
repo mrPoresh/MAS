@@ -2,12 +2,22 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Annotated, Protocol
 
-from fastapi import APIRouter, Body, Depends, Path, Query, status
+from fastapi import APIRouter, Body, Depends, Header, Path, Query, status
 from fastapi.responses import JSONResponse
 
+from intent_platform.application.admin_bonuses import (
+    AdminBonusConflict,
+    AdminBonusesForbidden,
+    AdminBonusesRejected,
+    AdminBonusesService,
+    AdminBonusesServiceError,
+    AdminBonusesUnavailable,
+    AdminBonusMissing,
+)
 from intent_platform.application.admin_promotions import (
     AdminPromotionConflict,
     AdminPromotionMissing,
+    AdminPromotionsForbidden,
     AdminPromotionsRejected,
     AdminPromotionsService,
     AdminPromotionsServiceError,
@@ -16,6 +26,8 @@ from intent_platform.application.admin_promotions import (
 from intent_platform.application.admin_users import (
     AdminUserEmailConflict,
     AdminUserIdConflict,
+    AdminUserMutationConflict,
+    AdminUsersForbidden,
     AdminUsersRejected,
     AdminUsersService,
     AdminUsersServiceError,
@@ -32,22 +44,30 @@ from intent_platform.application.run_inspection import (
     RunInspectionServiceError,
     RunInspectionUnavailable,
 )
+from intent_platform.application.scenario_lifecycle import ScenarioLifecycleService
+from intent_platform.domain.admin_config_mutations import AdminConfigPrincipal
 from intent_platform.domain.scenario_authoring import (
     ScenarioCompilation,
     ScenarioCompilerCatalog,
 )
+from intent_platform.domain.scenario_lifecycle import ScenarioAdminPrincipal
 
 from .admin_models import (
+    AdminBonusActiveRequest,
+    AdminBonusCreateRequest,
+    AdminBonusListQuery,
+    AdminBonusMutationResponse,
+    AdminBonusPageResponse,
     AdminConversationListQuery,
     AdminPromotionCreateRequest,
     AdminPromotionEnabledRequest,
     AdminPromotionListQuery,
+    AdminPromotionMutationResponse,
     AdminPromotionPageResponse,
-    AdminPromotionResponse,
     AdminUserCreateRequest,
     AdminUserListQuery,
+    AdminUserMutationResponse,
     AdminUserPageResponse,
-    AdminUserResponse,
 )
 from .models import ApiErrorResponse
 from .scenario_editor_models import (
@@ -55,6 +75,7 @@ from .scenario_editor_models import (
     ScenarioEditorCompiler,
     ScenarioEditorUnavailable,
 )
+from .scenario_lifecycle_routes import add_scenario_lifecycle_routes
 
 Clock = Callable[[], datetime]
 
@@ -63,12 +84,18 @@ class AdminTenantContext(Protocol):
     @property
     def tenant_id(self) -> str: ...
 
+    def scenario_principal(self) -> ScenarioAdminPrincipal: ...
+
+    def admin_config_principal(self) -> AdminConfigPrincipal: ...
+
 
 AuthDependency = Callable[..., AdminTenantContext]
 ServiceDependency = Callable[..., AdminUsersService]
 PromotionServiceDependency = Callable[..., AdminPromotionsService]
+BonusServiceDependency = Callable[..., AdminBonusesService]
 InspectionServiceDependency = Callable[..., RunInspectionService]
 ScenarioEditorServiceDependency = Callable[..., ScenarioEditorCompiler]
+ScenarioLifecycleServiceDependency = Callable[..., ScenarioLifecycleService]
 ClockDependency = Callable[..., Clock]
 
 
@@ -78,8 +105,10 @@ def create_admin_router(
     service_dependency: ServiceDependency,
     clock_dependency: ClockDependency,
     promotion_service_dependency: PromotionServiceDependency | None = None,
+    bonus_service_dependency: BonusServiceDependency | None = None,
     inspection_service_dependency: InspectionServiceDependency | None = None,
     scenario_editor_service_dependency: ScenarioEditorServiceDependency | None = None,
+    scenario_lifecycle_service_dependency: ScenarioLifecycleServiceDependency | None = None,
 ) -> APIRouter:
     """Build admin routes without coupling them to a concrete auth/runtime module."""
 
@@ -108,24 +137,28 @@ def create_admin_router(
 
     @router.post(
         "/users",
-        response_model=AdminUserResponse,
-        status_code=status.HTTP_201_CREATED,
+        response_model=AdminUserMutationResponse,
         operation_id="create_admin_user",
         responses=_documented_error_responses(conflicts=True),
     )
     def create_admin_user(
         payload: Annotated[AdminUserCreateRequest, Body()],
+        idempotency_key: Annotated[
+            str,
+            Header(alias="Idempotency-Key", min_length=1, max_length=160),
+        ],
         context: Annotated[AdminTenantContext, Depends(auth_dependency)],
         service: Annotated[AdminUsersService, Depends(service_dependency)],
         clock: Annotated[Clock, Depends(clock_dependency)],
-    ) -> AdminUserResponse | JSONResponse:
+    ) -> AdminUserMutationResponse | JSONResponse:
         try:
-            record = service.create_user(
-                tenant_id=context.tenant_id,
+            outcome = service.create_user(
+                principal=context.admin_config_principal(),
                 draft=payload.to_draft(),
+                idempotency_key=idempotency_key,
                 now=clock(),
             )
-            return AdminUserResponse.from_record(record)
+            return AdminUserMutationResponse.from_outcome(outcome)
         except Exception as exc:
             return _admin_error_response(exc)
 
@@ -137,6 +170,24 @@ def create_admin_router(
             router,
             auth_dependency,
             scenario_editor_service_dependency,
+            clock_dependency,
+        )
+        if scenario_lifecycle_service_dependency is not None:
+            add_scenario_lifecycle_routes(
+                router,
+                auth=auth_dependency,
+                lifecycle=scenario_lifecycle_service_dependency,
+                compiler=scenario_editor_service_dependency,
+                clock=clock_dependency,
+            )
+    elif scenario_lifecycle_service_dependency is not None:
+        raise ValueError("scenario lifecycle requires the server-owned compiler")
+
+    if bonus_service_dependency is not None:
+        _add_bonus_routes(
+            router,
+            auth_dependency,
+            bonus_service_dependency,
             clock_dependency,
         )
 
@@ -168,48 +219,159 @@ def create_admin_router(
 
     @router.post(
         "/promotions",
-        response_model=AdminPromotionResponse,
-        status_code=status.HTTP_201_CREATED,
+        response_model=AdminPromotionMutationResponse,
         operation_id="create_admin_promotion",
         responses=_documented_error_responses(conflicts=True),
     )
     def create_admin_promotion(
         payload: Annotated[AdminPromotionCreateRequest, Body()],
+        idempotency_key: Annotated[
+            str,
+            Header(alias="Idempotency-Key", min_length=1, max_length=160),
+        ],
         context: Annotated[AdminTenantContext, Depends(auth_dependency)],
         service: Annotated[AdminPromotionsService, Depends(promotions)],
-    ) -> AdminPromotionResponse | JSONResponse:
+        clock: Annotated[Clock, Depends(clock_dependency)],
+    ) -> AdminPromotionMutationResponse | JSONResponse:
         try:
-            record = service.create_promotion(
-                tenant_id=context.tenant_id,
+            outcome = service.create_promotion(
+                principal=context.admin_config_principal(),
                 draft=payload.to_draft(),
+                idempotency_key=idempotency_key,
+                now=clock(),
             )
-            return AdminPromotionResponse.from_record(record)
+            return AdminPromotionMutationResponse.from_outcome(outcome)
         except Exception as exc:
             return _admin_error_response(exc)
 
     @router.post(
         "/promotions/{promotion_id}/enabled",
-        response_model=AdminPromotionResponse,
+        response_model=AdminPromotionMutationResponse,
         operation_id="set_admin_promotion_enabled",
         responses=_documented_error_responses(conflicts=False, missing=True),
     )
     def set_admin_promotion_enabled(
         promotion_id: Annotated[str, Path(min_length=1, max_length=160)],
         payload: Annotated[AdminPromotionEnabledRequest, Body()],
+        idempotency_key: Annotated[
+            str,
+            Header(alias="Idempotency-Key", min_length=1, max_length=160),
+        ],
         context: Annotated[AdminTenantContext, Depends(auth_dependency)],
         service: Annotated[AdminPromotionsService, Depends(promotions)],
-    ) -> AdminPromotionResponse | JSONResponse:
+        clock: Annotated[Clock, Depends(clock_dependency)],
+    ) -> AdminPromotionMutationResponse | JSONResponse:
         try:
-            record = service.set_promotion_enabled(
-                tenant_id=context.tenant_id,
+            outcome = service.set_promotion_enabled(
+                principal=context.admin_config_principal(),
                 promotion_id=promotion_id,
                 enabled=payload.enabled,
+                expected_revision=payload.expected_revision,
+                idempotency_key=idempotency_key,
+                now=clock(),
             )
-            return AdminPromotionResponse.from_record(record)
+            return AdminPromotionMutationResponse.from_outcome(outcome)
         except Exception as exc:
             return _admin_error_response(exc)
 
     return router
+
+
+def _add_bonus_routes(
+    router: APIRouter,
+    auth: AuthDependency,
+    bonuses: BonusServiceDependency,
+    clock: ClockDependency,
+) -> None:
+    """Expose a bounded catalog boundary; no endpoint grants eligibility."""
+
+    @router.get(
+        "/bonuses",
+        response_model=AdminBonusPageResponse,
+        operation_id="list_admin_bonuses",
+        responses=_documented_error_responses(conflicts=False),
+    )
+    def list_admin_bonuses(
+        query: Annotated[AdminBonusListQuery, Query()],
+        context: Annotated[AdminTenantContext, Depends(auth)],
+        service: Annotated[AdminBonusesService, Depends(bonuses)],
+    ) -> AdminBonusPageResponse | JSONResponse:
+        try:
+            page = service.list_bonuses(
+                tenant_id=context.tenant_id,
+                after_bonus_id=query.after_bonus_id,
+                limit=query.limit,
+            )
+            return AdminBonusPageResponse.from_page(page)
+        except Exception as exc:
+            return _bonus_error_response(exc)
+
+    @router.post(
+        "/bonuses",
+        response_model=AdminBonusMutationResponse,
+        operation_id="create_admin_bonus",
+        responses=_documented_error_responses(conflicts=True),
+    )
+    def create_admin_bonus(
+        payload: Annotated[AdminBonusCreateRequest, Body()],
+        idempotency_key: Annotated[
+            str,
+            Header(alias="Idempotency-Key", min_length=1, max_length=160),
+        ],
+        context: Annotated[AdminTenantContext, Depends(auth)],
+        service: Annotated[AdminBonusesService, Depends(bonuses)],
+        now: Annotated[Clock, Depends(clock)],
+    ) -> AdminBonusMutationResponse | JSONResponse:
+        try:
+            outcome = service.create_bonus(
+                principal=context.admin_config_principal(),
+                draft=payload.to_draft(),
+                idempotency_key=idempotency_key,
+                now=now(),
+            )
+            return AdminBonusMutationResponse.from_outcome(outcome)
+        except Exception as exc:
+            return _bonus_error_response(exc)
+
+    @router.post(
+        "/bonuses/{bonus_id}/active",
+        response_model=AdminBonusMutationResponse,
+        operation_id="set_admin_bonus_active",
+        responses=_documented_error_responses(conflicts=False, missing=True),
+    )
+    def set_admin_bonus_active(
+        bonus_id: Annotated[str, Path(min_length=1, max_length=160)],
+        payload: Annotated[AdminBonusActiveRequest, Body()],
+        idempotency_key: Annotated[
+            str,
+            Header(alias="Idempotency-Key", min_length=1, max_length=160),
+        ],
+        context: Annotated[AdminTenantContext, Depends(auth)],
+        service: Annotated[AdminBonusesService, Depends(bonuses)],
+        now: Annotated[Clock, Depends(clock)],
+    ) -> AdminBonusMutationResponse | JSONResponse:
+        try:
+            outcome = service.set_bonus_active(
+                principal=context.admin_config_principal(),
+                bonus_id=bonus_id,
+                active=payload.active,
+                expected_revision=payload.expected_revision,
+                idempotency_key=idempotency_key,
+                now=now(),
+            )
+            return AdminBonusMutationResponse.from_outcome(outcome)
+        except Exception as exc:
+            return _bonus_error_response(exc)
+
+
+def _bonus_error_response(exc: Exception) -> JSONResponse:
+    if isinstance(exc, AdminBonusesServiceError):
+        return _admin_error_response(exc)
+    return _error_response(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        code="admin_bonuses_failed",
+        detail="the admin bonuses request failed safely",
+    )
 
 
 def _add_scenario_editor_routes(
@@ -389,11 +551,47 @@ def _admin_error_response(exc: Exception) -> JSONResponse:
             code="admin_inspection_failed",
             detail="the admin inspection request failed safely",
         )
+    if isinstance(exc, AdminBonusConflict):
+        return _error_response(
+            status_code=status.HTTP_409_CONFLICT,
+            code="admin_config_mutation_conflict",
+            detail="the admin configuration mutation conflicts with stored state",
+        )
+    if isinstance(exc, AdminBonusMissing):
+        return _error_response(
+            status_code=status.HTTP_404_NOT_FOUND,
+            code="bonus_not_found",
+            detail="the bonus does not exist in this tenant",
+        )
+    if isinstance(exc, AdminBonusesRejected):
+        return _error_response(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="admin_bonuses_rejected",
+            detail="the admin bonuses request is invalid",
+        )
+    if isinstance(exc, AdminBonusesForbidden):
+        return _error_response(
+            status_code=status.HTTP_403_FORBIDDEN,
+            code="admin_config_owner_required",
+            detail="owner authority is required for catalog mutations",
+        )
+    if isinstance(exc, AdminBonusesUnavailable):
+        return _error_response(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="admin_bonuses_unavailable",
+            detail="the admin bonuses service is unavailable",
+        )
+    if isinstance(exc, AdminBonusesServiceError):
+        return _error_response(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            code="admin_bonuses_failed",
+            detail="the admin bonuses request failed safely",
+        )
     if isinstance(exc, AdminPromotionConflict):
         return _error_response(
             status_code=status.HTTP_409_CONFLICT,
-            code="promotion_id_conflict",
-            detail="a promotion with this identifier already exists in this tenant",
+            code="admin_config_mutation_conflict",
+            detail="the admin configuration mutation conflicts with stored state",
         )
     if isinstance(exc, AdminPromotionMissing):
         return _error_response(
@@ -406,6 +604,12 @@ def _admin_error_response(exc: Exception) -> JSONResponse:
             status_code=status.HTTP_400_BAD_REQUEST,
             code="admin_promotions_rejected",
             detail="the admin promotions request is invalid",
+        )
+    if isinstance(exc, AdminPromotionsForbidden):
+        return _error_response(
+            status_code=status.HTTP_403_FORBIDDEN,
+            code="admin_config_owner_required",
+            detail="owner authority is required for catalog mutations",
         )
     if isinstance(exc, AdminPromotionsUnavailable):
         return _error_response(
@@ -431,11 +635,23 @@ def _admin_error_response(exc: Exception) -> JSONResponse:
             code="user_id_conflict",
             detail="the generated user identifier already exists",
         )
+    if isinstance(exc, AdminUserMutationConflict):
+        return _error_response(
+            status_code=status.HTTP_409_CONFLICT,
+            code="admin_config_mutation_conflict",
+            detail="the admin configuration mutation conflicts with stored state",
+        )
     if isinstance(exc, AdminUsersRejected):
         return _error_response(
             status_code=status.HTTP_400_BAD_REQUEST,
             code="admin_users_rejected",
             detail="the admin users request is invalid",
+        )
+    if isinstance(exc, AdminUsersForbidden):
+        return _error_response(
+            status_code=status.HTTP_403_FORBIDDEN,
+            code="admin_config_owner_required",
+            detail="owner authority is required for catalog mutations",
         )
     if isinstance(exc, AdminUsersUnavailable):
         return _error_response(

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
-from typing import cast
+from typing import NoReturn, cast
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
@@ -11,6 +11,12 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import Response
 from starlette.types import ASGIApp, Lifespan, Message, Receive, Scope, Send
 
+from intent_platform.application.admin_bonuses import (
+    AdminBonusesService,
+    AdminBonusesUnavailable,
+    BonusMutationOutcome,
+    NewBonus,
+)
 from intent_platform.application.admin_promotions import (
     AdminPromotionsService,
     AdminPromotionsUnavailable,
@@ -36,6 +42,10 @@ from intent_platform.application.run_inspection import (
     RunInspectionService,
     RunInspectionUnavailable,
 )
+from intent_platform.application.scenario_lifecycle import (
+    ScenarioLifecycleService,
+    ScenarioLifecycleUnavailable,
+)
 from intent_platform.application.simulator import (
     SimulationRequest,
     SimulatorConflictError,
@@ -45,21 +55,31 @@ from intent_platform.application.simulator import (
     SimulatorSubjectNotFound,
     SimulatorUnavailableError,
 )
+from intent_platform.domain.admin_config_mutations import AdminConfigPrincipal
 from intent_platform.domain.context import InboundEnvelope
 from intent_platform.domain.scenario_authoring import (
     ScenarioCompilation,
     ScenarioCompilerCatalog,
     ScenarioDraft,
 )
-from intent_platform.storage.business_models import PromotionRecord, PromotionRecordPage
-from intent_platform.storage.identity import UserRecord, UserRecordPage
+from intent_platform.storage.admin_catalog_mutation_models import (
+    PromotionMutationOutcome,
+    UserMutationOutcome,
+)
+from intent_platform.storage.business_models import (
+    BonusRecordPage,
+    PromotionRecordPage,
+)
+from intent_platform.storage.identity import UserRecordPage
 
 from .admin_routes import create_admin_router
 from .dependencies import (
     Clock,
+    get_admin_bonuses_service,
     get_admin_inspection_service,
     get_admin_promotions_service,
     get_admin_scenario_editor_service,
+    get_admin_scenario_lifecycle_service,
     get_admin_users_service,
     get_clock,
     require_local_admin_context,
@@ -119,20 +139,25 @@ class _AdminPromotionsNotComposed:
     def create_promotion(
         self,
         *,
-        tenant_id: str,
+        principal: AdminConfigPrincipal,
         draft: NewPromotion,
-    ) -> PromotionRecord:
-        del tenant_id, draft
+        idempotency_key: str,
+        now: datetime,
+    ) -> PromotionMutationOutcome:
+        del principal, draft, idempotency_key, now
         raise AdminPromotionsUnavailable("no admin promotions service was composed")
 
     def set_promotion_enabled(
         self,
         *,
-        tenant_id: str,
+        principal: AdminConfigPrincipal,
         promotion_id: str,
         enabled: bool,
-    ) -> PromotionRecord:
-        del tenant_id, promotion_id, enabled
+        expected_revision: int,
+        idempotency_key: str,
+        now: datetime,
+    ) -> PromotionMutationOutcome:
+        del principal, promotion_id, enabled, expected_revision, idempotency_key, now
         raise AdminPromotionsUnavailable("no admin promotions service was composed")
 
     def list_promotions(
@@ -146,15 +171,52 @@ class _AdminPromotionsNotComposed:
         raise AdminPromotionsUnavailable("no admin promotions service was composed")
 
 
+class _AdminBonusesNotComposed:
+    def create_bonus(
+        self,
+        *,
+        principal: AdminConfigPrincipal,
+        draft: NewBonus,
+        idempotency_key: str,
+        now: datetime,
+    ) -> BonusMutationOutcome:
+        del principal, draft, idempotency_key, now
+        raise AdminBonusesUnavailable("no admin bonuses service was composed")
+
+    def set_bonus_active(
+        self,
+        *,
+        principal: AdminConfigPrincipal,
+        bonus_id: str,
+        active: bool,
+        expected_revision: int,
+        idempotency_key: str,
+        now: datetime,
+    ) -> BonusMutationOutcome:
+        del principal, bonus_id, active, expected_revision, idempotency_key, now
+        raise AdminBonusesUnavailable("no admin bonuses service was composed")
+
+    def list_bonuses(
+        self,
+        *,
+        tenant_id: str,
+        after_bonus_id: str | None,
+        limit: int,
+    ) -> BonusRecordPage:
+        del tenant_id, after_bonus_id, limit
+        raise AdminBonusesUnavailable("no admin bonuses service was composed")
+
+
 class _AdminUsersNotComposed:
     def create_user(
         self,
         *,
-        tenant_id: str,
+        principal: AdminConfigPrincipal,
         draft: NewTestUser,
+        idempotency_key: str,
         now: datetime,
-    ) -> UserRecord:
-        del tenant_id, draft, now
+    ) -> UserMutationOutcome:
+        del principal, draft, idempotency_key, now
         raise AdminUsersUnavailable("no admin users service was composed")
 
     def list_users(
@@ -182,6 +244,25 @@ class _AdminScenarioEditorNotComposed:
     ) -> ScenarioCompilation:
         del tenant_id, draft, created_at
         raise ScenarioEditorUnavailable("no scenario editor compiler was composed")
+
+
+def _scenario_lifecycle_not_composed(
+    *args: object,
+    **kwargs: object,
+) -> NoReturn:
+    del args, kwargs
+    raise ScenarioLifecycleUnavailable("no scenario lifecycle service was composed")
+
+
+class _AdminScenarioLifecycleNotComposed:
+    create_draft = staticmethod(_scenario_lifecycle_not_composed)
+    publish = staticmethod(_scenario_lifecycle_not_composed)
+    activate = staticmethod(_scenario_lifecycle_not_composed)
+    rollback = staticmethod(_scenario_lifecycle_not_composed)
+    revoke = staticmethod(_scenario_lifecycle_not_composed)
+    get_version = staticmethod(_scenario_lifecycle_not_composed)
+    list_versions = staticmethod(_scenario_lifecycle_not_composed)
+    get_active_assignment = staticmethod(_scenario_lifecycle_not_composed)
 
 
 class _RequestBodyTooLarge(RuntimeError):
@@ -265,8 +346,10 @@ def create_app(
     simulator_service: SimulatorServicePort | None = None,
     admin_users_service: AdminUsersService | None = None,
     admin_promotions_service: AdminPromotionsService | None = None,
+    admin_bonuses_service: AdminBonusesService | None = None,
     admin_inspection_service: RunInspectionService | None = None,
     admin_scenario_editor_service: ScenarioEditorCompiler | None = None,
+    admin_scenario_lifecycle_service: ScenarioLifecycleService | None = None,
     clock: Clock | None = None,
     lifespan: Lifespan[FastAPI] | None = None,
 ) -> FastAPI:
@@ -281,17 +364,19 @@ def create_app(
     application.state.settings = active_settings
     application.state.ingress_service = ingress_service or _IngressNotComposed()
     application.state.simulator_service = simulator_service or _SimulatorNotComposed()
-    application.state.admin_users_service = (
-        admin_users_service or _AdminUsersNotComposed()
-    )
+    application.state.admin_users_service = admin_users_service or _AdminUsersNotComposed()
     application.state.admin_promotions_service = (
         admin_promotions_service or _AdminPromotionsNotComposed()
     )
+    application.state.admin_bonuses_service = admin_bonuses_service or _AdminBonusesNotComposed()
     application.state.admin_inspection_service = (
         admin_inspection_service or _AdminInspectionNotComposed()
     )
     application.state.admin_scenario_editor_service = (
         admin_scenario_editor_service or _AdminScenarioEditorNotComposed()
+    )
+    application.state.admin_scenario_lifecycle_service = (
+        admin_scenario_lifecycle_service or _AdminScenarioLifecycleNotComposed()
     )
     application.state.clock = clock or _utc_now
     application.add_middleware(
@@ -306,8 +391,10 @@ def create_app(
             service_dependency=get_admin_users_service,
             clock_dependency=get_clock,
             promotion_service_dependency=get_admin_promotions_service,
+            bonus_service_dependency=get_admin_bonuses_service,
             inspection_service_dependency=get_admin_inspection_service,
             scenario_editor_service_dependency=get_admin_scenario_editor_service,
+            scenario_lifecycle_service_dependency=get_admin_scenario_lifecycle_service,
         )
     )
     _register_exception_handlers(application)

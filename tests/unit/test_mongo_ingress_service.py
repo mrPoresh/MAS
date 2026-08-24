@@ -25,6 +25,7 @@ from intent_platform.application.mongo_ingress_service import (
 from intent_platform.domain.context import InboundEnvelope
 from intent_platform.storage.errors import (
     DuplicateUserEmail,
+    IdentityRepositoryError,
     InactiveUser,
     MongoDriverUnavailable,
     RepositoryContractError,
@@ -382,7 +383,10 @@ class MongoIngressApplicationServiceTests(unittest.TestCase):
             (MongoTransactionRequired(), IngressUnavailableError),
             (MalformedIngressStorage("corrupt receipt"), IngressUnavailableError),
             (IngressPersistenceError("provider detail"), IngressUnavailableError),
-            (OSError("socket detail"), IngressUnavailableError),
+            (
+                IdentityRepositoryError("ingress provider is unavailable"),
+                IngressUnavailableError,
+            ),
         )
         for failure, expected_error in cases:
             with self.subTest(failure=type(failure).__name__):

@@ -7,10 +7,14 @@ contains:
 - environment/session setup plus public health and configuration signals;
 - tenant-scoped, keyset-paginated test-user list and create form;
 - tenant-scoped promotion catalog create/list/enable controls;
+- tenant-scoped bonus catalog create/list/active controls that require Owner authority, a durable
+  mutation receipt, and never grant eligibility;
 - persist-first live chat and conversation/turn inspection;
 - a bounded run inspector for verification, authorization, commands, and receipts;
 - a read-only message/history simulator with an allowlisted trace view;
-- a structured, compile-only Scenario Editor backed by a tenant-filtered allowlist.
+- a structured Scenario Editor that compiles and durably saves tenant-scoped immutable drafts;
+- a Scenario versions workspace for exact READ-lane assignment and owner-only publish, activate,
+  rollback, and revoke transitions.
 
 The visual hierarchy follows the useful parts of `C:\Work\auto-support\admin-ui`, but this app does
 not include Firebase, hostname-based auth bypasses, numeric domain IDs, legacy support models, or a
@@ -37,7 +41,9 @@ Angular proxy forwards to `http://127.0.0.1:8000`. In a deployed build, replace
 On the Environment page, enter:
 
 1. the tenant ID, for example `tenant-a`;
-2. the same local bearer value configured as `MAS_LOCAL_INGRESS_TOKEN` in the backend.
+2. a backend-owned bearer credential: `MAS_LOCAL_INGRESS_TOKEN` (or the optional
+   `MAS_LOCAL_ADMIN_TESTER_TOKEN`) for TESTER access, or the distinct
+   `MAS_LOCAL_ADMIN_OWNER_TOKEN` for owner-only mutations.
 
 The bearer is kept only in `sessionStorage` and is attached only to URLs below the configured API
 base. The tenant is sent as `X-MAS-Tenant-ID`. Simulator identity is sent separately in the trusted
@@ -45,24 +51,42 @@ base. The tenant is sent as `X-MAS-Tenant-ID`. Simulator identity is sent separa
 body. The backend must list the tenant in `MAS_TENANTS`; an unserved tenant receives `403` before
 any application service is called.
 
+The selected UI role is a presentation hint only. It is never sent as authority. The backend
+derives the fixed actor, role, and authenticator from the matched credential and rejects
+`X-MAS-Admin-Role`/`X-MAS-Admin-Actor-ID`; the ingress fallback can never become OWNER.
+
 ## Backend contracts
 
 - `GET /health/live`
 - `GET /health/config`
 - `GET /v1/admin/users?limit=25&after_user_id=...`
-- `POST /v1/admin/users`
+- `POST /v1/admin/users` with `Idempotency-Key`
 - `GET /v1/admin/promotions?limit=25&after_promotion_id=...`
-- `POST /v1/admin/promotions`
-- `POST /v1/admin/promotions/{promotion_id}/enabled`
+- `POST /v1/admin/promotions` with `Idempotency-Key`
+- `POST /v1/admin/promotions/{promotion_id}/enabled` with `Idempotency-Key` and `expected_revision`
+- `GET /v1/admin/bonuses?limit=25&after_bonus_id=...`
+- `POST /v1/admin/bonuses` with `Idempotency-Key`
+- `POST /v1/admin/bonuses/{bonus_id}/active` with `Idempotency-Key` and `expected_revision`
 - `GET /v1/admin/conversations?limit=25&after_conversation_id=...`
 - `GET /v1/admin/conversations/{conversation_id}`
 - `GET /v1/admin/runs/{run_id}`
 - `POST /v1/admin/simulator/runs`
 - `GET /v1/admin/scenario-editor/catalog`
 - `POST /v1/admin/scenario-editor/compile`
+- `GET /v1/admin/scenario-editor/versions`
+- `GET /v1/admin/scenario-editor/active`
+- `POST /v1/admin/scenario-editor/drafts` with `Idempotency-Key`
+- `POST /v1/admin/scenario-editor/publish` with `Idempotency-Key` and `expected_revision`
+- `POST /v1/admin/scenario-editor/activate` with `Idempotency-Key` and `expected_revision`
+- `POST /v1/admin/scenario-editor/rollback` with `Idempotency-Key` and `expected_revision`
+- `POST /v1/admin/scenario-editor/revoke` with `Idempotency-Key` and `expected_revision`
 - `POST /v1/ingress/messages`
 
 User amounts are decimal strings. IDs, tenant scope, revisions, and timestamps are server-owned.
+Bonus `required_roles` are authoritative catalog metadata, not a user eligibility decision; only
+the deterministic verifier/policy boundary can approve `bonus_eligibility`.
+Bonus writes are not optimistic UI state: the page updates only after an exact `COMPLETED`
+Proposal/Authorization/Command/Receipt result. Non-completed receipts trigger a bounded refresh.
 The simulator request carries stable simulation/conversation/message IDs, up to ten history items,
 and one to ten current-turn fragments. Its inspector renders only the explicit safe response DTO;
 it never dumps arbitrary provider or repository payloads.
@@ -71,9 +95,12 @@ The simulator is deliberately unavailable in the backend's production environmen
 Editor accepts only structured selections from exact server-owned
 `intent + tool + purpose` capabilities and their pinned schema/artifact metadata.
 Compilation is side-effect free and always returns either typed diagnostics or an immutable
-`inactive` + `draft` scenario with an audit trace. This slice cannot store, publish, activate,
-revoke, resolve, or execute a compiled result. The UI has no raw scenario/policy editor, arbitrary
-endpoint runner, or secret-bearing configuration surface.
+`inactive` + `draft` scenario with an audit trace. The editor can save only that exact compiled
+draft. Durable versions are tenant/lane isolated and resolve only through the exact active +
+published READ assignment. OWNER lifecycle changes use revision CAS, idempotency, and a durable
+Proposal → Authorization → Command → Receipt chain; TESTER remains read-only except for saving a
+compiled draft. The UI has no raw scenario/policy editor, arbitrary endpoint runner, or
+secret-bearing configuration surface.
 
 ## Verification
 
@@ -84,5 +111,6 @@ corepack pnpm build
 
 Tests cover runtime configuration, session-only credential storage, header isolation, exact API
 query/header contracts, tenant mismatch handling, page state, payload parsing, and simulator and
-ingress ceilings. Scenario Editor tests cover exact catalog-derived payloads, typed diagnostics,
-safe lifecycle display, request invalidation on tenant changes, and bounded client-side validation.
+ingress ceilings. Scenario Editor/lifecycle tests cover exact catalog-derived payloads, typed
+diagnostics, authoritative receipt/result matching, retry-key semantics, tenant-response fencing,
+direction-safe lifecycle controls, and bounded client-side validation.

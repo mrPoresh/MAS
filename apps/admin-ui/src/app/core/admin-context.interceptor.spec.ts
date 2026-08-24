@@ -41,7 +41,24 @@ describe('adminContextInterceptor', () => {
     const request = http.expectOne('/api/health/live');
     expect(request.request.headers.get('Authorization')).toBe('Bearer token-value');
     expect(request.request.headers.get('X-MAS-Tenant-ID')).toBe('tenant-a');
+    expect(request.request.headers.has('X-MAS-Admin-Role')).toBe(false);
+    expect(request.request.headers.has('X-MAS-Admin-Actor-ID')).toBe(false);
     request.flush({ status: 'ok' });
+  });
+
+  it('keeps the selected presentation role out of the authority boundary', () => {
+    session.setBearerToken('token-value');
+    session.setTenant('tenant-a');
+    session.setAdminRole('owner');
+
+    client.post('/api/v1/admin/scenario-editor/publish', {}).subscribe();
+
+    const request = http.expectOne('/api/v1/admin/scenario-editor/publish');
+    expect(session.adminRole()).toBe('owner');
+    expect(request.request.headers.has('X-MAS-Admin-Role')).toBe(false);
+    expect(request.request.headers.has('X-MAS-Admin-Actor-ID')).toBe(false);
+    expect(request.request.body).not.toHaveProperty('role');
+    request.flush({ receipt: null, version: null });
   });
 
   it('does not leak session headers outside the configured API base', () => {
@@ -53,6 +70,8 @@ describe('adminContextInterceptor', () => {
     const request = http.expectOne('/runtime-config.json');
     expect(request.request.headers.has('Authorization')).toBe(false);
     expect(request.request.headers.has('X-MAS-Tenant-ID')).toBe(false);
+    expect(request.request.headers.has('X-MAS-Admin-Role')).toBe(false);
+    expect(request.request.headers.has('X-MAS-Admin-Actor-ID')).toBe(false);
     request.flush({ apiBaseUrl: '/api' });
   });
 });

@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from intent_platform.storage.business_codec import business_document_payload
 from intent_platform.storage.business_models import (
+    BonusRecord,
     BusinessMessageRecord,
     ConversationRecord,
     DocumentRecord,
@@ -114,12 +115,14 @@ class _CollectionPlan:
 _COLLECTION_PLANS = (
     _CollectionPlan("users", "users", "user_id"),
     _CollectionPlan("promotions", "promotions", "promotion_id"),
+    _CollectionPlan("bonuses", "bonuses", "bonus_id"),
     _CollectionPlan("payouts", "payouts", "payout_id"),
     _CollectionPlan("document_statuses", "documents", "document_id"),
     _CollectionPlan("conversations", "conversations", "conversation_id"),
     _CollectionPlan("messages", "messages", "message_id"),
 )
 _BUSINESS_RECORD_TYPES = (
+    BonusRecord,
     PromotionRecord,
     PayoutRecord,
     DocumentRecord,

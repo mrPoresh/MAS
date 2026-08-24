@@ -87,10 +87,6 @@ _INDEX_MANIFEST = _REPOSITORY_ROOT / "infra" / "mongo" / "index-manifest.json"
 
 # Collections the bootstrap creates that no application code touches.
 _RESERVED_COLLECTIONS: dict[str, str] = {
-    "bonuses": (
-        "Indexes exist ahead of the catalog itself; no model, reader or "
-        "endpoint uses it yet. Tracked as M-01."
-    ),
     "idempotency_records": (
         "Written and read only by infra/mongo/smoke.js to prove a transaction "
         "commits. Real command idempotency lives in action_commands and "
@@ -100,6 +96,11 @@ _RESERVED_COLLECTIONS: dict[str, str] = {
 
 # Public methods on public Mongo classes that nothing else in the package calls.
 _UNREACHED_STORAGE_METHODS: dict[str, str] = {
+    "MongoBusinessReadRepository.active_bonus_catalog": (
+        "M-01 exposes a tested tenant-scoped catalog reader, but no scenario "
+        "consumes it yet: wiring it into bonus_eligibility would incorrectly "
+        "turn descriptive catalog data into an eligibility grant."
+    ),
     "MongoUserIdentityRepository.ensure_indexes": (
         "Called by the bootstrap scripts outside this package, not by a request."
     ),

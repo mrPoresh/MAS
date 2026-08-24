@@ -14,19 +14,33 @@ from pydantic import (
     field_validator,
 )
 
+from intent_platform.application.admin_bonuses import BonusMutationOutcome, NewBonus
 from intent_platform.application.admin_promotions import NewPromotion
 from intent_platform.application.admin_users import NewTestUser
-from intent_platform.domain.base import OpaqueId, UtcDateTime
+from intent_platform.domain.admin_config_mutations import (
+    AdminConfigArtifactRef,
+    AdminConfigOperation,
+    AdminConfigReceipt,
+    AdminConfigTargetRef,
+)
+from intent_platform.domain.base import Fingerprint, OpaqueId, UtcDateTime
+from intent_platform.domain.enums import ReceiptStatus
+from intent_platform.storage.admin_catalog_mutation_models import (
+    PromotionMutationOutcome,
+    UserMutationOutcome,
+)
+from intent_platform.storage.business_models import (
+    BonusRecord,
+    BonusRecordPage,
+    PromotionPresentation,
+    PromotionRecord,
+    PromotionRecordPage,
+)
 from intent_platform.storage.business_models import (
     DisplayText as PromotionDisplayText,
 )
 from intent_platform.storage.business_models import (
     LanguageCode as PromotionLanguageCode,
-)
-from intent_platform.storage.business_models import (
-    PromotionPresentation,
-    PromotionRecord,
-    PromotionRecordPage,
 )
 from intent_platform.storage.identity import (
     CountryCode,
@@ -62,6 +76,120 @@ AdminCreateRoles = Annotated[
     BeforeValidator(_roles_from_json_array),
     Field(max_length=32),
 ]
+
+
+class AdminBonusListQuery(BaseModel):
+    """Bounded keyset pagination for the authenticated tenant's bonus catalog."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    limit: Annotated[int, Field(ge=1, le=100)] = 50
+    after_bonus_id: AdminResourceId | None = None
+
+
+AdminBonusRoles = Annotated[
+    tuple[RoleCode, ...],
+    BeforeValidator(_roles_from_json_array),
+    Field(max_length=32),
+]
+
+
+class AdminBonusCreateRequest(StrictApiModel):
+    bonus_id: AdminResourceId
+    country: CountryCode
+    required_roles: AdminBonusRoles = ()
+    active: bool = True
+
+    @field_validator("required_roles")
+    @classmethod
+    def validate_unique_required_roles(
+        cls,
+        value: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        if len(value) != len(set(value)):
+            raise ValueError("required_roles must be unique")
+        return value
+
+    def to_draft(self) -> NewBonus:
+        return NewBonus(
+            bonus_id=self.bonus_id,
+            country=self.country,
+            required_roles=self.required_roles,
+            active=self.active,
+        )
+
+
+class AdminBonusActiveRequest(StrictApiModel):
+    active: bool
+    expected_revision: Annotated[int, Field(ge=1)]
+
+
+class AdminBonusResponse(StrictApiModel):
+    tenant_id: AdminResourceId
+    bonus_id: AdminResourceId
+    country: CountryCode
+    required_roles: tuple[RoleCode, ...]
+    active: bool
+    revision: Annotated[int, Field(ge=1)]
+
+    @classmethod
+    def from_record(cls, record: BonusRecord) -> AdminBonusResponse:
+        return cls(
+            tenant_id=record.tenant_id,
+            bonus_id=record.bonus_id,
+            country=record.country,
+            required_roles=record.required_roles,
+            active=record.active,
+            revision=record.revision,
+        )
+
+
+class AdminBonusPageResponse(StrictApiModel):
+    tenant_id: AdminResourceId
+    items: tuple[AdminBonusResponse, ...]
+    next_after_bonus_id: AdminResourceId | None = None
+
+    @classmethod
+    def from_page(cls, page: BonusRecordPage) -> AdminBonusPageResponse:
+        return cls(
+            tenant_id=page.tenant_id,
+            items=tuple(AdminBonusResponse.from_record(item) for item in page.items),
+            next_after_bonus_id=page.next_after_bonus_id,
+        )
+
+
+class AdminConfigReceiptResponse(StrictApiModel):
+    schema_version: str
+    receipt_id: AdminResourceId
+    tenant_id: AdminResourceId
+    command_ref: AdminConfigArtifactRef
+    operation: AdminConfigOperation
+    target: AdminConfigTargetRef
+    idempotency_key: AdminResourceId
+    status: ReceiptStatus
+    before_revision: Annotated[int, Field(ge=0)]
+    after_revision: Annotated[int, Field(ge=0)]
+    result_fingerprint: Fingerprint | None = None
+    result_code: str
+    completed_at: UtcDateTime
+
+    @classmethod
+    def from_receipt(cls, receipt: AdminConfigReceipt) -> AdminConfigReceiptResponse:
+        return cls.model_validate(receipt.model_dump(mode="python"))
+
+
+class AdminBonusMutationResponse(StrictApiModel):
+    receipt: AdminConfigReceiptResponse
+    bonus: AdminBonusResponse | None = None
+
+    @classmethod
+    def from_outcome(cls, outcome: BonusMutationOutcome) -> AdminBonusMutationResponse:
+        return cls(
+            receipt=AdminConfigReceiptResponse.from_receipt(outcome.receipt),
+            bonus=(
+                AdminBonusResponse.from_record(outcome.bonus) if outcome.bonus is not None else None
+            ),
+        )
 
 
 class AdminUserListQuery(BaseModel):
@@ -132,6 +260,20 @@ class AdminUserResponse(StrictApiModel):
             revision=record.revision,
             created_at=record.created_at,
             updated_at=record.updated_at,
+        )
+
+
+class AdminUserMutationResponse(StrictApiModel):
+    receipt: AdminConfigReceiptResponse
+    user: AdminUserResponse | None = None
+
+    @classmethod
+    def from_outcome(cls, outcome: UserMutationOutcome) -> AdminUserMutationResponse:
+        return cls(
+            receipt=AdminConfigReceiptResponse.from_receipt(outcome.receipt),
+            user=(
+                AdminUserResponse.from_record(outcome.user) if outcome.user is not None else None
+            ),
         )
 
 
@@ -271,6 +413,7 @@ class AdminPromotionCreateRequest(StrictApiModel):
 
 class AdminPromotionEnabledRequest(StrictApiModel):
     enabled: bool
+    expected_revision: Annotated[int, Field(ge=1)]
 
 
 class AdminPromotionResponse(StrictApiModel):
@@ -304,6 +447,25 @@ class AdminPromotionResponse(StrictApiModel):
         )
 
 
+class AdminPromotionMutationResponse(StrictApiModel):
+    receipt: AdminConfigReceiptResponse
+    promotion: AdminPromotionResponse | None = None
+
+    @classmethod
+    def from_outcome(
+        cls,
+        outcome: PromotionMutationOutcome,
+    ) -> AdminPromotionMutationResponse:
+        return cls(
+            receipt=AdminConfigReceiptResponse.from_receipt(outcome.receipt),
+            promotion=(
+                AdminPromotionResponse.from_record(outcome.promotion)
+                if outcome.promotion is not None
+                else None
+            ),
+        )
+
+
 class AdminPromotionPageResponse(StrictApiModel):
     tenant_id: AdminResourceId
     items: tuple[AdminPromotionResponse, ...]
@@ -313,8 +475,6 @@ class AdminPromotionPageResponse(StrictApiModel):
     def from_page(cls, page: PromotionRecordPage) -> AdminPromotionPageResponse:
         return cls(
             tenant_id=page.tenant_id,
-            items=tuple(
-                AdminPromotionResponse.from_record(item) for item in page.items
-            ),
+            items=tuple(AdminPromotionResponse.from_record(item) for item in page.items),
             next_after_promotion_id=page.next_after_promotion_id,
         )

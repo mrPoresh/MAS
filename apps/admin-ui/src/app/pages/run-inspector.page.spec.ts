@@ -1,6 +1,6 @@
 import { provideRouter } from '@angular/router';
 import { TestBed } from '@angular/core/testing';
-import { of, throwError } from 'rxjs';
+import { of, Subject, throwError } from 'rxjs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AdminApiService } from '../core/admin-api.service';
@@ -187,6 +187,34 @@ describe('RunInspectorPage', () => {
 
     expect(getRun).toHaveBeenCalledTimes(2);
     expect(getRun).toHaveBeenLastCalledWith('run-2');
+  });
+
+  it('clears the old trace and reloads when the authenticated tenant changes', () => {
+    const fixture = render();
+    const tenantB = new Subject<AdminRunInspection>();
+    getRun.mockReturnValueOnce(tenantB.asObservable());
+
+    TestBed.inject(AdminSessionService).setTenant('tenant-b');
+    TestBed.flushEffects();
+
+    expect(getRun).toHaveBeenCalledTimes(2);
+    expect(getRun).toHaveBeenLastCalledWith('run-1');
+    expect(fixture.componentInstance.run()).toBeNull();
+
+    tenantB.next({ ...INSPECTION, tenant_id: 'tenant-b' });
+    expect(fixture.componentInstance.run()?.tenant_id).toBe('tenant-b');
+  });
+
+  it('does not leave the previous trace visible when the next route fails', () => {
+    const fixture = render();
+    expect(fixture.componentInstance.run()?.run_id).toBe('run-1');
+    getRun.mockReturnValueOnce(throwError(() => new Error('missing')));
+
+    fixture.componentRef.setInput('runId', 'run-2');
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.run()).toBeNull();
+    expect(fixture.componentInstance.error()).not.toBe('');
   });
 
   it('refuses a run that belongs to another tenant', () => {

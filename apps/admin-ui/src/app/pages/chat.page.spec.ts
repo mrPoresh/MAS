@@ -6,6 +6,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdminApiService } from '../core/admin-api.service';
 import {
   AdminConversationDetail,
+  AdminReplyDeliveryStatus,
+  AdminReplyDeliverySummary,
   IngressMessageRequest,
   IngressMessageResponse,
 } from '../core/api.models';
@@ -43,6 +45,24 @@ function message(sequence: number, text: string) {
   };
 }
 
+function delivery(
+  status: AdminReplyDeliveryStatus,
+  overrides: Partial<AdminReplyDeliverySummary> = {},
+): AdminReplyDeliverySummary {
+  return {
+    status,
+    reason_code: `${status}_reason`,
+    child_run_id: null,
+    receipt_id: null,
+    message_id: null,
+    message_sequence: null,
+    text: null,
+    language: null,
+    delivered_at: null,
+    ...overrides,
+  };
+}
+
 const FOLDED: AdminConversationDetail = {
   conversation: CONVERSATION,
   messages: [message(1, 'Когда моя выплата'), message(2, 'и могу ли я получить бонус?')],
@@ -64,6 +84,9 @@ const FOLDED: AdminConversationDetail = {
       reason_code: 'read_only_run_completed',
       action: null,
       response_text: 'Статус последней выплаты: отменена.',
+      delivery: delivery('missing', {
+        reason_code: 'receipt_backed_delivery_not_requested',
+      }),
       created_at: '2026-08-18T12:00:04Z',
     },
   ],
@@ -75,7 +98,7 @@ describe('ChatPage', () => {
   );
   const getConversation = vi.fn((_id: string) => of(FOLDED));
 
-  function ready(): ChatPage {
+  function readyFixture() {
     const session = TestBed.inject(AdminSessionService);
     session.setTenant('tenant-a');
     session.setBearerToken('token-value');
@@ -84,7 +107,11 @@ describe('ChatPage', () => {
     const page = fixture.componentInstance;
     page.trustedEmail = 'shared@example.test';
     page.sourceLanguage = 'ru';
-    return page;
+    return fixture;
+  }
+
+  function ready(): ChatPage {
+    return readyFixture().componentInstance;
   }
 
   beforeEach(() => {
@@ -151,30 +178,156 @@ describe('ChatPage', () => {
     expect(page.turns()[0].run?.run_id).toBe('run-1');
   });
 
-  it('attaches the composed answer to the fragment that closed the turn', () => {
+  it('attaches the durable delivery outcome to the fragment that closed the turn', () => {
     const page = ready();
     page.draft = 'Когда моя выплата';
     page.send();
 
     const rows = page.transcript();
-    // One turn is answered once, after the fragment that closed it.
-    expect(rows[0].answer).toBeNull();
-    expect(rows[1].answer?.text).toBe('Статус последней выплаты: отменена.');
-    expect(rows[1].answer?.runId).toBe('run-1');
+    // One outcome belongs after the fragment that closed the turn, not after each fragment.
+    expect(rows[0].delivery).toBeNull();
+    expect(rows[1].delivery?.outcome.status).toBe('missing');
+    expect(rows[1].delivery?.runId).toBe('run-1');
   });
 
-  it('shows no answer for a turn whose run composed none', () => {
+  it('never upgrades composed text into a delivered outcome', () => {
+    const unprovenOutbound = {
+      message_id: 'message-unproven',
+      sequence: 3,
+      direction: 'outbound' as const,
+      text: 'Этот текст уже записан, но receipt ещё не подтверждён.',
+      language: 'ru',
+      created_at: '2026-08-18T12:00:05Z',
+    };
     getConversation.mockReturnValueOnce(
       of({
         ...FOLDED,
-        runs: [{ ...FOLDED.runs[0], response_text: null }],
+        messages: [...FOLDED.messages, unprovenOutbound],
+        runs: [
+          {
+            ...FOLDED.runs[0],
+            response_text: 'Этот текст сам по себе ничего не доказывает.',
+            delivery: delivery('pending', { child_run_id: 'delivery-run-1' }),
+          },
+        ],
       } satisfies AdminConversationDetail),
     );
     const page = ready();
     page.draft = 'Привет';
     page.send();
 
-    expect(page.transcript().every((row) => row.answer === null)).toBe(true);
+    expect(page.transcript()[1].delivery?.outcome.status).toBe('pending');
+    expect(page.transcript()[1].delivery?.outcome.text).toBeNull();
+    expect(page.transcript().map((row) => row.messageId)).not.toContain(
+      unprovenOutbound.message_id,
+    );
+    expect(page.transcript().map((row) => row.text)).not.toContain(unprovenOutbound.text);
+  });
+
+  it('rejects raw outbound content that contradicts delivered proof', () => {
+    const tamperedReply = {
+      message_id: 'message-reply-1',
+      sequence: 3,
+      direction: 'outbound' as const,
+      text: 'Подменённый raw текст.',
+      language: 'ru',
+      created_at: '2026-08-18T12:00:06Z',
+    };
+    getConversation.mockReturnValueOnce(
+      of({
+        ...FOLDED,
+        messages: [...FOLDED.messages, tamperedReply],
+        runs: [
+          {
+            ...FOLDED.runs[0],
+            delivery: delivery('delivered', {
+              reason_code: 'reply_stored',
+              child_run_id: 'delivery-run-1',
+              receipt_id: 'delivery-receipt-1',
+              message_id: tamperedReply.message_id,
+              message_sequence: tamperedReply.sequence,
+              text: 'Доказанный receipt текст.',
+              language: tamperedReply.language,
+              delivered_at: tamperedReply.created_at,
+            }),
+          },
+        ],
+      } satisfies AdminConversationDetail),
+    );
+    const page = ready();
+    page.draft = 'Привет';
+    page.send();
+
+    const rows = page.transcript();
+    expect(rows.map((row) => row.text)).not.toContain(tamperedReply.text);
+    expect(rows[1].delivery?.showStoredText).toBe(true);
+    expect(rows[1].delivery?.outcome.text).toBe('Доказанный receipt текст.');
+  });
+
+  it('shows delivered only from the typed receipt-backed stored message outcome', () => {
+    const storedReply = {
+      message_id: 'message-reply-1',
+      sequence: 3,
+      direction: 'outbound' as const,
+      text: 'Заявка зарегистрирована.',
+      language: 'ru',
+      created_at: '2026-08-18T12:00:06Z',
+    };
+    getConversation.mockReturnValueOnce(
+      of({
+        ...FOLDED,
+        messages: [...FOLDED.messages, storedReply],
+        runs: [
+          {
+            ...FOLDED.runs[0],
+            delivery: delivery('delivered', {
+              reason_code: 'reply_stored',
+              child_run_id: 'delivery-run-1',
+              receipt_id: 'delivery-receipt-1',
+              message_id: storedReply.message_id,
+              message_sequence: storedReply.sequence,
+              text: storedReply.text,
+              language: storedReply.language,
+              delivered_at: storedReply.created_at,
+            }),
+          },
+        ],
+      } satisfies AdminConversationDetail),
+    );
+    const page = ready();
+    page.draft = 'Привет';
+    page.send();
+
+    const rows = page.transcript();
+    expect(rows[1].delivery?.outcome.status).toBe('delivered');
+    expect(rows[1].delivery?.outcome.receipt_id).toBe('delivery-receipt-1');
+    expect(rows[1].delivery?.showStoredText).toBe(false);
+    expect(rows[2].text).toBe('Заявка зарегистрирована.');
+  });
+
+  it('keeps a failed delivery content-free', () => {
+    getConversation.mockReturnValueOnce(
+      of({
+        ...FOLDED,
+        runs: [
+          {
+            ...FOLDED.runs[0],
+            delivery: delivery('failed', {
+              child_run_id: 'delivery-run-1',
+              receipt_id: 'delivery-receipt-1',
+            }),
+          },
+        ],
+      } satisfies AdminConversationDetail),
+    );
+    const page = ready();
+    page.draft = 'Привет';
+    page.send();
+
+    const outcome = page.transcript()[1].delivery?.outcome;
+    expect(outcome?.status).toBe('failed');
+    expect(outcome?.message_id).toBeNull();
+    expect(outcome?.text).toBeNull();
   });
 
   it('marks a message the assembler has not sealed yet', () => {
@@ -227,6 +380,25 @@ describe('ChatPage', () => {
     page.send();
 
     expect(page.waitingForLaunch()).toBe(true);
+  });
+
+  it('links a named run whose durable record was lost instead of calling it unlaunched', () => {
+    getConversation.mockReturnValueOnce(
+      of({ ...FOLDED, runs: [] } satisfies AdminConversationDetail),
+    );
+    const fixture = readyFixture();
+    const page = fixture.componentInstance;
+    page.draft = 'Привет';
+    page.send();
+    fixture.detectChanges();
+
+    expect(page.turns()[0].turn.run_id).toBe('run-1');
+    expect(page.turns()[0].run).toBeNull();
+    expect(page.waitingForLaunch()).toBe(false);
+    expect(fixture.nativeElement.textContent).toContain('run record is missing');
+    expect(
+      fixture.nativeElement.querySelector('a[href="/runs/run-1"]'),
+    ).not.toBeNull();
   });
 
   it('does not flag a turn that already has its run', () => {

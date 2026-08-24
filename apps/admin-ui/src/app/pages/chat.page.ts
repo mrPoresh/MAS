@@ -8,10 +8,12 @@ import { AdminApiService } from '../core/admin-api.service';
 import { apiErrorMessage } from '../core/api-error';
 import {
   AdminConversationDetail,
+  AdminReplyDeliverySummary,
   AdminRunSummary,
   AdminTurnSummary,
 } from '../core/api.models';
 import { AdminSessionService } from '../core/admin-session.service';
+import { messageIsDisplayable } from '../core/delivery-proof';
 
 const POLL_INTERVAL_MS = 1_500;
 
@@ -23,13 +25,14 @@ interface TranscriptRow {
   readonly createdAt: string;
   readonly turnNumber: number | null;
   readonly foldedWith: number;
-  /** Set on the last message of a turn whose run composed an answer. */
-  readonly answer: TurnAnswer | null;
+  /** Set on the last message of a turn whose run has a durable delivery outcome. */
+  readonly delivery: TurnDelivery | null;
 }
 
-interface TurnAnswer {
+interface TurnDelivery {
   readonly runId: string;
-  readonly text: string;
+  readonly outcome: AdminReplyDeliverySummary;
+  readonly showStoredText: boolean;
 }
 
 interface TurnRow {
@@ -197,22 +200,45 @@ interface TurnRow {
                     <span class="turn-tag pending">assembling…</span>
                   }
                 </div>
-                @if (row.answer; as answer) {
-                  <div class="composed">
-                    <p class="composed-label mono">
-                      composed by
-                      <a [routerLink]="['/runs', answer.runId]">{{ answer.runId }}</a>
-                      — not delivered
+                @if (row.delivery; as delivery) {
+                  <div [class]="'delivery ' + delivery.outcome.status">
+                    <p class="delivery-label mono">
+                      <a [routerLink]="['/runs', delivery.runId]">{{ delivery.runId }}</a>
+                      @switch (delivery.outcome.status) {
+                        @case ('delivered') {
+                          — delivered as message #{{ delivery.outcome.message_sequence }}
+                          · receipt {{ delivery.outcome.receipt_id }}
+                        }
+                        @case ('pending') {
+                          — delivery pending; no stored reply is claimed yet
+                        }
+                        @case ('failed') {
+                          — delivery failed; no reply was delivered
+                        }
+                        @default {
+                          — receipt-backed delivery proof is missing
+                        }
+                      }
                     </p>
-                    <p class="bubble-text">{{ answer.text }}</p>
+                    @if (delivery.outcome.child_run_id; as childRunId) {
+                      <p class="delivery-detail mono">
+                        child <a [routerLink]="['/runs', childRunId]">{{ childRunId }}</a>
+                        · {{ delivery.outcome.reason_code }}
+                      </p>
+                    } @else {
+                      <p class="delivery-detail mono">{{ delivery.outcome.reason_code }}</p>
+                    }
+                    @if (delivery.showStoredText && delivery.outcome.text; as storedText) {
+                      <p class="bubble-text">{{ storedText }}</p>
+                    }
                   </div>
                 }
               </li>
             }
           </ol>
           <p class="hint">
-            An answer shown here is what the run composed. Nothing proposes store_reply yet,
-            so it was never written back to the conversation as a message.
+            “Delivered” appears only when a completed StoreReply receipt matches the exact
+            stored outbound message. Composed text alone is never treated as delivery proof.
           </p>
         }
         @if (loadError()) {
@@ -248,10 +274,19 @@ interface TurnRow {
                       </a>
                     } @else if (row.turn.dead_lettered) {
                       Retired after its launch budget ran out; it produced no run and no reply.
+                    } @else if (row.turn.run_id; as lostRunId) {
+                      Launched, but its run record is missing:
+                      <a [routerLink]="['/runs', lostRunId]" class="mono">{{ lostRunId }}</a>.
                     } @else {
                       Waiting for the launch worker.
                     }
                   </dd>
+                  @if (row.run; as run) {
+                    <dt>Delivery</dt>
+                    <dd [class]="'delivery-state ' + run.delivery.status">
+                      {{ run.delivery.status }} · {{ run.delivery.reason_code }}
+                    </dd>
+                  }
                 </dl>
               </li>
             }
@@ -286,8 +321,17 @@ interface TurnRow {
     .turn-tag { padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; background: white; }
     .turn-tag.folded { border-color: #7ba17f; color: #3f6b45; }
     .turn-tag.pending { border-style: dashed; }
-    .composed { margin-top: 11px; padding: 11px 12px; border-left: 3px solid #7ba17f; border-radius: 0 9px 9px 0; background: #f2f7f2; }
-    .composed-label { margin: 0 0 7px; color: var(--muted); font-size: 9px; text-transform: uppercase; letter-spacing: .06em; }
+    .delivery { margin-top: 11px; padding: 11px 12px; border-left: 3px solid var(--line); border-radius: 0 9px 9px 0; background: #f7f6f2; }
+    .delivery.delivered { border-color: #4f8558; background: #f2f7f2; }
+    .delivery.pending { border-color: #b28a3d; background: #fbf7ed; }
+    .delivery.failed { border-color: #a45252; background: #fbf1f1; }
+    .delivery-label { margin: 0; color: var(--muted); font-size: 9px; text-transform: uppercase; letter-spacing: .06em; }
+    .delivery-detail { margin: 7px 0 0; color: var(--muted); font-size: 9px; overflow-wrap: anywhere; }
+    .delivery .bubble-text { margin-top: 9px; }
+    .delivery-state { font-weight: 600; }
+    .delivery-state.delivered { color: #3f6b45; }
+    .delivery-state.pending { color: #806021; }
+    .delivery-state.failed, .delivery-state.missing { color: #8b4444; }
     .turn-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
     .turn-list li { padding: 13px; border: 1px solid var(--line); border-radius: 9px; }
     .turn-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
@@ -320,12 +364,24 @@ export class ChatPage {
     if (!loaded) {
       return [];
     }
+    const visibleMessages = loaded.messages.filter((message) =>
+      messageIsDisplayable(message, loaded.runs),
+    );
     const foldedInto = new Map<string, { number: number; size: number; last: boolean }>();
-    const answerOfTurn = new Map<string, TurnAnswer>();
+    const deliveryOfTurn = new Map<string, TurnDelivery>();
+    const visibleMessageIds = new Set(visibleMessages.map((message) => message.message_id));
+    const runsById = new Map(loaded.runs.map((run) => [run.run_id, run]));
     loaded.turns.forEach((turn, index) => {
-      const run = loaded.runs.find((item) => item.turn_id === turn.turn_id);
-      if (run?.response_text) {
-        answerOfTurn.set(turn.turn_id, { runId: run.run_id, text: run.response_text });
+      const run = turn.run_id === null ? undefined : runsById.get(turn.run_id);
+      if (run?.turn_id === turn.turn_id) {
+        deliveryOfTurn.set(turn.turn_id, {
+          runId: run.run_id,
+          outcome: run.delivery,
+          showStoredText:
+            run.delivery.status === 'delivered' &&
+            run.delivery.message_id !== null &&
+            !visibleMessageIds.has(run.delivery.message_id),
+        });
       }
       turn.message_ids.forEach((messageId, position) => {
         foldedInto.set(messageId, {
@@ -343,7 +399,7 @@ export class ChatPage {
         turnOfMessage.set(messageId, turn.turn_id);
       }
     }
-    return loaded.messages.map((message) => {
+    return visibleMessages.map((message) => {
       const fold = foldedInto.get(message.message_id);
       const turnId = turnOfMessage.get(message.message_id);
       return {
@@ -354,15 +410,18 @@ export class ChatPage {
         createdAt: message.created_at,
         turnNumber: fold?.number ?? null,
         foldedWith: fold?.size ?? 0,
-        answer:
-          fold?.last && turnId ? (answerOfTurn.get(turnId) ?? null) : null,
+        delivery:
+          fold?.last && turnId ? (deliveryOfTurn.get(turnId) ?? null) : null,
       };
     });
   });
 
-  /** True while a sealed turn has neither a run nor a retirement. */
+  /** True only before launch; a named run with no record is a lost trace. */
   readonly waitingForLaunch = computed(() =>
-    this.turns().some((row) => row.run === null && !row.turn.dead_lettered),
+    this.turns().some(
+      (row) =>
+        row.turn.run_id === null && row.run === null && !row.turn.dead_lettered,
+    ),
   );
 
   readonly turns = computed<readonly TurnRow[]>(() => {
@@ -370,10 +429,14 @@ export class ChatPage {
     if (!loaded) {
       return [];
     }
+    const runsById = new Map(loaded.runs.map((run) => [run.run_id, run]));
     return loaded.turns.map((turn, index) => ({
       turn,
       number: index + 1,
-      run: loaded.runs.find((run) => run.turn_id === turn.turn_id) ?? null,
+      run:
+        turn.run_id !== null && runsById.get(turn.run_id)?.turn_id === turn.turn_id
+          ? (runsById.get(turn.run_id) ?? null)
+          : null,
     }));
   });
 

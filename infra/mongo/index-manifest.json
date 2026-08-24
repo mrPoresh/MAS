@@ -261,6 +261,77 @@
       "options": { "name": "uq_receipts_tenant_idempotency", "unique": true }
     }
   ],
+  "scenario_versions": [
+    {
+      "key": { "tenant_id": 1, "lane": 1, "scenario_key": 1 },
+      "options": { "name": "uq_scenario_versions_tenant_key", "unique": true }
+    },
+    {
+      "key": {
+        "tenant_id": 1,
+        "lane": 1,
+        "scenario_ref.definition_id": 1,
+        "scenario_ref.version": 1,
+        "scenario_ref.fingerprint": 1
+      },
+      "options": { "name": "uq_scenario_versions_tenant_ref", "unique": true }
+    },
+    {
+      "key": {
+        "tenant_id": 1,
+        "lane": 1,
+        "provenance": 1,
+        "lifecycle_status": 1,
+        "publication_status": 1,
+        "updated_at": -1
+      },
+      "options": { "name": "ix_scenario_versions_tenant_state_updated" }
+    }
+  ],
+  "scenario_assignments": [
+    {
+      "key": { "tenant_id": 1, "assignment_key": 1 },
+      "options": { "name": "uq_scenario_assignments_tenant_key", "unique": true }
+    }
+  ],
+  "scenario_lifecycle_receipts": [
+    {
+      "key": { "tenant_id": 1, "lane": 1, "idempotency_key": 1 },
+      "options": { "name": "uq_scenario_lifecycle_tenant_idempotency", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "lane": 1, "command_id": 1 },
+      "options": { "name": "uq_scenario_lifecycle_tenant_command", "unique": true }
+    },
+    {
+      "key": {
+        "tenant_id": 1,
+        "lane": 1,
+        "scenario_key": 1,
+        "completed_at": -1
+      },
+      "options": { "name": "ix_scenario_lifecycle_tenant_scenario_completed" }
+    }
+  ],
+  "admin_config_mutation_receipts": [
+    {
+      "key": { "tenant_id": 1, "resource_kind": 1, "idempotency_key": 1 },
+      "options": { "name": "uq_admin_config_tenant_resource_idempotency", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "command_id": 1 },
+      "options": { "name": "uq_admin_config_tenant_command", "unique": true }
+    },
+    {
+      "key": {
+        "tenant_id": 1,
+        "resource_kind": 1,
+        "target_resource_id": 1,
+        "completed_at": -1
+      },
+      "options": { "name": "ix_admin_config_tenant_resource_target_completed" }
+    }
+  ],
   "idempotency_records": [
     {
       "key": { "tenant_id": 1, "idempotency_key": 1 },

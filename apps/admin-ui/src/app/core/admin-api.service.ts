@@ -3,13 +3,23 @@ import { inject, Injectable } from '@angular/core';
 import { Observable } from 'rxjs';
 
 import {
+  AdminBonus,
+  AdminBonusMutationResponse,
+  AdminBonusPage,
   AdminConversationDetail,
   AdminConversationPage,
   AdminPromotion,
+  AdminPromotionMutationResponse,
   AdminPromotionPage,
   AdminRunInspection,
+  AdminScenarioAssignmentResponse,
+  AdminScenarioLifecycleRequest,
+  AdminScenarioLifecycleResponse,
+  AdminScenarioVersionPage,
   AdminUser,
+  AdminUserMutationResponse,
   AdminUserPage,
+  CreateAdminBonusRequest,
   CreateAdminPromotionRequest,
   CreateAdminUserRequest,
   CreateSimulatorRunRequest,
@@ -20,8 +30,11 @@ import {
   ScenarioCompilationResponse,
   ScenarioCompilerCatalog,
   ScenarioDraft,
+  ScenarioLifecycleOperation,
+  SetAdminBonusActiveRequest,
   SetAdminPromotionEnabledRequest,
   SimulatorRunResponse,
+  VersionedReference,
 } from './api.models';
 import { RUNTIME_CONFIG } from './runtime-config';
 
@@ -48,8 +61,15 @@ export class AdminApiService {
     });
   }
 
-  createUser(payload: CreateAdminUserRequest): Observable<AdminUser> {
-    return this.http.post<AdminUser>(`${this.baseUrl}/v1/admin/users`, payload);
+  createUser(
+    payload: CreateAdminUserRequest,
+    idempotencyKey: string,
+  ): Observable<AdminUserMutationResponse> {
+    return this.http.post<AdminUserMutationResponse>(
+      `${this.baseUrl}/v1/admin/users`,
+      payload,
+      { headers: new HttpHeaders({ 'Idempotency-Key': idempotencyKey }) },
+    );
   }
 
   listPromotions(
@@ -65,21 +85,69 @@ export class AdminApiService {
     });
   }
 
-  createPromotion(payload: CreateAdminPromotionRequest): Observable<AdminPromotion> {
-    return this.http.post<AdminPromotion>(
+  createPromotion(
+    payload: CreateAdminPromotionRequest,
+    idempotencyKey: string,
+  ): Observable<AdminPromotionMutationResponse> {
+    return this.http.post<AdminPromotionMutationResponse>(
       `${this.baseUrl}/v1/admin/promotions`,
       payload,
+      { headers: new HttpHeaders({ 'Idempotency-Key': idempotencyKey }) },
     );
   }
 
   setPromotionEnabled(
     promotionId: string,
     enabled: boolean,
-  ): Observable<AdminPromotion> {
-    const payload: SetAdminPromotionEnabledRequest = { enabled };
-    return this.http.post<AdminPromotion>(
+    expectedRevision: number,
+    idempotencyKey: string,
+  ): Observable<AdminPromotionMutationResponse> {
+    const payload: SetAdminPromotionEnabledRequest = {
+      enabled,
+      expected_revision: expectedRevision,
+    };
+    return this.http.post<AdminPromotionMutationResponse>(
       `${this.baseUrl}/v1/admin/promotions/${encodeURIComponent(promotionId)}/enabled`,
       payload,
+      { headers: new HttpHeaders({ 'Idempotency-Key': idempotencyKey }) },
+    );
+  }
+
+  listBonuses(afterBonusId: string | null, limit = 25): Observable<AdminBonusPage> {
+    let params = new HttpParams().set('limit', limit);
+    if (afterBonusId) {
+      params = params.set('after_bonus_id', afterBonusId);
+    }
+    return this.http.get<AdminBonusPage>(`${this.baseUrl}/v1/admin/bonuses`, {
+      params,
+    });
+  }
+
+  createBonus(
+    payload: CreateAdminBonusRequest,
+    idempotencyKey: string,
+  ): Observable<AdminBonusMutationResponse> {
+    return this.http.post<AdminBonusMutationResponse>(
+      `${this.baseUrl}/v1/admin/bonuses`,
+      payload,
+      { headers: new HttpHeaders({ 'Idempotency-Key': idempotencyKey }) },
+    );
+  }
+
+  setBonusActive(
+    bonusId: string,
+    active: boolean,
+    expectedRevision: number,
+    idempotencyKey: string,
+  ): Observable<AdminBonusMutationResponse> {
+    const payload: SetAdminBonusActiveRequest = {
+      active,
+      expected_revision: expectedRevision,
+    };
+    return this.http.post<AdminBonusMutationResponse>(
+      `${this.baseUrl}/v1/admin/bonuses/${encodeURIComponent(bonusId)}/active`,
+      payload,
+      { headers: new HttpHeaders({ 'Idempotency-Key': idempotencyKey }) },
     );
   }
 
@@ -153,6 +221,52 @@ export class AdminApiService {
     return this.http.post<ScenarioCompilationResponse>(
       `${this.baseUrl}/v1/admin/scenario-editor/compile`,
       payload,
+    );
+  }
+
+  listScenarioVersions(
+    after: VersionedReference | null,
+    limit = 25,
+  ): Observable<AdminScenarioVersionPage> {
+    let params = new HttpParams().set('limit', limit);
+    if (after) {
+      params = params
+        .set('after_definition_id', after.definition_id)
+        .set('after_version', after.version)
+        .set('after_fingerprint', after.fingerprint);
+    }
+    return this.http.get<AdminScenarioVersionPage>(
+      `${this.baseUrl}/v1/admin/scenario-editor/versions`,
+      { params },
+    );
+  }
+
+  getActiveScenarioAssignment(): Observable<AdminScenarioAssignmentResponse> {
+    return this.http.get<AdminScenarioAssignmentResponse>(
+      `${this.baseUrl}/v1/admin/scenario-editor/active`,
+    );
+  }
+
+  createScenarioDraft(
+    payload: ScenarioDraft,
+    idempotencyKey: string,
+  ): Observable<AdminScenarioLifecycleResponse> {
+    return this.http.post<AdminScenarioLifecycleResponse>(
+      `${this.baseUrl}/v1/admin/scenario-editor/drafts`,
+      payload,
+      { headers: new HttpHeaders({ 'Idempotency-Key': idempotencyKey }) },
+    );
+  }
+
+  transitionScenario(
+    operation: Exclude<ScenarioLifecycleOperation, 'create_draft'>,
+    payload: AdminScenarioLifecycleRequest,
+    idempotencyKey: string,
+  ): Observable<AdminScenarioLifecycleResponse> {
+    return this.http.post<AdminScenarioLifecycleResponse>(
+      `${this.baseUrl}/v1/admin/scenario-editor/${operation}`,
+      payload,
+      { headers: new HttpHeaders({ 'Idempotency-Key': idempotencyKey }) },
     );
   }
 }

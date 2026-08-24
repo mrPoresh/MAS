@@ -29,7 +29,11 @@ from intent_platform.storage.business_models import (
     ConversationRecord,
     MessageDirection,
 )
-from intent_platform.storage.errors import MongoDriverUnavailable, RepositoryContractError
+from intent_platform.storage.errors import (
+    IdentityRepositoryError,
+    MongoDriverUnavailable,
+    RepositoryContractError,
+)
 from intent_platform.storage.ingress_codec import (
     assembly_event_from_document,
     binding_from_document,
@@ -261,6 +265,10 @@ class MongoIngressRepository:
                         raise last_conflict from exc
                     self._sleep_before_retry(request, attempt=attempt)
                     continue
+                if _is_provider_failure(exc):
+                    raise IdentityRepositoryError(
+                        "ingress persistence storage is unavailable"
+                    ) from exc
                 raise
 
         if last_conflict is not None:
@@ -278,12 +286,19 @@ class MongoIngressRepository:
             source_event_id,
             field_name="source_event_id",
         )
-        document = self._database["ingress_receipts"].find_one(
-            tenant_filter(
-                self._tenant_id,
-                {"source": safe_source, "source_event_id": safe_event_id},
+        try:
+            document = self._database["ingress_receipts"].find_one(
+                tenant_filter(
+                    self._tenant_id,
+                    {"source": safe_source, "source_event_id": safe_event_id},
+                )
             )
-        )
+        except Exception as exc:
+            if _is_provider_failure(exc):
+                raise IdentityRepositoryError(
+                    "ingress receipt storage is unavailable"
+                ) from exc
+            raise
         if document is None:
             return None
         return self._decode_receipt(document)
@@ -1414,3 +1429,13 @@ def _is_transaction_unsupported(exc: Exception) -> bool:
         return True
     message = str(exc).lower()
     return "transaction numbers are only allowed" in message
+
+
+def _is_provider_failure(exc: Exception) -> bool:
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return True
+    try:
+        from pymongo.errors import PyMongoError
+    except (ImportError, ModuleNotFoundError):
+        return False
+    return isinstance(exc, PyMongoError)

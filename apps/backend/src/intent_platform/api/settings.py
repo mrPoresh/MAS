@@ -55,6 +55,11 @@ class AppSettings(BaseSettings):
     openai_timeout_seconds: Annotated[float, Field(ge=0.1, le=120.0)] = 30.0
     openai_max_output_tokens: Annotated[int, Field(ge=128, le=8_192)] = 2_048
     local_ingress_token: SecretStr | None = Field(default=None, repr=False)
+    # Admin authority is derived from a matched server-owned credential. The
+    # optional tester token may be omitted, in which case local ingress is a
+    # backwards-compatible TESTER credential only. OWNER never falls back.
+    local_admin_tester_token: SecretStr | None = Field(default=None, repr=False)
+    local_admin_owner_token: SecretStr | None = Field(default=None, repr=False)
     ingress_source: Annotated[
         str,
         StringConstraints(pattern=r"^[a-z][a-z0-9_.-]{1,63}$"),
@@ -84,7 +89,13 @@ class AppSettings(BaseSettings):
             raise ValueError("MAS_TENANTS must be a non-empty CSV allowlist")
         return tuple(part.strip() for part in parts)
 
-    @field_validator("openai_api_key", "local_ingress_token", mode="before")
+    @field_validator(
+        "openai_api_key",
+        "local_ingress_token",
+        "local_admin_tester_token",
+        "local_admin_owner_token",
+        mode="before",
+    )
     @classmethod
     def empty_secret_is_unset(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
@@ -112,24 +123,40 @@ class AppSettings(BaseSettings):
         return tenant_id in self.tenants
 
     @model_validator(mode="after")
-    def require_safe_local_ingress_token(self) -> AppSettings:
-        if self.env == RuntimeEnvironment.TEST:
-            return self
-        token = (
-            self.local_ingress_token.get_secret_value().strip()
-            if self.local_ingress_token is not None
-            else ""
-        )
-        normalized = token.casefold().replace("_", "-")
-        placeholder = normalized in {
-            "changeme",
-            "change-me",
-            "replace-me",
-            "placeholder",
-        } or normalized.startswith(("replace-with-", "your-token"))
-        if len(token) < 32 or placeholder:
-            raise ValueError(
-                "MAS_LOCAL_INGRESS_TOKEN must be a non-placeholder value "
-                "of at least 32 characters outside tests"
-            )
+    def require_safe_local_credentials(self) -> AppSettings:
+        credentials = {
+            "MAS_LOCAL_INGRESS_TOKEN": self.local_ingress_token,
+            "MAS_LOCAL_ADMIN_TESTER_TOKEN": self.local_admin_tester_token,
+            "MAS_LOCAL_ADMIN_OWNER_TOKEN": self.local_admin_owner_token,
+        }
+        if self.env != RuntimeEnvironment.TEST:
+            for name, secret in credentials.items():
+                if name != "MAS_LOCAL_INGRESS_TOKEN" and secret is None:
+                    continue
+                token = secret.get_secret_value().strip() if secret is not None else ""
+                normalized = token.casefold().replace("_", "-")
+                placeholder = normalized in {
+                    "changeme",
+                    "change-me",
+                    "replace-me",
+                    "placeholder",
+                } or normalized.startswith(("replace-with-", "your-token"))
+                if len(token) < 32 or placeholder:
+                    raise ValueError(
+                        f"{name} must be a non-placeholder value of at least "
+                        "32 characters outside tests"
+                    )
+
+        configured = {
+            name: secret.get_secret_value()
+            for name, secret in credentials.items()
+            if secret is not None
+        }
+        names = tuple(configured)
+        for index, first_name in enumerate(names):
+            for second_name in names[index + 1 :]:
+                if configured[first_name] == configured[second_name]:
+                    raise ValueError(
+                        f"{first_name} and {second_name} must be distinct credentials"
+                    )
         return self

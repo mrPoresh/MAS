@@ -1,4 +1,4 @@
-import { Component, effect, inject, signal } from '@angular/core';
+import { Component, computed, effect, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 
 import { AdminApiService } from '../core/admin-api.service';
@@ -15,6 +15,18 @@ interface PromotionForm {
   enabled: boolean;
   activeFrom: string;
   activeUntil: string;
+}
+
+interface CreateAttempt {
+  readonly semantic: string;
+  readonly idempotencyKey: string;
+}
+
+interface ToggleAttempt {
+  readonly promotionId: string;
+  readonly enabled: boolean;
+  readonly expectedRevision: number;
+  readonly idempotencyKey: string;
 }
 
 const EMPTY_FORM = (): PromotionForm => ({
@@ -54,6 +66,10 @@ const LANGUAGE = /^[a-z]{2}(?:-[A-Z]{2})?$/;
     @if (!session.configured()) {
       <p class="notice" role="status">
         Configure a tenant and bearer token on the Environment page before using admin routes.
+      </p>
+    } @else if (!canMutate()) {
+      <p class="notice" role="status">
+        Promotion mutations require the server-authenticated Owner credential. Tester access is read-only.
       </p>
     }
 
@@ -149,7 +165,7 @@ const LANGUAGE = /^[a-z]{2}(?:-[A-Z]{2})?$/;
             <button
               class="btn primary"
               type="submit"
-              [disabled]="saving() || !session.configured()"
+              [disabled]="saving() || !canMutate()"
             >
               {{ saving() ? 'Creating…' : 'Create promotion' }}
             </button>
@@ -221,7 +237,7 @@ const LANGUAGE = /^[a-z]{2}(?:-[A-Z]{2})?$/;
                         class="btn ghost toggle"
                         type="button"
                         (click)="toggleEnabled(promotion)"
-                        [disabled]="togglingId() === promotion.promotion_id"
+                        [disabled]="togglingId() === promotion.promotion_id || !canMutate()"
                       >
                         {{ promotion.enabled ? 'Disable' : 'Enable' }}
                       </button>
@@ -261,6 +277,9 @@ const LANGUAGE = /^[a-z]{2}(?:-[A-Z]{2})?$/;
 export class CatalogsPage {
   private readonly api = inject(AdminApiService);
   readonly session = inject(AdminSessionService);
+  readonly canMutate = computed(
+    () => this.session.configured() && this.session.adminRole() === 'owner',
+  );
   readonly promotions = signal<readonly AdminPromotion[]>([]);
   readonly nextAfterPromotionId = signal<string | null>(null);
   readonly loading = signal(false);
@@ -271,19 +290,46 @@ export class CatalogsPage {
   readonly createdMessage = signal('');
   form = EMPTY_FORM();
   private loadedTenant = '';
+  private loadedRole = '';
   private listGeneration = 0;
   private saveGeneration = 0;
+  private toggleGeneration = 0;
+  private createAttempt: CreateAttempt | null = null;
+  private toggleAttempt: ToggleAttempt | null = null;
 
   private readonly tenantReload = effect(() => {
     const tenantId = this.session.tenantId();
+    const role = this.session.adminRole();
     if (!tenantId) {
       this.listGeneration += 1;
+      this.saveGeneration += 1;
+      this.toggleGeneration += 1;
       this.loadedTenant = '';
+      this.loadedRole = role;
+      this.createAttempt = null;
+      this.toggleAttempt = null;
       this.promotions.set([]);
       this.nextAfterPromotionId.set(null);
       this.loading.set(false);
+      this.saving.set(false);
+      this.togglingId.set(null);
     } else if (tenantId !== this.loadedTenant) {
+      this.saveGeneration += 1;
+      this.toggleGeneration += 1;
+      this.saving.set(false);
+      this.togglingId.set(null);
+      this.loadedRole = role;
+      this.createAttempt = null;
+      this.toggleAttempt = null;
       this.loadFirstPage();
+    } else if (role !== this.loadedRole) {
+      this.loadedRole = role;
+      this.saveGeneration += 1;
+      this.toggleGeneration += 1;
+      this.saving.set(false);
+      this.togglingId.set(null);
+      this.createAttempt = null;
+      this.toggleAttempt = null;
     }
   });
 
@@ -307,7 +353,7 @@ export class CatalogsPage {
   createPromotion(): void {
     this.formError.set('');
     this.createdMessage.set('');
-    if (!this.requireSession()) {
+    if (!this.requireMutationAuthority('form')) {
       return;
     }
     const payload = this.validatedPayload();
@@ -315,21 +361,62 @@ export class CatalogsPage {
       return;
     }
     const expectedTenant = this.session.tenantId();
+    const semantic = JSON.stringify(payload);
+    if (this.createAttempt?.semantic !== semantic) {
+      this.createAttempt = {
+        semantic,
+        idempotencyKey: mutationKey('promotion-create'),
+      };
+    }
+    const attempt = this.createAttempt;
     const generation = ++this.saveGeneration;
     this.saving.set(true);
-    this.api.createPromotion(payload).subscribe({
-      next: (promotion) => {
+    this.api.createPromotion(payload, attempt.idempotencyKey).subscribe({
+      next: (response) => {
         if (generation !== this.saveGeneration) {
           return;
         }
         this.saving.set(false);
+        const promotion = response.promotion;
         if (
           this.session.tenantId() !== expectedTenant ||
-          promotion.tenant_id !== expectedTenant
+          this.session.adminRole() !== 'owner' ||
+          response.receipt.tenant_id !== expectedTenant ||
+          response.receipt.target.tenant_id !== expectedTenant ||
+          response.receipt.target.resource_kind !== 'promotion' ||
+          response.receipt.target.resource_id !== payload.promotion_id ||
+          response.receipt.operation !== 'create' ||
+          response.receipt.idempotency_key !== attempt.idempotencyKey
         ) {
-          this.formError.set('The tenant changed while the promotion was being created.');
+          this.createAttempt = null;
+          this.formError.set('The API returned a receipt outside this authenticated mutation.');
           return;
         }
+        if (response.receipt.status !== 'completed') {
+          this.createAttempt = null;
+          this.formError.set(`Promotion was not created: ${response.receipt.result_code}.`);
+          this.loadFirstPage();
+          return;
+        }
+        if (
+          !promotion ||
+          promotion.tenant_id !== expectedTenant ||
+          promotion.promotion_id !== payload.promotion_id ||
+          !sameValues(promotion.eligible_countries, payload.eligible_countries) ||
+          !samePresentations(promotion.presentations, payload.presentations) ||
+          promotion.enabled !== payload.enabled ||
+          !sameInstant(promotion.active_from, payload.active_from) ||
+          !sameInstant(promotion.active_until, payload.active_until) ||
+          promotion.revision !== 1 ||
+          response.receipt.before_revision !== 0 ||
+          response.receipt.after_revision !== 1 ||
+          !response.receipt.result_fingerprint
+        ) {
+          this.createAttempt = null;
+          this.formError.set('The API returned a promotion that contradicts the create request.');
+          return;
+        }
+        this.createAttempt = null;
         this.createdMessage.set(`Created ${promotion.promotion_id}.`);
         this.form = EMPTY_FORM();
         this.loadFirstPage();
@@ -349,22 +436,82 @@ export class CatalogsPage {
   }
 
   toggleEnabled(promotion: AdminPromotion): void {
-    if (!this.requireSession() || this.togglingId()) {
+    if (!this.requireMutationAuthority('list') || this.togglingId()) {
       return;
     }
     const expectedTenant = this.session.tenantId();
     this.listError.set('');
+    const desiredState = !promotion.enabled;
+    if (
+      !this.toggleAttempt ||
+      this.toggleAttempt.promotionId !== promotion.promotion_id ||
+      this.toggleAttempt.enabled !== desiredState ||
+      this.toggleAttempt.expectedRevision !== promotion.revision
+    ) {
+      this.toggleAttempt = {
+        promotionId: promotion.promotion_id,
+        enabled: desiredState,
+        expectedRevision: promotion.revision,
+        idempotencyKey: mutationKey('promotion-enabled'),
+      };
+    }
+    const attempt = this.toggleAttempt;
+    const generation = ++this.toggleGeneration;
     this.togglingId.set(promotion.promotion_id);
-    this.api.setPromotionEnabled(promotion.promotion_id, !promotion.enabled).subscribe({
-      next: (updated) => {
-        this.togglingId.set(null);
-        if (
-          this.session.tenantId() !== expectedTenant ||
-          updated.tenant_id !== expectedTenant
-        ) {
-          this.listError.set('The API returned a promotion for another tenant.');
+    this.api
+      .setPromotionEnabled(
+        promotion.promotion_id,
+        attempt.enabled,
+        attempt.expectedRevision,
+        attempt.idempotencyKey,
+      )
+      .subscribe({
+      next: (response) => {
+        if (generation !== this.toggleGeneration) {
           return;
         }
+        this.togglingId.set(null);
+        const updated = response.promotion;
+        if (
+          this.session.tenantId() !== expectedTenant ||
+          this.session.adminRole() !== 'owner' ||
+          response.receipt.tenant_id !== expectedTenant ||
+          response.receipt.target.tenant_id !== expectedTenant ||
+          response.receipt.target.resource_kind !== 'promotion' ||
+          response.receipt.target.resource_id !== promotion.promotion_id ||
+          response.receipt.operation !== 'set_enabled' ||
+          response.receipt.idempotency_key !== attempt.idempotencyKey
+        ) {
+          this.toggleAttempt = null;
+          this.listError.set('The API returned a receipt outside this authenticated mutation.');
+          return;
+        }
+        if (response.receipt.status !== 'completed') {
+          this.toggleAttempt = null;
+          const message = `Promotion state was not changed: ${response.receipt.result_code}.`;
+          this.loadFirstPage();
+          this.listError.set(message);
+          return;
+        }
+        if (
+          !updated ||
+          updated.tenant_id !== expectedTenant ||
+          updated.promotion_id !== promotion.promotion_id ||
+          !sameValues(updated.eligible_countries, promotion.eligible_countries) ||
+          !samePresentations(updated.presentations, promotion.presentations) ||
+          !sameInstant(updated.active_from, promotion.active_from) ||
+          !sameInstant(updated.active_until, promotion.active_until) ||
+          updated.enabled !== attempt.enabled ||
+          updated.revision !== attempt.expectedRevision + 1 ||
+          response.receipt.before_revision !== attempt.expectedRevision ||
+          response.receipt.after_revision !== attempt.expectedRevision + 1 ||
+          !response.receipt.result_fingerprint
+        ) {
+          this.toggleAttempt = null;
+          this.listError.set('The API returned a promotion outside this tenant request.');
+          return;
+        }
+        this.toggleAttempt = null;
         this.promotions.set(
           this.promotions().map((item) =>
             item.promotion_id === updated.promotion_id ? updated : item,
@@ -372,7 +519,14 @@ export class CatalogsPage {
         );
       },
       error: (error: unknown) => {
+        if (generation !== this.toggleGeneration) {
+          return;
+        }
         this.togglingId.set(null);
+        if (this.session.tenantId() !== expectedTenant) {
+          this.listError.set('The tenant changed while the promotion was being updated.');
+          return;
+        }
         this.listError.set(apiErrorMessage(error, 'Unable to change the promotion'));
       },
     });
@@ -386,6 +540,7 @@ export class CatalogsPage {
     this.form = EMPTY_FORM();
     this.formError.set('');
     this.createdMessage.set('');
+    this.createAttempt = null;
   }
 
   private loadPage(afterPromotionId: string | null, append: boolean): void {
@@ -401,7 +556,8 @@ export class CatalogsPage {
         this.loading.set(false);
         if (
           this.session.tenantId() !== expectedTenant ||
-          page.tenant_id !== expectedTenant
+          page.tenant_id !== expectedTenant ||
+          page.items.some((item) => item.tenant_id !== expectedTenant)
         ) {
           this.listError.set('The API returned a page for another tenant.');
           return;
@@ -484,6 +640,52 @@ export class CatalogsPage {
     this.listError.set('Configure the tenant and bearer token first.');
     return false;
   }
+
+  private requireMutationAuthority(target: 'form' | 'list'): boolean {
+    if (!this.requireSession()) {
+      return false;
+    }
+    if (this.session.adminRole() === 'owner') {
+      return true;
+    }
+    const message = 'Owner authority is required for promotion mutations.';
+    if (target === 'form') {
+      this.formError.set(message);
+    } else {
+      this.listError.set(message);
+    }
+    return false;
+  }
+}
+
+function sameValues(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function samePresentations(
+  left: AdminPromotion['presentations'],
+  right: AdminPromotion['presentations'],
+): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function sameInstant(left: string | null, right: string | null): boolean {
+  if (left === null || right === null) {
+    return left === right;
+  }
+  const leftTime = Date.parse(left);
+  const rightTime = Date.parse(right);
+  return Number.isFinite(leftTime) && leftTime === rightTime;
+}
+
+let mutationSequence = 0;
+
+function mutationKey(prefix: string): string {
+  mutationSequence += 1;
+  const random = globalThis.crypto?.randomUUID?.();
+  return random
+    ? `${prefix}-${random}`
+    : `${prefix}-${Date.now().toString(36)}-${mutationSequence.toString(36)}`;
 }
 
 function toUtcInstant(localValue: string): string | null {

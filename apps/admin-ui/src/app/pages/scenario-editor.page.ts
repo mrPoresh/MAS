@@ -4,6 +4,9 @@ import { FormsModule } from '@angular/forms';
 import { AdminApiService } from '../core/admin-api.service';
 import { apiErrorMessage } from '../core/api-error';
 import {
+  AdminScenarioLifecycleReceipt,
+  AdminScenarioLifecycleResponse,
+  CompiledScenarioDefinition,
   ScenarioCatalogBaseProfile,
   ScenarioCatalogTool,
   ScenarioCompilationResponse,
@@ -258,8 +261,8 @@ interface EditableReadBinding {
 
           <div class="compile-bar">
             <div>
-              <strong>Compile only</strong>
-              <small>Successful output is always inactive and draft.</small>
+              <strong>Compile and save</strong>
+              <small>Successful output is inactive/draft and can be saved durably.</small>
             </div>
             <div class="actions">
               <button class="btn ghost" type="button" (click)="resetDraft()">Reset draft</button>
@@ -338,6 +341,32 @@ interface EditableReadBinding {
                     }
                   </ol>
                 </div>
+                <div class="draft-save">
+                  <div>
+                    <strong>Persist immutable draft</strong>
+                    <small>
+                      The server recompiles the structured authoring draft before storing it.
+                      No tenant, role, or lifecycle authority is sent in the body.
+                    </small>
+                  </div>
+                  <button
+                    class="btn primary"
+                    type="button"
+                    (click)="saveDraft()"
+                    [disabled]="savingDraft() || draftSaveReceipt() !== null || !canSaveDraft()"
+                  >
+                    {{ savingDraft() ? 'Saving…' : draftSaveReceipt() ? 'Draft saved' : 'Save durable draft' }}
+                  </button>
+                </div>
+                @if (draftSaveError()) {
+                  <p class="error" role="alert">{{ draftSaveError() }}</p>
+                }
+                @if (draftSaveReceipt(); as receipt) {
+                  <p class="success" role="status">
+                    Draft stored with receipt <span class="mono">{{ receipt.receipt_id }}</span>.
+                    An owner can now publish it from Scenario versions.
+                  </p>
+                }
               </section>
             }
           } @else {
@@ -406,13 +435,16 @@ interface EditableReadBinding {
     .compiled-reads { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
     .compiled-reads li { display: grid; gap: 4px; padding: 9px; border-radius: 7px; background: #f5f7f5; font-size: 10px; }
     .compiled-reads small { color: var(--muted); }
+    .draft-save { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+    .draft-save strong, .draft-save small { display: block; }
+    .draft-save small { max-width: 360px; margin-top: 5px; color: var(--muted); font-size: 10px; line-height: 1.5; }
     .result-placeholder { min-height: 300px; display: grid; place-content: center; justify-items: center; text-align: center; color: var(--muted); }
     .result-placeholder > span { display: grid; place-items: center; width: 48px; height: 48px; border: 1px solid #a7b8af; border-radius: 50%; color: var(--green-700); font-size: 22px; }
     .result-placeholder h2 { margin-top: 13px; }
     .result-placeholder p { max-width: 290px; font-size: 11px; line-height: 1.6; }
     @media (max-width: 1190px) { .editor-layout { grid-template-columns: 1fr; } .result-stack { position: static; } }
     @media (max-width: 760px) { .intent-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-    @media (max-width: 560px) { .intent-grid { grid-template-columns: 1fr; } .compile-bar, .catalog-error { align-items: stretch; flex-direction: column; } }
+    @media (max-width: 560px) { .intent-grid { grid-template-columns: 1fr; } .compile-bar, .catalog-error, .draft-save { align-items: stretch; flex-direction: column; } }
   `,
 })
 export class ScenarioEditorPage {
@@ -422,8 +454,11 @@ export class ScenarioEditorPage {
   readonly compilation = signal<ScenarioCompilationResponse | null>(null);
   readonly loadingCatalog = signal(false);
   readonly compiling = signal(false);
+  readonly savingDraft = signal(false);
   readonly catalogError = signal('');
   readonly compileError = signal('');
+  readonly draftSaveError = signal('');
+  readonly draftSaveReceipt = signal<AdminScenarioLifecycleReceipt | null>(null);
 
   definitionId = 'customer-support';
   version = '1.0.0';
@@ -436,6 +471,9 @@ export class ScenarioEditorPage {
   private requestedCatalogTenant = '';
   private catalogGeneration = 0;
   private compilationGeneration = 0;
+  private draftSaveGeneration = 0;
+  private compiledDraft: ScenarioDraft | null = null;
+  private draftSaveIdempotencyKey = '';
   private nextBindingNumber = 1;
 
   private readonly tenantReload = effect(() => {
@@ -659,6 +697,7 @@ export class ScenarioEditorPage {
   compile(): void {
     this.compileError.set('');
     this.compilation.set(null);
+    this.clearDraftSave();
     const payload = this.validatedDraft();
     if (!payload) {
       return;
@@ -687,6 +726,10 @@ export class ScenarioEditorPage {
           return;
         }
         this.compilation.set(outcome);
+        if (outcome.status === 'compiled' && outcome.scenario !== null) {
+          this.compiledDraft = payload;
+          this.draftSaveIdempotencyKey = `scenario-draft-${globalThis.crypto.randomUUID()}`;
+        }
       },
       error: (error: unknown) => {
         if (generation !== this.compilationGeneration || this.session.tenantId() !== expectedTenant) {
@@ -696,6 +739,125 @@ export class ScenarioEditorPage {
         this.compileError.set(apiErrorMessage(error, 'Scenario compilation failed safely'));
       },
     });
+  }
+
+  canSaveDraft(): boolean {
+    const outcome = this.compilation();
+    return this.session.configured() &&
+      this.compiledDraft !== null &&
+      outcome?.status === 'compiled' &&
+      outcome.scenario !== null &&
+      outcome.scenario.tenant_id === this.session.tenantId();
+  }
+
+  saveDraft(): void {
+    const payload = this.compiledDraft;
+    const scenario = this.compilation()?.scenario;
+    if (
+      !payload ||
+      !scenario ||
+      !this.canSaveDraft() ||
+      this.savingDraft() ||
+      this.draftSaveReceipt() !== null
+    ) {
+      return;
+    }
+    const expectedTenant = this.session.tenantId();
+    const expectedRef = scenario.scenario_ref;
+    const generation = ++this.draftSaveGeneration;
+    this.savingDraft.set(true);
+    this.draftSaveError.set('');
+    this.api.createScenarioDraft(payload, this.draftSaveIdempotencyKey).subscribe({
+      next: (response) => {
+        if (
+          generation !== this.draftSaveGeneration ||
+          this.session.tenantId() !== expectedTenant
+        ) {
+          return;
+        }
+        this.savingDraft.set(false);
+        if (!this.validDraftStorageResponse(
+          response,
+          expectedTenant,
+          scenario,
+          this.draftSaveIdempotencyKey,
+        )) {
+          this.draftSaveError.set('The API returned an invalid scenario draft receipt.');
+          return;
+        }
+        const receipt = response.receipt;
+        if (receipt.status !== 'completed') {
+          this.draftSaveIdempotencyKey =
+            `scenario-draft-${globalThis.crypto.randomUUID()}`;
+          this.draftSaveError.set(`Draft storage did not complete: ${receipt.result_code}.`);
+          return;
+        }
+        this.draftSaveReceipt.set(receipt);
+      },
+      error: (error: unknown) => {
+        if (
+          generation !== this.draftSaveGeneration ||
+          this.session.tenantId() !== expectedTenant
+        ) {
+          return;
+        }
+        this.savingDraft.set(false);
+        this.draftSaveError.set(apiErrorMessage(error, 'Scenario draft storage failed safely'));
+      },
+    });
+  }
+
+  private validDraftStorageResponse(
+    response: AdminScenarioLifecycleResponse,
+    tenantId: string,
+    expectedScenario: CompiledScenarioDefinition,
+    idempotencyKey: string,
+  ): boolean {
+    const receipt = response.receipt;
+    const knownStatuses = new Set([
+      'completed',
+      'failed',
+      'ambiguous',
+      'rejected_stale',
+      'cancelled',
+    ]);
+    if (
+      !knownStatuses.has(receipt.status) ||
+      receipt.tenant_id !== tenantId ||
+      receipt.command_ref.tenant_id !== tenantId ||
+      receipt.command_ref.artifact_kind !== 'scenario_lifecycle_command' ||
+      receipt.operation !== 'create_draft' ||
+      receipt.idempotency_key !== idempotencyKey ||
+      this.referenceKey(receipt.scenario_ref) !==
+        this.referenceKey(expectedScenario.scenario_ref)
+    ) {
+      return false;
+    }
+    if (receipt.status !== 'completed') {
+      return response.version === null &&
+        receipt.after_revision === receipt.before_revision &&
+        receipt.result_fingerprint === null;
+    }
+
+    const result = response.version;
+    return result !== null &&
+      receipt.before_revision === 0 &&
+      receipt.after_revision === 1 &&
+      receipt.result_fingerprint !== null &&
+      result.schema_version === '1.0' &&
+      result.tenant_id === tenantId &&
+      result.lane === 'read-runtime' &&
+      result.provenance === 'authority-free' &&
+      result.definition.tenant_id === tenantId &&
+      this.referenceKey(result.definition.scenario_ref) ===
+        this.referenceKey(expectedScenario.scenario_ref) &&
+      JSON.stringify(result.definition) === JSON.stringify(expectedScenario) &&
+      result.lifecycle_status === 'inactive' &&
+      result.publication_status === 'draft' &&
+      result.state_revision === receipt.after_revision &&
+      result.created_at === receipt.completed_at &&
+      result.updated_at === receipt.completed_at &&
+      result.record_fingerprint === receipt.result_fingerprint;
   }
 
   private validatedDraft(): ScenarioDraft | null {
@@ -824,6 +986,16 @@ export class ScenarioEditorPage {
     this.compiling.set(false);
     this.compilation.set(null);
     this.compileError.set('');
+    this.clearDraftSave();
+  }
+
+  private clearDraftSave(): void {
+    this.draftSaveGeneration += 1;
+    this.savingDraft.set(false);
+    this.compiledDraft = null;
+    this.draftSaveIdempotencyKey = '';
+    this.draftSaveError.set('');
+    this.draftSaveReceipt.set(null);
   }
 
   private removeMissingDependencies(): void {
@@ -838,8 +1010,10 @@ export class ScenarioEditorPage {
   private invalidateRequests(): void {
     this.catalogGeneration += 1;
     this.compilationGeneration += 1;
+    this.draftSaveGeneration += 1;
     this.loadingCatalog.set(false);
     this.compiling.set(false);
+    this.savingDraft.set(false);
   }
 
   private clearTenantState(): void {
@@ -848,6 +1022,7 @@ export class ScenarioEditorPage {
     this.compilation.set(null);
     this.catalogError.set('');
     this.compileError.set('');
+    this.clearDraftSave();
     this.definitionId = 'customer-support';
     this.version = '1.0.0';
     this.baseProfileId = '';

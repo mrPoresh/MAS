@@ -11,6 +11,7 @@ from intent_platform.domain.context import InboundEnvelope
 from intent_platform.storage.errors import (
     DuplicateUserEmail,
     DuplicateUserId,
+    IdentityRepositoryError,
     InactiveUser,
     InvalidLookupKey,
     MongoDriverUnavailable,
@@ -112,6 +113,17 @@ def user(
     )
 
 
+def seed_user(collection: FakeCollection, record: UserRecord) -> None:
+    """Test-only setup that cannot become a production mutation bypass."""
+
+    document = user_document_payload(record)
+    document["_id"] = {
+        "tenant_id": record.tenant_id,
+        "user_id": record.user_id,
+    }
+    collection.insert_one(document)
+
+
 def envelope(
     *,
     tenant_id: str = "tenant-a",
@@ -176,7 +188,7 @@ class MongoUserIdentityRepositoryTests(unittest.TestCase):
 
     def test_creates_indexes_and_resolves_email_case_insensitively(self) -> None:
         self.repository.ensure_indexes()
-        self.repository.create(user())
+        seed_user(self.collection, user())
 
         resolved = self.repository.get_active_by_email(
             " CUSTOMER@example.com "
@@ -197,12 +209,13 @@ class MongoUserIdentityRepositoryTests(unittest.TestCase):
         self.assertNotIn("email", self.collection.documents[0])
 
     def test_same_email_isolated_between_tenants(self) -> None:
-        self.repository.create(user())
+        seed_user(self.collection, user())
         tenant_b_repository = MongoUserIdentityRepository(
             self.collection,
             tenant_id="tenant-b",
         )
-        tenant_b_repository.create(
+        seed_user(
+            self.collection,
             user(tenant_id="tenant-b", user_id="user-2", email="customer@example.com")
         )
 
@@ -215,27 +228,18 @@ class MongoUserIdentityRepositoryTests(unittest.TestCase):
             "user-2",
         )
 
-    def test_maps_no_match_duplicate_and_inactive_to_typed_failures(self) -> None:
+    def test_maps_no_match_and_inactive_to_typed_failures(self) -> None:
         with self.assertRaises(UserNotFound):
             self.repository.get_active_by_email("nobody@example.com")
-
-        self.repository.create(user())
-        with self.assertRaises(DuplicateUserEmail):
-            self.repository.create(user(user_id="user-2"))
 
         inactive_collection = FakeCollection()
         inactive_repository = MongoUserIdentityRepository(
             inactive_collection,
             tenant_id="tenant-a",
         )
-        inactive_repository.create(user(is_active=False))
+        seed_user(inactive_collection, user(is_active=False))
         with self.assertRaises(InactiveUser):
             inactive_repository.get_active_by_id("user-1")
-
-    def test_maps_duplicate_user_id_separately_from_duplicate_email(self) -> None:
-        self.repository.create(user())
-        with self.assertRaises(DuplicateUserId):
-            self.repository.create(user(email="another@example.com"))
 
     def test_fails_closed_if_storage_contains_duplicate_email(self) -> None:
         first = user_document_payload(user())
@@ -280,12 +284,13 @@ class MongoUserIdentityRepositoryTests(unittest.TestCase):
             self.repository.get_active_by_id("user-1")
 
     def test_lists_stable_tenant_scoped_pages_including_inactive_users(self) -> None:
-        self.repository.create(user(user_id="user-2", email="two@example.com"))
-        self.repository.create(
+        seed_user(self.collection, user(user_id="user-2", email="two@example.com"))
+        seed_user(
+            self.collection,
             user(user_id="user-1", email="one@example.com", is_active=False)
         )
-        tenant_b = MongoUserIdentityRepository(self.collection, tenant_id="tenant-b")
-        tenant_b.create(
+        seed_user(
+            self.collection,
             user(
                 tenant_id="tenant-b",
                 user_id="user-0",
@@ -343,6 +348,26 @@ class MongoUserIdentityRepositoryTests(unittest.TestCase):
         with self.assertRaises(TenantScopeMismatch):
             repository.list_page(after_user_id=None, limit=50)
 
+    def test_provider_failure_is_translated_at_the_adapter_boundary(self) -> None:
+        class BrokenCollection(FakeCollection):
+            def find(
+                self,
+                query: dict[str, object],
+                **kwargs: object,
+            ) -> list[dict[str, object]]:
+                del query, kwargs
+                raise ConnectionError("mongo is down")
+
+        repository = MongoUserIdentityRepository(BrokenCollection(), tenant_id="tenant-a")
+
+        with self.assertRaises(IdentityRepositoryError) as by_id:
+            repository.get_active_by_id("user-1")
+        with self.assertRaises(IdentityRepositoryError) as page:
+            repository.list_page(after_user_id=None, limit=50)
+
+        self.assertIsInstance(by_id.exception.__cause__, ConnectionError)
+        self.assertIsInstance(page.exception.__cause__, ConnectionError)
+
     def test_from_uri_fails_clearly_without_optional_driver(self) -> None:
         with (
             patch.dict(sys.modules, {"pymongo": None}),
@@ -371,7 +396,7 @@ class TenantAndTrustedResolverTests(unittest.TestCase):
     def test_resolver_uses_trusted_email_not_message_text(self) -> None:
         collection = FakeCollection()
         repository = MongoUserIdentityRepository(collection, tenant_id="tenant-a")
-        repository.create(user(email="trusted@example.com"))
+        seed_user(collection, user(email="trusted@example.com"))
         resolver = TrustedEmailIdentityResolver(repository)
 
         resolved = resolver.resolve(
@@ -393,7 +418,7 @@ class TenantAndTrustedResolverTests(unittest.TestCase):
     def test_resolver_rejects_envelope_from_another_tenant(self) -> None:
         collection = FakeCollection()
         repository = MongoUserIdentityRepository(collection, tenant_id="tenant-a")
-        repository.create(user())
+        seed_user(collection, user())
         resolver = TrustedEmailIdentityResolver(repository)
 
         with self.assertRaises(TenantScopeMismatch):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from enum import StrEnum
 from typing import Annotated, Protocol
 
 from pydantic import Field, StringConstraints, model_validator
@@ -72,13 +73,66 @@ class ConversationMessage(ContractModel):
     created_at: UtcDateTime
 
 
+class ReplyDeliveryStatus(StrEnum):
+    """What the durable delivery path can truthfully prove for one parent run."""
+
+    PENDING = "pending"
+    DELIVERED = "delivered"
+    FAILED = "failed"
+    MISSING = "missing"
+
+
+class ReplyDeliverySummary(ContractModel):
+    """Receipt-backed delivery evidence, never an inference from composed text.
+
+    A delivered outcome carries the exact stored outbound message and the
+    completed StoreReply receipt that attests its conversation revision.  Every
+    other state deliberately withholds message content so an incomplete or
+    contradictory chain cannot be presented as user-visible delivery.
+    """
+
+    status: ReplyDeliveryStatus
+    reason_code: ReasonCode
+    child_run_id: OpaqueId | None = None
+    receipt_id: OpaqueId | None = None
+    message_id: OpaqueId | None = None
+    message_sequence: Annotated[int, Field(ge=1)] | None = None
+    text: MessageText | None = None
+    language: LanguageCode | None = None
+    delivered_at: UtcDateTime | None = None
+
+    @model_validator(mode="after")
+    def validate_proof_shape(self) -> ReplyDeliverySummary:
+        message_proof = (
+            self.message_id,
+            self.message_sequence,
+            self.text,
+            self.language,
+            self.delivered_at,
+        )
+        if self.status == ReplyDeliveryStatus.DELIVERED:
+            if (
+                self.child_run_id is None
+                or self.receipt_id is None
+                or any(item is None for item in message_proof)
+            ):
+                raise ValueError(
+                    "delivered outcome requires its child, receipt, and stored message"
+                )
+            return self
+        if any(item is not None for item in message_proof):
+            raise ValueError("a non-delivered outcome cannot expose message content")
+        if self.receipt_id is not None and self.child_run_id is None:
+            raise ValueError("a delivery receipt requires its child run")
+        return self
+
+
 class RunSummary(ContractModel):
     """Enough to pick a run out of a list; the trace lives in the inspection.
 
-    response_text is what the run composed, read back from its audit. It is not
-    proof that anything was delivered: nothing proposes store_reply today, so a
-    composed answer reaches a screen and stops there. Presenting it as a sent
-    message would be the one lie this projection must not tell.
+    response_text is what the run composed, read back from its audit. It remains
+    useful diagnostic material, but only delivery may claim that a reply reached
+    the durable conversation transcript.
     """
 
     run_id: OpaqueId
@@ -87,6 +141,7 @@ class RunSummary(ContractModel):
     reason_code: ReasonCode
     action: ActionPipelineDisposition | None = None
     response_text: MessageText | None = None
+    delivery: ReplyDeliverySummary
     created_at: UtcDateTime
 
 
@@ -338,17 +393,3 @@ def _translated_failures(operation: str) -> Iterator[None]:
         raise RunInspectionRejected(f"{operation} input was rejected") from exc
     except IdentityRepositoryError as exc:
         raise RunInspectionUnavailable(f"{operation} is unavailable") from exc
-    except Exception as exc:
-        if _is_provider_failure(exc):
-            raise RunInspectionUnavailable(f"{operation} is unavailable") from exc
-        raise
-
-
-def _is_provider_failure(exc: Exception) -> bool:
-    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
-        return True
-    try:
-        from pymongo.errors import PyMongoError
-    except (ImportError, ModuleNotFoundError):
-        return False
-    return isinstance(exc, PyMongoError)

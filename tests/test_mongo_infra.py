@@ -32,6 +32,10 @@ class MongoInfrastructureTests(unittest.TestCase):
             "action_commands",
             "action_mutations",
             "execution_receipts",
+            "scenario_versions",
+            "scenario_assignments",
+            "scenario_lifecycle_receipts",
+            "admin_config_mutation_receipts",
             "idempotency_records",
         }
         self.assertEqual(set(self.manifest), expected)
@@ -194,6 +198,22 @@ class MongoInfrastructureTests(unittest.TestCase):
             {"tenant_id": 1, "enabled": 1, "eligible_countries": 1},
         )
 
+        bonus_indexes = {
+            spec["options"]["name"]: spec["key"] for spec in self.manifest["bonuses"]
+        }
+        self.assertEqual(
+            bonus_indexes["uq_bonuses_tenant_bonus_id"],
+            {"tenant_id": 1, "bonus_id": 1},
+        )
+        self.assertEqual(
+            bonus_indexes["ix_bonuses_tenant_active_country"],
+            {"tenant_id": 1, "active": 1, "country": 1},
+        )
+        self.assertEqual(
+            bonus_indexes["ix_bonuses_tenant_required_roles"],
+            {"tenant_id": 1, "required_roles": 1},
+        )
+
         payout_indexes = {
             spec["options"]["name"]: spec["key"]
             for spec in self.manifest["payouts"]
@@ -229,6 +249,64 @@ class MongoInfrastructureTests(unittest.TestCase):
             command_lookup["key"],
         )
         self.assertNotIn("unique", command_lookup["options"])
+
+    def test_scenario_indexes_enforce_tenant_versions_assignments_and_receipts(self) -> None:
+        versions = {
+            spec["options"]["name"]: spec
+            for spec in self.manifest["scenario_versions"]
+        }
+        assignments = {
+            spec["options"]["name"]: spec
+            for spec in self.manifest["scenario_assignments"]
+        }
+        receipts = {
+            spec["options"]["name"]: spec
+            for spec in self.manifest["scenario_lifecycle_receipts"]
+        }
+        self.assertEqual(
+            {"tenant_id": 1, "lane": 1, "scenario_key": 1},
+            versions["uq_scenario_versions_tenant_key"]["key"],
+        )
+        self.assertTrue(
+            versions["uq_scenario_versions_tenant_key"]["options"]["unique"]
+        )
+        self.assertEqual(
+            {"tenant_id": 1, "assignment_key": 1},
+            assignments["uq_scenario_assignments_tenant_key"]["key"],
+        )
+        self.assertTrue(
+            assignments["uq_scenario_assignments_tenant_key"]["options"]["unique"]
+        )
+        self.assertEqual(
+            {"tenant_id": 1, "lane": 1, "idempotency_key": 1},
+            receipts["uq_scenario_lifecycle_tenant_idempotency"]["key"],
+        )
+        self.assertTrue(
+            receipts["uq_scenario_lifecycle_tenant_idempotency"]["options"][
+                "unique"
+            ]
+        )
+
+    def test_admin_config_ledger_is_tenant_resource_and_idempotency_scoped(self) -> None:
+        indexes = {
+            spec["options"]["name"]: spec
+            for spec in self.manifest["admin_config_mutation_receipts"]
+        }
+        identity = indexes["uq_admin_config_tenant_resource_idempotency"]
+        self.assertEqual(
+            {"tenant_id": 1, "resource_kind": 1, "idempotency_key": 1},
+            identity["key"],
+        )
+        self.assertTrue(identity["options"]["unique"])
+        self.assertEqual(
+            {
+                "tenant_id": 1,
+                "resource_kind": 1,
+                "target_resource_id": 1,
+                "completed_at": -1,
+            },
+            indexes["ix_admin_config_tenant_resource_target_completed"]["key"],
+        )
 
 
 if __name__ == "__main__":

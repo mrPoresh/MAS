@@ -16,7 +16,7 @@ from intent_platform.application.turn_worker import (
     TurnAssemblyWorker,
 )
 from intent_platform.domain.assembly import evaluate_candidate, snapshot_candidate
-from intent_platform.storage.errors import InvalidLookupKey
+from intent_platform.storage.errors import IdentityRepositoryError, InvalidLookupKey
 from intent_platform.storage.ingress_codec import (
     assembly_event_from_document,
     binding_from_document,
@@ -417,6 +417,27 @@ class MongoIngressTests(unittest.TestCase):
     def test_concurrency_and_lease_failures_satisfy_worker_retry_port(self) -> None:
         self.assertTrue(issubclass(IngressConcurrencyError, TurnAssemblyRetryableError))
         self.assertTrue(issubclass(AssemblyLeaseConflict, TurnAssemblyRetryableError))
+
+    def test_receipt_provider_failure_is_translated_by_the_adapter(self) -> None:
+        class FailingCollection:
+            def find_one(self, query: Mapping[str, object]) -> None:
+                del query
+                raise ConnectionError("provider details")
+
+        class FailingDatabase:
+            def __getitem__(self, name: str) -> FailingCollection:
+                del name
+                return FailingCollection()
+
+        repository = MongoIngressRepository(
+            FailingDatabase(),  # type: ignore[arg-type]
+            client=self.client,
+            tenant_id="tenant-a",
+            clock=self.clock,
+        )
+
+        with self.assertRaises(IdentityRepositoryError):
+            repository.get_receipt(source="local-api", source_event_id="event-1")
 
     def test_persist_first_transaction_writes_one_canonical_shape(self) -> None:
         result = self.repository.persist(request())

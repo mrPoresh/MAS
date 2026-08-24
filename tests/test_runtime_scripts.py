@@ -32,9 +32,30 @@ class RuntimeScriptTests(unittest.TestCase):
             "MAS_LOCAL_INGRESS_TOKEN=replace-with-a-random-token-of-at-least-32-characters",
             example,
         )
+        self.assertIn("MAS_LOCAL_ADMIN_TESTER_TOKEN=\n", example)
+        self.assertIn(
+            "MAS_LOCAL_ADMIN_OWNER_TOKEN="
+            "replace-with-a-distinct-random-owner-token-of-at-least-32-characters",
+            example,
+        )
         self.assertIn("MAS_TENANTS=tenant-a,tenant-b", example)
         self.assertIn("MAS_WORKER_TENANTS=tenant-a,tenant-b", example)
         self.assertIn("MAS_OPENAI_API_KEY=\n", example)
+
+    def test_scenario_migration_precedes_scenario_seed(self) -> None:
+        seed_script = (ROOT / "scripts" / "mongo-seed.ps1").read_text(
+            encoding="utf-8"
+        )
+        migration_script = (
+            ROOT / "scripts" / "mongo-migrate-scenarios.ps1"
+        ).read_text(encoding="utf-8")
+        migration_module = "intent_platform.storage.migrate_scenario_storage"
+        seed_module = "intent_platform.storage.scenario_seed"
+
+        self.assertIn(migration_module, migration_script)
+        self.assertIn(migration_module, seed_script)
+        self.assertIn(seed_module, seed_script)
+        self.assertLess(seed_script.index(migration_module), seed_script.index(seed_module))
 
 
 if __name__ == "__main__":

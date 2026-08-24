@@ -32,7 +32,10 @@ state-changing action per run.
 Success text is durable only after the receipt proves the business effect. Crashes replay the same
 provenance instead of duplicating a reply, and a newer inbound revision does not cancel an already
 committed delivery. Live Mongo end-to-end coverage now proves bonus and operator business paths
-through their outbound messages.
+through their outbound messages. The admin conversation projection reports `delivered` only when
+the completed child `StoreReply` receipt and its exact provenance-bearing outbound message agree;
+an in-flight, failed, or incomplete chain is reported as pending, failed, or missing without
+exposing composed text as if it had been sent.
 
 This is a hard cutover for nonterminal commands created by the earlier action path. Existing roles,
 handoff flags, and messages cannot prove which exact command produced them, so deployment must

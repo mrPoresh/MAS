@@ -344,14 +344,25 @@ export class RunInspectorPage {
   readonly error = signal('');
   private generation = 0;
 
-  private loadedRunId = '';
+  private loadedScope = '';
 
-  // The run id arrives as a signal input, so navigating straight from one run to
-  // another reloads the trace instead of leaving the previous one on screen.
-  private readonly routeReload = effect(() => {
+  // Both route and authenticated tenant define the inspection scope. Keeping the
+  // tenant in this key prevents a trace loaded for one tenant from surviving a
+  // tenant switch merely because the opaque run id did not change.
+  private readonly scopeReload = effect(() => {
     const runId = this.runId();
-    if (runId && runId !== this.loadedRunId) {
-      this.loadedRunId = runId;
+    const tenantId = this.session.tenantId();
+    const configured = this.session.configured();
+    const scope = `${tenantId}\u001f${runId}\u001f${configured}`;
+    if (scope === this.loadedScope) {
+      return;
+    }
+    this.loadedScope = scope;
+    this.generation += 1;
+    this.run.set(null);
+    this.loading.set(false);
+    this.error.set('');
+    if (runId) {
       this.fetch(runId);
     }
   });
@@ -361,7 +372,11 @@ export class RunInspectorPage {
   }
 
   private fetch(runId: string): void {
+    // A route/reload failure must never leave the previous trace displayed as
+    // though it belonged to the new request.
+    this.run.set(null);
     if (!this.session.configured()) {
+      this.loading.set(false);
       this.error.set('Configure the tenant and bearer token first.');
       return;
     }

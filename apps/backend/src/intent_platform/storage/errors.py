@@ -88,6 +88,28 @@ class PromotionNotFound(IdentityRepositoryError):
         )
 
 
+class DuplicateBonusId(IdentityRepositoryError):
+    def __init__(self, tenant_id: str, bonus_id: str) -> None:
+        self.tenant_id = tenant_id
+        self.bonus_id = bonus_id
+        super().__init__(f"duplicate bonus id {bonus_id!r} in tenant {tenant_id!r}")
+
+
+class BonusNotFound(IdentityRepositoryError):
+    def __init__(self, tenant_id: str, bonus_id: str) -> None:
+        self.tenant_id = tenant_id
+        self.bonus_id = bonus_id
+        super().__init__(f"bonus {bonus_id!r} not found in tenant {tenant_id!r}")
+
+
+class AdminConfigIdempotencyConflict(IdentityRepositoryError):
+    """A tenant-scoped admin mutation key was reused for another execution."""
+
+
+class AdminConfigMutationConflict(IdentityRepositoryError):
+    """A concurrent admin configuration transaction could not be serialized."""
+
+
 class RepositoryContractError(IdentityRepositoryError):
     """Persisted data does not satisfy the strict application contract."""
 

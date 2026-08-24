@@ -9,6 +9,8 @@ from intent_platform.application.default_action_policies import (
 )
 from intent_platform.application.outbox import OutboxPermanentError
 from intent_platform.application.run_launch_worker import RunLaunchWorker
+from intent_platform.application.turn_run_launcher import RunLaunchError
+from intent_platform.domain.context import ActionBindingLock
 from intent_platform.domain.enums import ActionName
 from intent_platform.domain.execution import ActionCommand, ExecutionReceipt
 from intent_platform.worker.action_path import (
@@ -17,6 +19,8 @@ from intent_platform.worker.action_path import (
     build_outbox_worker,
     build_run_launch_worker,
 )
+
+from tests.unit.factories import ACTION_BINDING_LOCK, EXECUTOR, ref
 
 NOW = datetime(2026, 8, 17, 12, 0, tzinfo=UTC)
 
@@ -48,23 +52,41 @@ class _Gateway:
 
 
 class _Executor:
-    def __init__(self, action: ActionName) -> None:
-        self.action = action
+    def __init__(self, binding: ActionBindingLock) -> None:
+        self._binding = binding
         self.calls = 0
+
+    @property
+    def binding(self) -> ActionBindingLock:
+        return self._binding
 
     def execute(self, command: ActionCommand, *, now: Any) -> ExecutionReceipt:
         self.calls += 1
         raise AssertionError("test executor should not build a receipt")
 
 
+def _binding(action: ActionName) -> ActionBindingLock:
+    slug = action.value.replace("_", "-")
+    return ActionBindingLock(
+        action=action,
+        action_ref=ref("action", slug),
+        binding_ref=ref("action-binding", f"local-{slug}"),
+        executor_ref=EXECUTOR,
+    )
+
+
 class RoutingExecutorTests(unittest.TestCase):
     def test_a_command_reaches_only_the_executor_bound_to_its_action(self) -> None:
         from tests.unit.test_invariants import chain
 
-        bonus = _Executor(ActionName.REQUEST_BONUS)
-        reply = _Executor(ActionName.STORE_REPLY)
+        bonus = _Executor(ACTION_BINDING_LOCK)
+        reply_binding = _binding(ActionName.STORE_REPLY)
+        reply = _Executor(reply_binding)
         router = RoutingActionExecutor(
-            {ActionName.REQUEST_BONUS: bonus, ActionName.STORE_REPLY: reply}
+            {
+                ACTION_BINDING_LOCK.binding_ref: bonus,
+                reply_binding.binding_ref: reply,
+            }
         )
 
         with self.assertRaises(AssertionError):
@@ -76,10 +98,71 @@ class RoutingExecutorTests(unittest.TestCase):
     def test_an_unbound_action_is_refused_permanently(self) -> None:
         from tests.unit.test_invariants import chain
 
-        router = RoutingActionExecutor({ActionName.STORE_REPLY: _Executor(ActionName.STORE_REPLY)})
+        reply_binding = _binding(ActionName.STORE_REPLY)
+        router = RoutingActionExecutor(
+            {reply_binding.binding_ref: _Executor(reply_binding)}
+        )
 
         with self.assertRaises(OutboxPermanentError):
             router.execute(chain().command, now=NOW)
+
+    def test_an_old_binding_cannot_reach_the_current_executor_for_the_same_action(self) -> None:
+        from tests.unit.test_invariants import chain
+
+        current = _Executor(ACTION_BINDING_LOCK)
+        router = RoutingActionExecutor(
+            {ACTION_BINDING_LOCK.binding_ref: current}
+        )
+        old_binding_ref = ACTION_BINDING_LOCK.binding_ref.model_copy(
+            update={"version": "0.9.0"}
+        )
+        old_command = chain().command.model_copy(
+            update={"action_binding_ref": old_binding_ref}
+        )
+
+        with self.assertRaisesRegex(OutboxPermanentError, "exact action binding"):
+            router.execute(old_command, now=NOW)
+
+        self.assertEqual(0, current.calls)
+
+    def test_an_old_binding_is_drained_only_when_it_is_registered_explicitly(self) -> None:
+        from tests.unit.test_invariants import chain
+
+        old_binding = ACTION_BINDING_LOCK.model_copy(
+            update={
+                "binding_ref": ACTION_BINDING_LOCK.binding_ref.model_copy(
+                    update={"version": "0.9.0"}
+                ),
+                "executor_ref": EXECUTOR.model_copy(update={"version": "0.9.0"}),
+            }
+        )
+        current = _Executor(ACTION_BINDING_LOCK)
+        old = _Executor(old_binding)
+        router = RoutingActionExecutor(
+            {
+                ACTION_BINDING_LOCK.binding_ref: current,
+                old_binding.binding_ref: old,
+            }
+        )
+        old_command = chain().command.model_copy(
+            update={"action_binding_ref": old_binding.binding_ref}
+        )
+
+        with self.assertRaisesRegex(AssertionError, "should not build a receipt"):
+            router.execute(old_command, now=NOW)
+
+        self.assertEqual(0, current.calls)
+        self.assertEqual(1, old.calls)
+
+    def test_a_registry_key_cannot_relabel_an_executor_binding(self) -> None:
+        with self.assertRaisesRegex(ValueError, "registry key"):
+            RoutingActionExecutor(
+                {
+                    ACTION_BINDING_LOCK.binding_ref.model_copy(
+                        update={"version": "2.0.0"}
+                    ): _Executor(ACTION_BINDING_LOCK)
+                }
+            )
 
 
 class CompositionTests(unittest.TestCase):
@@ -96,7 +179,11 @@ class CompositionTests(unittest.TestCase):
         router = worker._executor  # noqa: SLF001 - assert the composed binding
         assert isinstance(router, RoutingActionExecutor)
         bound = router._executors  # noqa: SLF001
-        self.assertEqual(set(ActionName), set(bound))
+        expected = {
+            binding.binding_ref
+            for binding in default_action_dependency_lock().action_bindings
+        }
+        self.assertEqual(expected, set(bound))
 
     def test_each_executor_uses_the_executor_ref_its_binding_pins(self) -> None:
         worker = build_outbox_worker(
@@ -110,16 +197,13 @@ class CompositionTests(unittest.TestCase):
         router = worker._executor  # noqa: SLF001
         assert isinstance(router, RoutingActionExecutor)
         bindings = {
-            binding.action: binding.executor_ref
+            binding.binding_ref: binding
             for binding in default_action_dependency_lock().action_bindings
         }
 
-        for action, executor in router._executors.items():  # noqa: SLF001
-            with self.subTest(action=action):
-                self.assertEqual(
-                    bindings[action],
-                    executor._executor_ref,  # noqa: SLF001
-                )
+        for binding_ref, executor in router._executors.items():  # noqa: SLF001
+            with self.subTest(binding_ref=binding_ref):
+                self.assertEqual(bindings[binding_ref], executor.binding)
 
     def test_the_run_launch_worker_composes_without_touching_the_model(self) -> None:
         worker = build_run_launch_worker(
@@ -134,6 +218,23 @@ class CompositionTests(unittest.TestCase):
         )
 
         self.assertIsInstance(worker, RunLaunchWorker)
+
+    def test_the_run_launch_worker_has_no_in_memory_scenario_fallback(self) -> None:
+        worker = build_run_launch_worker(
+            database=_Database(),
+            shared_client=_Client(),
+            gateway=_Gateway(),
+            tenant_id="tenant-a",
+            worker_id="worker-1",
+            model_name="gpt-5.6-luna",
+            lease_duration=timedelta(seconds=60),
+            retry_delay=timedelta(seconds=5),
+        )
+
+        with self.assertRaisesRegex(RunLaunchError, "assignment"):
+            worker._launcher._dependency_lock_factory(  # noqa: SLF001
+                tenant_id="tenant-a"
+            )
 
     def test_the_engine_and_the_boundary_agree_on_the_deny_epoch(self) -> None:
         from intent_platform.application.policy_engine import StaticEmergencyDeny

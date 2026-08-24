@@ -21,6 +21,7 @@ from intent_platform.application.action_executors import (
     decide_success_reply,
 )
 from intent_platform.application.outbox import OutboxExecutionError, OutboxPermanentError
+from intent_platform.domain.context import ActionBindingLock
 from intent_platform.domain.decisions import (
     MarkOperatorRequiredArgs,
     StoreReplyArgs,
@@ -30,7 +31,7 @@ from intent_platform.domain.execution import ActionCommand
 from intent_platform.domain.invariants import expected_idempotency_scope
 from pydantic import ValidationError
 
-from tests.unit.factories import EXECUTOR, NOW, context, ref
+from tests.unit.factories import ACTION_BINDING_LOCK, EXECUTOR, NOW, context, ref
 from tests.unit.test_invariants import Chain, chain
 
 COMMAND = chain().command
@@ -145,15 +146,28 @@ def _command(
     if action == ActionName.REQUEST_BONUS:
         return COMMAND
     ctx = context()
+    binding = _binding(action)
     resolved = arguments if arguments is not None else _default_arguments(action)
     return COMMAND.model_copy(
         update={
             "action": action,
-            "action_ref": ref("action", action.value.replace("_", "-")),
+            "action_ref": binding.action_ref,
             "arguments": resolved,
-            "action_binding_ref": COMMAND.action_binding_ref,
+            "action_binding_ref": binding.binding_ref,
             "idempotency_key": expected_idempotency_scope(ctx, action),
         }
+    )
+
+
+def _binding(action: ActionName) -> ActionBindingLock:
+    if action == ActionName.REQUEST_BONUS:
+        return ACTION_BINDING_LOCK
+    slug = action.value.replace("_", "-")
+    return ActionBindingLock(
+        action=action,
+        action_ref=ref("action", slug),
+        binding_ref=ref("action-binding", f"local-{slug}"),
+        executor_ref=EXECUTOR,
     )
 
 
@@ -186,12 +200,14 @@ def _roles(existing: tuple[str, ...] = (), *, revision: int = 7) -> InMemorySubj
 class RequestBonusExecutorTests(unittest.TestCase):
     def test_an_eligible_account_gains_exactly_one_bonus_request_role(self) -> None:
         store = _roles(("player",))
-        executor = RequestBonusExecutor(roles=store, executor_ref=EXECUTOR)
+        executor = RequestBonusExecutor(roles=store, binding=_binding(ActionName.REQUEST_BONUS))
 
         receipt = executor.execute(COMMAND, now=NOW)
 
         self.assertEqual(ReceiptStatus.COMPLETED, receipt.status)
         self.assertEqual("bonus_request_added", receipt.result_code)
+        self.assertEqual(ACTION_BINDING_LOCK.binding_ref, receipt.action_binding_ref)
+        self.assertEqual(ACTION_BINDING_LOCK.executor_ref, receipt.executor_ref)
         self.assertEqual(7, receipt.before_subject_revision)
         self.assertEqual(8, receipt.after_subject_revision)
         self.assertEqual(
@@ -201,7 +217,7 @@ class RequestBonusExecutorTests(unittest.TestCase):
 
     def test_a_blocked_account_is_never_mutated(self) -> None:
         store = _roles(("player", BONUS_BLOCKED_ROLE))
-        executor = RequestBonusExecutor(roles=store, executor_ref=EXECUTOR)
+        executor = RequestBonusExecutor(roles=store, binding=_binding(ActionName.REQUEST_BONUS))
 
         receipt = executor.execute(COMMAND, now=NOW)
 
@@ -218,7 +234,7 @@ class RequestBonusExecutorTests(unittest.TestCase):
 
     def test_an_existing_request_is_never_duplicated(self) -> None:
         store = _roles(("player", BONUS_REQUEST_ROLE))
-        executor = RequestBonusExecutor(roles=store, executor_ref=EXECUTOR)
+        executor = RequestBonusExecutor(roles=store, binding=_binding(ActionName.REQUEST_BONUS))
 
         receipt = executor.execute(COMMAND, now=NOW)
 
@@ -231,7 +247,7 @@ class RequestBonusExecutorTests(unittest.TestCase):
 
     def test_exact_replay_recreates_the_original_completed_receipt(self) -> None:
         store = _roles(("player",))
-        executor = RequestBonusExecutor(roles=store, executor_ref=EXECUTOR)
+        executor = RequestBonusExecutor(roles=store, binding=_binding(ActionName.REQUEST_BONUS))
 
         first = executor.execute(COMMAND, now=NOW)
         second = executor.execute(COMMAND, now=NOW + timedelta(minutes=5))
@@ -244,14 +260,16 @@ class RequestBonusExecutorTests(unittest.TestCase):
         )
 
     def test_a_fresh_mutation_after_the_deadline_is_a_permanent_failure(self) -> None:
-        executor = RequestBonusExecutor(roles=_roles(("player",)), executor_ref=EXECUTOR)
+        executor = RequestBonusExecutor(
+            roles=_roles(("player",)), binding=_binding(ActionName.REQUEST_BONUS)
+        )
 
         with self.assertRaises(OutboxPermanentError):
             executor.execute(COMMAND, now=COMMAND.deadline_at + timedelta(microseconds=1))
 
     def test_a_different_command_cannot_relabel_an_existing_role_as_completed(self) -> None:
         store = _roles(("player",))
-        executor = RequestBonusExecutor(roles=store, executor_ref=EXECUTOR)
+        executor = RequestBonusExecutor(roles=store, binding=_binding(ActionName.REQUEST_BONUS))
         executor.execute(COMMAND, now=NOW)
         different = COMMAND.model_copy(update={"idempotency_key": "different-key"})
 
@@ -262,7 +280,7 @@ class RequestBonusExecutorTests(unittest.TestCase):
 
     def test_a_rebound_role_grant_key_is_a_permanent_outbox_failure(self) -> None:
         store = _roles(("player",))
-        executor = RequestBonusExecutor(roles=store, executor_ref=EXECUTOR)
+        executor = RequestBonusExecutor(roles=store, binding=_binding(ActionName.REQUEST_BONUS))
         executor.execute(COMMAND, now=NOW)
         drifted = COMMAND.model_copy(
             update={
@@ -277,7 +295,7 @@ class RequestBonusExecutorTests(unittest.TestCase):
 
     def test_a_stale_subject_revision_is_never_mutated(self) -> None:
         store = _roles(("player",), revision=9)
-        executor = RequestBonusExecutor(roles=store, executor_ref=EXECUTOR)
+        executor = RequestBonusExecutor(roles=store, binding=_binding(ActionName.REQUEST_BONUS))
 
         receipt = executor.execute(COMMAND, now=NOW)
 
@@ -289,10 +307,14 @@ class RequestBonusExecutorTests(unittest.TestCase):
         )
 
     def test_the_receipt_id_is_stable_for_one_command(self) -> None:
-        first = RequestBonusExecutor(roles=_roles(("player",)), executor_ref=EXECUTOR).execute(
+        first = RequestBonusExecutor(
+            roles=_roles(("player",)), binding=_binding(ActionName.REQUEST_BONUS)
+        ).execute(
             COMMAND, now=NOW
         )
-        second = RequestBonusExecutor(roles=_roles(("player",)), executor_ref=EXECUTOR).execute(
+        second = RequestBonusExecutor(
+            roles=_roles(("player",)), binding=_binding(ActionName.REQUEST_BONUS)
+        ).execute(
             COMMAND, now=NOW
         )
 
@@ -317,20 +339,50 @@ class RequestBonusExecutorTests(unittest.TestCase):
         )
 
     def test_a_foreign_action_is_rejected_permanently(self) -> None:
-        executor = RequestBonusExecutor(roles=_roles(), executor_ref=EXECUTOR)
+        executor = RequestBonusExecutor(
+            roles=_roles(), binding=_binding(ActionName.REQUEST_BONUS)
+        )
 
         with self.assertRaises(OutboxPermanentError):
             executor.execute(_command(ActionName.STORE_REPLY), now=NOW)
 
+    def test_an_old_binding_is_rejected_before_the_executor_mutates(self) -> None:
+        store = _roles(("player",))
+        executor = RequestBonusExecutor(
+            roles=store, binding=_binding(ActionName.REQUEST_BONUS)
+        )
+        old_command = COMMAND.model_copy(
+            update={
+                "action_binding_ref": COMMAND.action_binding_ref.model_copy(
+                    update={"version": "0.9.0"}
+                )
+            }
+        )
+
+        with self.assertRaisesRegex(OutboxPermanentError, "another action binding"):
+            executor.execute(old_command, now=NOW)
+
+        self.assertEqual(
+            ("player",),
+            store.roles_of(tenant_id="tenant-a", subject_id=SUBJECT),
+        )
+
     def test_an_executor_ref_must_be_an_executor(self) -> None:
         with self.assertRaises(ValueError):
-            RequestBonusExecutor(roles=_roles(), executor_ref=ref("tool", "not-an-executor"))
+            RequestBonusExecutor(
+                roles=_roles(),
+                binding=_binding(ActionName.REQUEST_BONUS).model_copy(
+                    update={"executor_ref": ref("tool", "not-an-executor")}
+                ),
+            )
 
 
 class MarkOperatorRequiredExecutorTests(unittest.TestCase):
     def test_a_handoff_flags_the_conversation_and_leaves_the_subject_alone(self) -> None:
         handoff = _Handoff()
-        executor = MarkOperatorRequiredExecutor(handoff=handoff, executor_ref=EXECUTOR)
+        executor = MarkOperatorRequiredExecutor(
+            handoff=handoff, binding=_binding(ActionName.MARK_OPERATOR_REQUIRED)
+        )
         command = _command(ActionName.MARK_OPERATOR_REQUIRED)
 
         receipt = executor.execute(command, now=NOW)
@@ -349,7 +401,9 @@ class MarkOperatorRequiredExecutorTests(unittest.TestCase):
 
     def test_handoff_replay_uses_the_original_mutation_time(self) -> None:
         handoff = _Handoff(committed_at=NOW)
-        executor = MarkOperatorRequiredExecutor(handoff=handoff, executor_ref=EXECUTOR)
+        executor = MarkOperatorRequiredExecutor(
+            handoff=handoff, binding=_binding(ActionName.MARK_OPERATOR_REQUIRED)
+        )
         command = _command(ActionName.MARK_OPERATOR_REQUIRED)
 
         first = executor.execute(command, now=NOW)
@@ -360,7 +414,7 @@ class MarkOperatorRequiredExecutorTests(unittest.TestCase):
     def test_a_rebound_handoff_key_is_a_permanent_outbox_failure(self) -> None:
         executor = MarkOperatorRequiredExecutor(
             handoff=_Handoff(error=MutationReplayConflict("conflict")),
-            executor_ref=EXECUTOR,
+            binding=_binding(ActionName.MARK_OPERATOR_REQUIRED),
         )
 
         with self.assertRaises(OutboxPermanentError):
@@ -369,7 +423,7 @@ class MarkOperatorRequiredExecutorTests(unittest.TestCase):
     def test_an_expired_handoff_is_a_permanent_outbox_failure(self) -> None:
         executor = MarkOperatorRequiredExecutor(
             handoff=_Handoff(error=MutationDeadlineExpired("expired")),
-            executor_ref=EXECUTOR,
+            binding=_binding(ActionName.MARK_OPERATOR_REQUIRED),
         )
 
         with self.assertRaises(OutboxPermanentError):
@@ -378,7 +432,7 @@ class MarkOperatorRequiredExecutorTests(unittest.TestCase):
     def test_a_transient_handoff_conflict_requests_bounded_retry(self) -> None:
         executor = MarkOperatorRequiredExecutor(
             handoff=_Handoff(error=MutationTransientError("write conflict")),
-            executor_ref=EXECUTOR,
+            binding=_binding(ActionName.MARK_OPERATOR_REQUIRED),
         )
 
         with self.assertRaises(OutboxExecutionError):
@@ -388,7 +442,7 @@ class MarkOperatorRequiredExecutorTests(unittest.TestCase):
         command = _command(ActionName.MARK_OPERATOR_REQUIRED)
         executor = MarkOperatorRequiredExecutor(
             handoff=_Handoff(committed_at=command.deadline_at + timedelta(microseconds=1)),
-            executor_ref=EXECUTOR,
+            binding=_binding(ActionName.MARK_OPERATOR_REQUIRED),
         )
 
         with self.assertRaises(OutboxPermanentError):
@@ -397,7 +451,7 @@ class MarkOperatorRequiredExecutorTests(unittest.TestCase):
     def test_an_already_flagged_conversation_is_not_mutated_again(self) -> None:
         executor = MarkOperatorRequiredExecutor(
             handoff=_Handoff(applied=False),
-            executor_ref=EXECUTOR,
+            binding=_binding(ActionName.MARK_OPERATOR_REQUIRED),
         )
 
         receipt = executor.execute(_command(ActionName.MARK_OPERATOR_REQUIRED), now=NOW)
@@ -408,7 +462,7 @@ class MarkOperatorRequiredExecutorTests(unittest.TestCase):
     def test_a_stale_conversation_revision_is_refused(self) -> None:
         executor = MarkOperatorRequiredExecutor(
             handoff=_Handoff(before_revision=6),
-            executor_ref=EXECUTOR,
+            binding=_binding(ActionName.MARK_OPERATOR_REQUIRED),
         )
 
         receipt = executor.execute(_command(ActionName.MARK_OPERATOR_REQUIRED), now=NOW)
@@ -420,7 +474,9 @@ class MarkOperatorRequiredExecutorTests(unittest.TestCase):
 class StoreReplyExecutorTests(unittest.TestCase):
     def test_a_reply_is_stored_under_its_own_command_and_receipt(self) -> None:
         replies = _Replies()
-        executor = StoreReplyExecutor(replies=replies, executor_ref=EXECUTOR)
+        executor = StoreReplyExecutor(
+            replies=replies, binding=_binding(ActionName.STORE_REPLY)
+        )
         command = _command(ActionName.STORE_REPLY)
 
         receipt = executor.execute(command, now=NOW)
@@ -435,7 +491,7 @@ class StoreReplyExecutorTests(unittest.TestCase):
     def test_a_newer_conversation_revision_is_after_the_minimum_not_stale(self) -> None:
         executor = StoreReplyExecutor(
             replies=_Replies(before_revision=9),
-            executor_ref=EXECUTOR,
+            binding=_binding(ActionName.STORE_REPLY),
         )
 
         receipt = executor.execute(_command(ActionName.STORE_REPLY), now=NOW)
@@ -449,11 +505,11 @@ class StoreReplyExecutorTests(unittest.TestCase):
         reply_command = _command(ActionName.STORE_REPLY)
         handoff_receipt = MarkOperatorRequiredExecutor(
             handoff=_Handoff(),
-            executor_ref=EXECUTOR,
+            binding=_binding(ActionName.MARK_OPERATOR_REQUIRED),
         ).execute(handoff_command, now=NOW)
         reply_receipt = StoreReplyExecutor(
             replies=_Replies(),
-            executor_ref=EXECUTOR,
+            binding=_binding(ActionName.STORE_REPLY),
         ).execute(reply_command, now=NOW)
 
         self.assertNotEqual(handoff_command.idempotency_key, reply_command.idempotency_key)
@@ -461,7 +517,9 @@ class StoreReplyExecutorTests(unittest.TestCase):
         self.assertNotEqual(handoff_receipt.command_ref, reply_receipt.command_ref)
 
     def test_a_replayed_reply_is_not_stored_twice(self) -> None:
-        executor = StoreReplyExecutor(replies=_Replies(applied=False), executor_ref=EXECUTOR)
+        executor = StoreReplyExecutor(
+            replies=_Replies(applied=False), binding=_binding(ActionName.STORE_REPLY)
+        )
 
         receipt = executor.execute(_command(ActionName.STORE_REPLY), now=NOW)
 
@@ -471,7 +529,9 @@ class StoreReplyExecutorTests(unittest.TestCase):
     def test_exact_replay_recreates_the_original_completed_receipt(self) -> None:
         command = _command(ActionName.STORE_REPLY)
         replies = _Replies(committed_at=NOW)
-        executor = StoreReplyExecutor(replies=replies, executor_ref=EXECUTOR)
+        executor = StoreReplyExecutor(
+            replies=replies, binding=_binding(ActionName.STORE_REPLY)
+        )
 
         first = executor.execute(command, now=NOW)
         replayed = executor.execute(command, now=NOW + timedelta(minutes=5))
@@ -482,7 +542,7 @@ class StoreReplyExecutorTests(unittest.TestCase):
     def test_a_rebound_delivery_key_is_a_permanent_outbox_failure(self) -> None:
         executor = StoreReplyExecutor(
             replies=_Replies(error=ReplyReplayConflict("conflict")),
-            executor_ref=EXECUTOR,
+            binding=_binding(ActionName.STORE_REPLY),
         )
 
         with self.assertRaises(OutboxPermanentError):
@@ -491,7 +551,7 @@ class StoreReplyExecutorTests(unittest.TestCase):
     def test_an_expired_reply_is_a_permanent_outbox_failure(self) -> None:
         executor = StoreReplyExecutor(
             replies=_Replies(error=MutationDeadlineExpired("expired")),
-            executor_ref=EXECUTOR,
+            binding=_binding(ActionName.STORE_REPLY),
         )
 
         with self.assertRaises(OutboxPermanentError):
@@ -501,7 +561,7 @@ class StoreReplyExecutorTests(unittest.TestCase):
         command = _command(ActionName.STORE_REPLY)
         executor = StoreReplyExecutor(
             replies=_Replies(committed_at=command.deadline_at + timedelta(microseconds=1)),
-            executor_ref=EXECUTOR,
+            binding=_binding(ActionName.STORE_REPLY),
         )
 
         with self.assertRaises(OutboxPermanentError):

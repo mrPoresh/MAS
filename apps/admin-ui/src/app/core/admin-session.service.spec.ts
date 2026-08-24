@@ -23,6 +23,20 @@ describe('AdminSessionService', () => {
     expect(service.configured()).toBe(true);
     expect(storage.getItem('mas.admin.bearer')).toBe('secret-token');
     expect(storage.getItem('mas.admin.tenant')).toBe('tenant-a');
+    expect(service.adminRole()).toBe('tester');
+  });
+
+  it('persists only a bounded tester or owner role and defaults closed', () => {
+    expect(service.adminRole()).toBe('tester');
+
+    service.setAdminRole('owner');
+
+    expect(service.adminRole()).toBe('owner');
+    expect(storage.getItem('mas.admin.role')).toBe('owner');
+    expect(() => service.setAdminRole('administrator' as never)).toThrow(
+      'Admin role must be tester or owner',
+    );
+    expect(service.adminRole()).toBe('owner');
   });
 
   it('clears all session material', () => {
@@ -32,6 +46,7 @@ describe('AdminSessionService', () => {
 
     expect(service.configured()).toBe(false);
     expect(service.bearerToken()).toBe('');
+    expect(service.adminRole()).toBe('tester');
     expect(storage.length).toBe(0);
   });
 });

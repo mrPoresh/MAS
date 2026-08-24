@@ -13,7 +13,6 @@ from intent_platform.application.action_pipeline import ActionPipeline
 from intent_platform.application.action_proposer import ActionProposer
 from intent_platform.application.default_action_policies import (
     DENY_BY_DEFAULT_POLICY_REF,
-    DefaultActingScenarioRepository,
     default_action_dependency_lock,
     default_action_policy_catalog,
 )
@@ -33,7 +32,6 @@ from intent_platform.application.evidence_tool_handlers import (
 )
 from intent_platform.application.model_gateway import ModelGateway
 from intent_platform.application.outbox import (
-    ActionExecutionPort,
     ActionOutboxWorker,
     OutboxPermanentError,
 )
@@ -50,9 +48,11 @@ from intent_platform.application.read_only_runtime import ReadOnlyIntentRuntime
 from intent_platform.application.read_only_verifier import DeterministicReadOnlyVerifier
 from intent_platform.application.read_planner import ReadPlanner, ScenarioResolver
 from intent_platform.application.run_launch_worker import RunLaunchWorker
+from intent_platform.application.scenario_versions import ACTION_RUNTIME_ASSIGNMENT
 from intent_platform.application.turn_run_launcher import RunLaunchError, TurnRunLauncher
 from intent_platform.application.understanding_runtime import UnderstandingRuntime
-from intent_platform.domain.context import RunContext
+from intent_platform.domain.base import VersionedRef
+from intent_platform.domain.context import ActionBindingLock, DependencyLock, RunContext
 from intent_platform.domain.enums import ActionName
 from intent_platform.domain.execution import ActionCommand, ExecutionReceipt
 from intent_platform.storage.evidence_readers import ScopedEvidenceReader
@@ -71,6 +71,7 @@ from intent_platform.storage.mongo_run_context import (
     MongoRunConversations,
 )
 from intent_platform.storage.mongo_runs import MongoSealedTurnRepository
+from intent_platform.storage.mongo_scenarios import MongoScenarioVersionRepository
 
 # No live emergency deny source exists yet. The policy engine and the commit
 # boundary must agree on the epoch, so both read this one constant.
@@ -102,12 +103,14 @@ class ActingRuntimeFactory:
         database: _Database,
         shared_client: _Client,
         gateway: ModelGateway,
+        scenarios: MongoScenarioVersionRepository,
         model_name: str,
         max_output_tokens: int = 2_048,
     ) -> None:
         self._database = database
         self._shared_client = shared_client
         self._gateway = gateway
+        self._scenarios = scenarios
         self._model_name = model_name
         self._max_output_tokens = max_output_tokens
 
@@ -153,10 +156,7 @@ class ActingRuntimeFactory:
         return ReadOnlyIntentRuntime(
             understanding=UnderstandingRuntime(gateway=self._gateway, reservations=budget),
             resolver=ScenarioResolver(
-                DefaultActingScenarioRepository(
-                    model_name=self._model_name,
-                    max_output_tokens=self._max_output_tokens,
-                )
+                self._scenarios
             ),
             planner=ReadPlanner(registry),
             executor=ReadExecutor(registry, budget),
@@ -168,17 +168,46 @@ class ActingRuntimeFactory:
         )
 
 
-class RoutingActionExecutor:
-    """Dispatch one command to the executor bound to its action, and only that one."""
+class BoundActionExecutionPort(Protocol):
+    """Executor with one immutable, code-published action binding."""
 
-    def __init__(self, executors: dict[ActionName, ActionExecutionPort]) -> None:
+    @property
+    def binding(self) -> ActionBindingLock: ...
+
+    def execute(self, command: ActionCommand, *, now: datetime) -> ExecutionReceipt: ...
+
+
+class RoutingActionExecutor:
+    """Dispatch only through the command's exact versioned action binding."""
+
+    def __init__(self, executors: dict[VersionedRef, BoundActionExecutionPort]) -> None:
         self._executors = dict(executors)
+        for binding_ref, executor in self._executors.items():
+            if binding_ref != executor.binding.binding_ref:
+                raise ValueError("executor registry key must equal its exact action binding")
 
     def execute(self, command: ActionCommand, *, now: Any) -> ExecutionReceipt:
-        executor = self._executors.get(command.action)
+        if not isinstance(command, ActionCommand):
+            raise OutboxPermanentError("action router requires a strict ActionCommand")
+        executor = self._executors.get(command.action_binding_ref)
         if executor is None:
-            raise OutboxPermanentError(f"no executor is bound to {command.action.value}")
-        return executor.execute(command, now=now)
+            raise OutboxPermanentError(
+                "no executor is bound to the command's exact action binding"
+            )
+        binding = executor.binding
+        if command.action != binding.action or command.action_ref != binding.action_ref:
+            raise OutboxPermanentError(
+                "command action does not match its registered action binding"
+            )
+        receipt = executor.execute(command, now=now)
+        if (
+            receipt.action_binding_ref != binding.binding_ref
+            or receipt.executor_ref != binding.executor_ref
+        ):
+            raise OutboxPermanentError(
+                "executor receipt contradicts its registered action binding"
+            )
+        return receipt
 
 
 class _LaunchRunBudget:
@@ -212,15 +241,24 @@ def build_run_launch_worker(
 ) -> RunLaunchWorker:
     """Compose the sealed-turn launcher and the action path behind it."""
 
-    scenarios = DefaultActingScenarioRepository(model_name=model_name)
+    scenarios = MongoScenarioVersionRepository(
+        cast(Any, database),
+        cast(Any, shared_client),
+        tenant_id=tenant_id,
+        assignment_key=ACTION_RUNTIME_ASSIGNMENT,
+    )
     launcher = TurnRunLauncher(
         runtimes=ActingRuntimeFactory(
             database=database,
             shared_client=shared_client,
             gateway=gateway,
+            scenarios=scenarios,
             model_name=model_name,
         ),
-        dependency_lock_factory=lambda: default_action_dependency_lock(model_name),
+        dependency_lock_factory=lambda *, tenant_id: _active_dependency_lock(
+            scenarios,
+            tenant_id,
+        ),
         revisions=MongoConversationRevisions(
             cast(Any, database),
             tenant_id=tenant_id,
@@ -260,6 +298,21 @@ def build_run_launch_worker(
     )
 
 
+def _active_dependency_lock(
+    scenarios: MongoScenarioVersionRepository,
+    tenant_id: str,
+) -> DependencyLock:
+    if tenant_id != scenarios.tenant_id:
+        raise RunLaunchError("active scenario lookup crossed tenant scope")
+    try:
+        definition = scenarios.get_active_definition()
+    except Exception:
+        raise RunLaunchError("active scenario storage is unavailable") from None
+    if definition is None:
+        raise RunLaunchError("active scenario assignment is unavailable")
+    return definition.dependency_lock
+
+
 def build_outbox_worker(
     *,
     database: _Database,
@@ -288,27 +341,29 @@ def build_outbox_worker(
     )
     lock = default_action_dependency_lock()
     bindings = {binding.action: binding for binding in lock.action_bindings}
-    executors: dict[ActionName, ActionExecutionPort] = {
-        ActionName.REQUEST_BONUS: RequestBonusExecutor(
+    executors: tuple[BoundActionExecutionPort, ...] = (
+        RequestBonusExecutor(
             roles=roles,
-            executor_ref=bindings[ActionName.REQUEST_BONUS].executor_ref,
+            binding=bindings[ActionName.REQUEST_BONUS],
         ),
-        ActionName.MARK_OPERATOR_REQUIRED: MarkOperatorRequiredExecutor(
+        MarkOperatorRequiredExecutor(
             handoff=handoff,
-            executor_ref=bindings[ActionName.MARK_OPERATOR_REQUIRED].executor_ref,
+            binding=bindings[ActionName.MARK_OPERATOR_REQUIRED],
         ),
-        ActionName.STORE_REPLY: StoreReplyExecutor(
+        StoreReplyExecutor(
             replies=replies,
-            executor_ref=bindings[ActionName.STORE_REPLY].executor_ref,
+            binding=bindings[ActionName.STORE_REPLY],
         ),
-    }
+    )
     return ActionOutboxWorker(
         MongoActionOutboxRepository(
             cast(Any, database),
             cast(Any, shared_client),
             tenant_id=tenant_id,
         ),
-        RoutingActionExecutor(executors),
+        RoutingActionExecutor(
+            {executor.binding.binding_ref: executor for executor in executors}
+        ),
         worker_id=worker_id,
         lease_duration=lease_duration,
         base_retry_delay=retry_delay,

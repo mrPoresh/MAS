@@ -13,6 +13,16 @@ if (!/^[A-Za-z0-9_-]+$/.test(databaseName)) {
 // is dropped first. A fresh deployment simply has nothing to drop.
 const supersededIndexes = {
   turn_snapshots: ["ix_turn_snapshots_tenant_launch_lease"],
+  scenario_versions: [
+    "uq_scenario_versions_tenant_key",
+    "uq_scenario_versions_tenant_ref",
+    "ix_scenario_versions_tenant_state_updated",
+  ],
+  scenario_lifecycle_receipts: [
+    "uq_scenario_lifecycle_tenant_idempotency",
+    "uq_scenario_lifecycle_tenant_command",
+    "ix_scenario_lifecycle_tenant_scenario_completed",
+  ],
 };
 
 const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));

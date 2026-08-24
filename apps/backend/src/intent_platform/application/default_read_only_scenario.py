@@ -263,7 +263,10 @@ def default_read_capabilities() -> tuple[ScenarioReadCapability, ...]:
 def default_dependency_lock(
     model_name: str = DEFAULT_MODEL_NAME,
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+    *,
+    tenant_id: str | None = None,
 ) -> DependencyLock:
+    del tenant_id
     return DependencyLock(
         scenario=default_scenario_ref(model_name, max_output_tokens),
         prompt_bundle=DEFAULT_PROMPT_REF,

@@ -47,7 +47,7 @@ class ReadOnlyRuntimeFactory(Protocol):
 
 
 class DependencyLockFactory(Protocol):
-    def __call__(self) -> DependencyLock: ...
+    def __call__(self, *, tenant_id: str) -> DependencyLock: ...
 
 
 class PreparedRun(ContractModel):
@@ -132,7 +132,7 @@ class TurnRunLauncher:
         if snapshot.high_watermark != snapshot.conversation_revision:
             raise RunLaunchError("sealed turn does not pin an exact conversation revision")
         observed_at = observed_at.astimezone(UTC)
-        lock = self._dependency_lock_factory()
+        lock = self._dependency_lock_factory(tenant_id=snapshot.tenant_id)
         run_id = "run-" + fingerprint_text(
             chr(31).join((snapshot.tenant_id, snapshot.turn_id))
         )[:32]

@@ -1,9 +1,10 @@
 import { TestBed } from '@angular/core/testing';
-import { Observable, of, Subject } from 'rxjs';
+import { Observable, of, Subject, throwError } from 'rxjs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AdminApiService } from '../core/admin-api.service';
 import {
+  AdminScenarioLifecycleResponse,
   ScenarioCompilationResponse,
   ScenarioCompilerCatalog,
   ScenarioDraft,
@@ -162,23 +163,91 @@ const REJECTED: ScenarioCompilationResponse = {
   scenario: null,
 };
 
+const SAVED_DRAFT: AdminScenarioLifecycleResponse = {
+  receipt: {
+    receipt_id: 'scenario-receipt-1',
+    tenant_id: 'tenant-a',
+    command_ref: {
+      artifact_id: 'scenario-command-1',
+      artifact_kind: 'scenario_lifecycle_command',
+      tenant_id: 'tenant-a',
+      fingerprint: '9'.repeat(64),
+    },
+    operation: 'create_draft',
+    scenario_ref: SCENARIO_REF,
+    idempotency_key: 'server-echoes-key',
+    status: 'completed',
+    before_revision: 0,
+    after_revision: 1,
+    result_fingerprint: '8'.repeat(64),
+    result_code: 'scenario_lifecycle_completed',
+    completed_at: '2026-08-24T12:01:00Z',
+  },
+  version: {
+    schema_version: '1.0',
+    tenant_id: 'tenant-a',
+    lane: 'read-runtime',
+    provenance: 'authority-free',
+    definition: COMPILED.scenario!,
+    definition_fingerprint: '7'.repeat(64),
+    record_fingerprint: '8'.repeat(64),
+    lifecycle_status: 'inactive',
+    publication_status: 'draft',
+    state_revision: 1,
+    created_at: '2026-08-24T12:01:00Z',
+    updated_at: '2026-08-24T12:01:00Z',
+  },
+};
+
+const savedDraft = (idempotencyKey: string): AdminScenarioLifecycleResponse => ({
+  ...SAVED_DRAFT,
+  receipt: { ...SAVED_DRAFT.receipt, idempotency_key: idempotencyKey },
+});
+
+const definitiveDraftFailure = (
+  idempotencyKey: string,
+): AdminScenarioLifecycleResponse => ({
+  receipt: {
+    ...savedDraft(idempotencyKey).receipt,
+    status: 'failed',
+    after_revision: 0,
+    result_fingerprint: null,
+    result_code: 'scenario_version_already_exists',
+  },
+  version: null,
+});
+
 describe('ScenarioEditorPage', () => {
   const getScenarioEditorCatalog = vi.fn<() => Observable<ScenarioCompilerCatalog>>();
   const compileScenarioDraft = vi.fn<
     (payload: ScenarioDraft) => Observable<ScenarioCompilationResponse>
   >();
+  const createScenarioDraft = vi.fn<
+    (
+      payload: ScenarioDraft,
+      idempotencyKey: string,
+    ) => Observable<AdminScenarioLifecycleResponse>
+  >();
 
   beforeEach(() => {
     getScenarioEditorCatalog.mockReset();
     compileScenarioDraft.mockReset();
+    createScenarioDraft.mockReset();
     getScenarioEditorCatalog.mockReturnValue(of(CATALOG));
     compileScenarioDraft.mockReturnValue(of(COMPILED));
+    createScenarioDraft.mockImplementation((_payload, idempotencyKey) =>
+      of(savedDraft(idempotencyKey)),
+    );
     TestBed.configureTestingModule({
       imports: [ScenarioEditorPage],
       providers: [
         {
           provide: AdminApiService,
-          useValue: { getScenarioEditorCatalog, compileScenarioDraft },
+          useValue: {
+            getScenarioEditorCatalog,
+            compileScenarioDraft,
+            createScenarioDraft,
+          },
         },
         { provide: SESSION_STORAGE, useValue: new MemoryStorage() },
       ],
@@ -370,6 +439,145 @@ describe('ScenarioEditorPage', () => {
     expect((fixture.nativeElement as HTMLElement).textContent).toContain(
       'read_bindings › 0 › purpose',
     );
+  });
+
+  it('lets a tester persist only the structured draft after a successful compile', () => {
+    const fixture = configuredFixture();
+    fixture.detectChanges();
+    const page = fixture.componentInstance;
+    page.toggleIntent('bonus_eligibility');
+    page.addBinding();
+
+    page.compile();
+    page.saveDraft();
+
+    expect(TestBed.inject(AdminSessionService).adminRole()).toBe('tester');
+    expect(createScenarioDraft).toHaveBeenCalledTimes(1);
+    const [payload, idempotencyKey] = createScenarioDraft.mock.calls[0]!;
+    expect(payload).toEqual(compileScenarioDraft.mock.calls[0]![0]);
+    expect(payload).not.toHaveProperty('tenant_id');
+    expect(payload).not.toHaveProperty('role');
+    expect(payload).not.toHaveProperty('publication_status');
+    expect(idempotencyKey).toMatch(/^scenario-draft-[0-9a-f-]{36}$/);
+    expect(page.draftSaveReceipt()?.receipt_id).toBe(SAVED_DRAFT.receipt.receipt_id);
+    expect(page.draftSaveReceipt()?.idempotency_key).toBe(idempotencyKey);
+  });
+
+  it('reuses the draft idempotency key after a transport failure', () => {
+    createScenarioDraft
+      .mockReturnValueOnce(throwError(() => new Error('network failed')))
+      .mockImplementationOnce((_payload, idempotencyKey) =>
+        of(savedDraft(idempotencyKey)),
+      );
+    const fixture = configuredFixture();
+    fixture.detectChanges();
+    const page = fixture.componentInstance;
+    page.toggleIntent('bonus_eligibility');
+    page.addBinding();
+    page.compile();
+
+    page.saveDraft();
+    page.saveDraft();
+
+    expect(createScenarioDraft).toHaveBeenCalledTimes(2);
+    expect(createScenarioDraft.mock.calls[1]![1]).toBe(
+      createScenarioDraft.mock.calls[0]![1],
+    );
+    expect(page.draftSaveReceipt()?.receipt_id).toBe(SAVED_DRAFT.receipt.receipt_id);
+  });
+
+  it('uses a new draft key after a definitive non-completed receipt', () => {
+    createScenarioDraft
+      .mockImplementationOnce((_payload, idempotencyKey) =>
+        of(definitiveDraftFailure(idempotencyKey)),
+      )
+      .mockImplementationOnce((_payload, idempotencyKey) =>
+        of(savedDraft(idempotencyKey)),
+      );
+    const fixture = configuredFixture();
+    fixture.detectChanges();
+    const page = fixture.componentInstance;
+    page.toggleIntent('bonus_eligibility');
+    page.addBinding();
+    page.compile();
+
+    page.saveDraft();
+    page.saveDraft();
+
+    expect(createScenarioDraft).toHaveBeenCalledTimes(2);
+    expect(createScenarioDraft.mock.calls[1]![1]).not.toBe(
+      createScenarioDraft.mock.calls[0]![1],
+    );
+    expect(page.draftSaveReceipt()?.status).toBe('completed');
+  });
+
+  it.each([
+    [
+      'before revision',
+      (response: AdminScenarioLifecycleResponse) => ({
+        ...response,
+        receipt: { ...response.receipt, before_revision: 1 },
+      }),
+    ],
+    [
+      'revision jump',
+      (response: AdminScenarioLifecycleResponse) => ({
+        ...response,
+        receipt: { ...response.receipt, after_revision: 2 },
+        version: { ...response.version!, state_revision: 2 },
+      }),
+    ],
+    [
+      'result fingerprint',
+      (response: AdminScenarioLifecycleResponse) => ({
+        ...response,
+        version: { ...response.version!, record_fingerprint: '0'.repeat(64) },
+      }),
+    ],
+    [
+      'runtime lane',
+      (response: AdminScenarioLifecycleResponse) => ({
+        ...response,
+        version: { ...response.version!, lane: 'action-runtime' as never },
+      }),
+    ],
+  ])('rejects a saved draft response with mismatched %s', (_label, mutate) => {
+    createScenarioDraft.mockImplementationOnce((_payload, idempotencyKey) =>
+      of(mutate(savedDraft(idempotencyKey))),
+    );
+    const fixture = configuredFixture();
+    fixture.detectChanges();
+    const page = fixture.componentInstance;
+    page.toggleIntent('bonus_eligibility');
+    page.addBinding();
+    page.compile();
+
+    page.saveDraft();
+
+    expect(page.draftSaveReceipt()).toBeNull();
+    expect(page.draftSaveError()).toContain('invalid');
+  });
+
+  it('drops a draft storage receipt that arrives after the tenant changes', () => {
+    const pending = new Subject<AdminScenarioLifecycleResponse>();
+    createScenarioDraft.mockReturnValue(pending);
+    const fixture = configuredFixture();
+    fixture.detectChanges();
+    const page = fixture.componentInstance;
+    page.toggleIntent('bonus_eligibility');
+    page.addBinding();
+    page.compile();
+    page.saveDraft();
+
+    getScenarioEditorCatalog.mockReturnValue(
+      of({ ...CATALOG, tenant_id: 'tenant-b' }),
+    );
+    TestBed.inject(AdminSessionService).setTenant('tenant-b');
+    fixture.detectChanges();
+    pending.next(SAVED_DRAFT);
+
+    expect(page.savingDraft()).toBe(false);
+    expect(page.draftSaveReceipt()).toBeNull();
   });
 
   it('resets on a tenant switch and ignores the stale catalog response', () => {

@@ -23,6 +23,7 @@ ArtifactKind = Annotated[
 class ScenarioLifecycleStatus(StrEnum):
     ACTIVE = "active"
     INACTIVE = "inactive"
+    REVOKED = "revoked"
 
 
 class ScenarioPublicationStatus(StrEnum):

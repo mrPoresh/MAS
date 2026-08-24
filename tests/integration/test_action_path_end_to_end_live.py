@@ -20,6 +20,7 @@ from typing import Any
 from uuid import uuid4
 
 from bson import Decimal128
+from intent_platform.application.default_action_policies import default_action_scenario
 from intent_platform.application.model_gateway import (
     DeterministicFakeModelGateway,
     ModelUsageMetadata,
@@ -29,9 +30,22 @@ from intent_platform.application.outbox import (
     OutboxTickDisposition,
 )
 from intent_platform.application.run_launch_worker import RunLaunchTickDisposition
+from intent_platform.application.scenario_lifecycle import (
+    ScenarioLifecycleApplicationService,
+)
+from intent_platform.application.scenario_versions import (
+    ACTION_RUNTIME_ASSIGNMENT,
+    immutable_scenario_definition,
+)
 from intent_platform.application.turn_worker import (
     TurnAssemblyTickDisposition,
     TurnAssemblyWorker,
+)
+from intent_platform.domain.base import VersionedRef, fingerprint_text
+from intent_platform.domain.enums import ReceiptStatus
+from intent_platform.domain.scenario_lifecycle import (
+    ScenarioAdminPrincipal,
+    ScenarioAdminRole,
 )
 from intent_platform.storage.identity import UserRecord, user_document_payload
 from intent_platform.storage.ingress_models import (
@@ -39,6 +53,7 @@ from intent_platform.storage.ingress_models import (
     TrustedIdentityPin,
 )
 from intent_platform.storage.mongo_ingress import MongoIngressRepository
+from intent_platform.storage.mongo_scenarios import MongoScenarioVersionRepository
 from intent_platform.worker.action_path import (
     build_outbox_worker,
     build_run_launch_worker,
@@ -64,6 +79,9 @@ TOUCHED_COLLECTIONS = (
     "action_commands",
     "action_mutations",
     "execution_receipts",
+    "scenario_versions",
+    "scenario_assignments",
+    "scenario_lifecycle_receipts",
 )
 
 
@@ -140,6 +158,53 @@ class LiveActionPathEndToEndTests(unittest.TestCase):
             payload[field] = Decimal128(str(payload[field]))
         self.database["users"].insert_one(payload)
 
+    def _seed_action_scenario(self, now: datetime) -> None:
+        repository = MongoScenarioVersionRepository(
+            self.database,
+            self.client,
+            tenant_id=self.tenant_id,
+            assignment_key=ACTION_RUNTIME_ASSIGNMENT,
+        )
+        service = ScenarioLifecycleApplicationService(
+            store_factory=lambda tenant_id: repository
+        )
+        principal = ScenarioAdminPrincipal(
+            tenant_id=self.tenant_id,
+            actor_id="live-e2e-owner",
+            role=ScenarioAdminRole.OWNER,
+            authenticator_ref=VersionedRef(
+                kind="authenticator",
+                definition_id="live-e2e",
+                version="1.0.0",
+                fingerprint=fingerprint_text("authenticator:live-e2e:1.0.0"),
+            ),
+            authenticated_at=now,
+        )
+        definition = immutable_scenario_definition(
+            default_action_scenario(self.tenant_id, model_name="gpt-5.6-luna")
+        )
+        created = service.create_draft(
+            principal=principal,
+            definition=definition,
+            idempotency_key="live-e2e-create-action-scenario",
+            now=now,
+        )
+        published = service.publish(
+            principal=principal,
+            scenario_ref=definition.scenario_ref,
+            expected_revision=created.after_revision,
+            idempotency_key="live-e2e-publish-action-scenario",
+            now=now,
+        )
+        activated = service.activate(
+            principal=principal,
+            scenario_ref=definition.scenario_ref,
+            expected_revision=published.after_revision,
+            idempotency_key="live-e2e-activate-action-scenario",
+            now=now,
+        )
+        self.assertEqual(ReceiptStatus.COMPLETED, activated.status)
+
     def test_bonus_request_reaches_one_truthful_outbound_reply(self) -> None:
         self._drive_action(
             message_text="Хочу получить бонус",
@@ -166,6 +231,7 @@ class LiveActionPathEndToEndTests(unittest.TestCase):
     ) -> None:
         now = datetime.now(UTC).replace(microsecond=0)
         self._seed_subject(now)
+        self._seed_action_scenario(now)
 
         ingress = MongoIngressRepository(
             self.database,

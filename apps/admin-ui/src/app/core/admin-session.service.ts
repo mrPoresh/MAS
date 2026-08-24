@@ -2,6 +2,9 @@ import { Injectable, InjectionToken, computed, inject, signal } from '@angular/c
 
 const TOKEN_KEY = 'mas.admin.bearer';
 const TENANT_KEY = 'mas.admin.tenant';
+const ROLE_KEY = 'mas.admin.role';
+
+export type AdminRole = 'tester' | 'owner';
 
 export const SESSION_STORAGE = new InjectionToken<Storage>('SESSION_STORAGE', {
   factory: () => globalThis.sessionStorage,
@@ -12,8 +15,12 @@ export class AdminSessionService {
   private readonly storage = inject(SESSION_STORAGE);
   private readonly tokenState = signal(this.storage.getItem(TOKEN_KEY) ?? '');
   private readonly tenantState = signal(this.storage.getItem(TENANT_KEY) ?? '');
+  private readonly roleState = signal<AdminRole>(
+    this.storage.getItem(ROLE_KEY) === 'owner' ? 'owner' : 'tester',
+  );
 
   readonly tenantId = this.tenantState.asReadonly();
+  readonly adminRole = this.roleState.asReadonly();
   readonly configured = computed(
     () => this.tokenState().length > 0 && this.tenantState().length > 0,
   );
@@ -40,10 +47,20 @@ export class AdminSessionService {
     this.storage.setItem(TOKEN_KEY, value);
   }
 
+  setAdminRole(role: AdminRole): void {
+    if (role !== 'tester' && role !== 'owner') {
+      throw new Error('Admin role must be tester or owner');
+    }
+    this.roleState.set(role);
+    this.storage.setItem(ROLE_KEY, role);
+  }
+
   clear(): void {
     this.tokenState.set('');
     this.tenantState.set('');
+    this.roleState.set('tester');
     this.storage.removeItem(TOKEN_KEY);
     this.storage.removeItem(TENANT_KEY);
+    this.storage.removeItem(ROLE_KEY);
   }
 }

@@ -61,6 +61,17 @@ const DETAIL: AdminConversationDetail = {
       reason_code: 'read_only_run_completed',
       action: null,
       response_text: 'Статус последней выплаты: отменена.',
+      delivery: {
+        status: 'missing',
+        reason_code: 'receipt_backed_delivery_not_requested',
+        child_run_id: null,
+        receipt_id: null,
+        message_id: null,
+        message_sequence: null,
+        text: null,
+        language: null,
+        delivered_at: null,
+      },
       created_at: '2026-08-17T12:01:00Z',
     },
   ],
@@ -108,6 +119,33 @@ describe('ConversationsPage', () => {
     expect(page.detail()?.messages.length).toBe(1);
     expect(page.detail()?.runs[0].run_id).toBe('run-1');
     expect(page.selectedId()).toBe('conversation-1');
+  });
+
+  it('does not expose an outbound row without exact delivered proof', () => {
+    const unprovenOutbound = {
+      message_id: 'message-unproven',
+      sequence: 2,
+      direction: 'outbound' as const,
+      text: 'Receipt не завершён.',
+      language: 'ru',
+      created_at: '2026-08-17T12:00:05Z',
+    };
+    getConversation.mockReturnValueOnce(
+      of({
+        ...DETAIL,
+        messages: [...DETAIL.messages, unprovenOutbound],
+      } satisfies AdminConversationDetail),
+    );
+    const page = configured();
+
+    page.select(SUMMARY);
+
+    expect(page.visibleMessages().map((message) => message.message_id)).not.toContain(
+      unprovenOutbound.message_id,
+    );
+    expect(page.visibleMessages().map((message) => message.text)).not.toContain(
+      unprovenOutbound.text,
+    );
   });
 
   it('refuses a detail that belongs to another tenant', () => {

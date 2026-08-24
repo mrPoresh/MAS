@@ -2,7 +2,7 @@ import { Component, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
 
-import { AdminSessionService } from './core/admin-session.service';
+import { AdminRole, AdminSessionService } from './core/admin-session.service';
 import { RUNTIME_CONFIG } from './core/runtime-config';
 
 @Component({
@@ -28,19 +28,25 @@ import { RUNTIME_CONFIG } from './core/runtime-config';
             <span aria-hidden="true">02</span> Test users
           </a>
           <a routerLink="/catalogs" routerLinkActive="active">
-            <span aria-hidden="true">03</span> Catalogs
+            <span aria-hidden="true">03</span> Promotions
+          </a>
+          <a routerLink="/bonuses" routerLinkActive="active">
+            <span aria-hidden="true">04</span> Bonus catalog
           </a>
           <a routerLink="/conversations" routerLinkActive="active">
-            <span aria-hidden="true">04</span> Conversations
+            <span aria-hidden="true">05</span> Conversations
           </a>
           <a routerLink="/chat" routerLinkActive="active">
-            <span aria-hidden="true">05</span> Live chat
+            <span aria-hidden="true">06</span> Live chat
           </a>
           <a routerLink="/simulator" routerLinkActive="active">
-            <span aria-hidden="true">06</span> Simulator
+            <span aria-hidden="true">07</span> Simulator
           </a>
           <a routerLink="/scenario-editor" routerLinkActive="active">
-            <span aria-hidden="true">07</span> Scenario editor
+            <span aria-hidden="true">08</span> Scenario editor
+          </a>
+          <a routerLink="/scenario-lifecycle" routerLinkActive="active">
+            <span aria-hidden="true">09</span> Scenario versions
           </a>
         </nav>
 
@@ -60,6 +66,19 @@ import { RUNTIME_CONFIG } from './core/runtime-config';
               <button type="submit" title="Apply tenant scope">Apply</button>
             </div>
           </form>
+          <label for="shell-role">Admin UI mode</label>
+          <select
+            id="shell-role"
+            name="role"
+            [ngModel]="session.adminRole()"
+            (ngModelChange)="applyRole($event)"
+          >
+            <option value="tester">Tester view · draft/test</option>
+            <option value="owner">Owner controls · publish/activate</option>
+          </select>
+          <small class="authority-note">
+            The credential determines server authority; this UI mode cannot elevate access.
+          </small>
           @if (tenantError()) {
             <p class="mini-error" role="alert">{{ tenantError() }}</p>
           }
@@ -167,6 +186,21 @@ import { RUNTIME_CONFIG } from './core/runtime-config';
       background: #16242c;
       color: white;
     }
+    .tenant-switcher select {
+      width: 100%;
+      margin-top: 0;
+      margin-bottom: 10px;
+      border-color: #3a4a53;
+      background: #16242c;
+      color: white;
+    }
+    .authority-note {
+      display: block;
+      margin: -2px 0 10px;
+      color: #8fa0ab;
+      font-size: 10px;
+      line-height: 1.4;
+    }
     .tenant-control button {
       border: 1px solid #53646e;
       border-left: 0;
@@ -227,5 +261,9 @@ export class AppComponent {
         error instanceof Error ? error.message : 'Unable to change tenant',
       );
     }
+  }
+
+  applyRole(role: AdminRole): void {
+    this.session.setAdminRole(role);
   }
 }

@@ -24,6 +24,7 @@ from intent_platform.storage.mongo_seed import (
 IDENTITY_FIELDS = {
     "users": "user_id",
     "promotions": "promotion_id",
+    "bonuses": "bonus_id",
     "payouts": "payout_id",
     "document_statuses": "document_id",
     "conversations": "conversation_id",
@@ -138,11 +139,12 @@ class MongoSeedTests(unittest.TestCase):
         summary = seed_business_catalog(database)
 
         self.assertEqual(2, summary.tenants)
-        self.assertEqual(12, summary.documents)
+        self.assertEqual(14, summary.documents)
         self.assertEqual(
             (
                 ("users", 2),
                 ("promotions", 2),
+                ("bonuses", 2),
                 ("payouts", 2),
                 ("document_statuses", 2),
                 ("conversations", 2),
@@ -173,6 +175,10 @@ class MongoSeedTests(unittest.TestCase):
         self.assertIsInstance(promotion["presentations"], list)
         presentations = cast(list[dict[str, object]], promotion["presentations"])
         self.assertEqual("pl", presentations[0]["language"])
+        bonus = database["bonuses"].documents[("tenant-a", "welcome-bonus")]
+        self.assertEqual("PL", bonus["country"])
+        self.assertEqual(["vip"], bonus["required_roles"])
+        self.assertTrue(bonus["active"])
         payout = database["payouts"].documents[("tenant-a", "payout-shared")]
         self.assertEqual("cancelled", payout["normalized_category"])
 
@@ -185,6 +191,7 @@ class MongoSeedTests(unittest.TestCase):
         tenant = catalog.tenants[0]
         samples = (
             ("promotions", "welcome", tenant.promotions[0]),
+            ("bonuses", "welcome-bonus", tenant.bonuses[0]),
             ("payouts", "payout-shared", tenant.payouts[0]),
             ("document_statuses", "document-shared", tenant.documents[0]),
             ("conversations", "conversation-shared", tenant.conversations[0]),
@@ -211,7 +218,7 @@ class MongoSeedTests(unittest.TestCase):
 
         second_summary = seed_business_catalog(database, catalog=changed_catalog)
 
-        self.assertEqual(12, second_summary.documents)
+        self.assertEqual(14, second_summary.documents)
         self.assertEqual(2, len(database["users"].documents))
         replaced = database["users"].documents[("tenant-a", "user-shared")]
         untouched = database["users"].documents[("tenant-b", "user-shared")]
@@ -255,7 +262,7 @@ class MongoSeedTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(catalog.canonical_fingerprint(), first.catalog_fingerprint)
         self.assertEqual(first.render(), second.render())
-        self.assertIn("users=2, promotions=2", first.render())
+        self.assertIn("users=2, promotions=2, bonuses=2", first.render())
 
     def test_cli_defaults_and_environment_overrides(self) -> None:
         with patch.dict(os.environ, {}, clear=True):

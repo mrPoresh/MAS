@@ -1,4 +1,4 @@
-import { Component, effect, inject, signal } from '@angular/core';
+import { Component, computed, effect, inject, signal } from '@angular/core';
 import { RouterLink } from '@angular/router';
 
 import { AdminApiService } from '../core/admin-api.service';
@@ -8,6 +8,7 @@ import {
   AdminConversationSummary,
 } from '../core/api.models';
 import { AdminSessionService } from '../core/admin-session.service';
+import { messageIsDisplayable } from '../core/delivery-proof';
 
 @Component({
   selector: 'mas-conversations-page',
@@ -93,11 +94,11 @@ import { AdminSessionService } from '../core/admin-session.service';
           <div class="empty">Select a conversation to see its transcript.</div>
         } @else {
           <h3>Messages</h3>
-          @if (!detail()!.messages.length) {
-            <div class="empty">No stored messages.</div>
+          @if (!visibleMessages().length) {
+            <div class="empty">No receipt-backed messages to display.</div>
           } @else {
             <ol class="transcript">
-              @for (message of detail()!.messages; track message.message_id) {
+              @for (message of visibleMessages(); track message.message_id) {
                 <li [class]="'direction-' + message.direction">
                   <div class="bubble">
                     <span class="pill">{{ message.direction }}</span>
@@ -181,6 +182,12 @@ export class ConversationsPage {
   readonly conversations = signal<readonly AdminConversationSummary[]>([]);
   readonly nextAfterConversationId = signal<string | null>(null);
   readonly detail = signal<AdminConversationDetail | null>(null);
+  readonly visibleMessages = computed(() => {
+    const detail = this.detail();
+    return detail === null
+      ? []
+      : detail.messages.filter((message) => messageIsDisplayable(message, detail.runs));
+  });
   readonly selectedId = signal<string | null>(null);
   readonly loading = signal(false);
   readonly listError = signal('');

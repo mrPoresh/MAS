@@ -7,14 +7,15 @@ assemble -> understand -> resolve -> retrieve -> verify
          -> propose -> authorize -> execute -> compose/store
 ```
 
-The current milestone is **stabilization after the Phase 4 action runtime and a partial Phase 5
-operator UI**. Persist-first ingress and restart-safe turn assembly remain intact. The bounded run
+The current milestone has completed the **Phase 5 admin and scenario-configuration backend/UI
+slice** and is moving into whole-application verification. Persist-first ingress and restart-safe turn assembly remain intact. The bounded run
 path performs structured GPT understanding, resolves an exact published scenario, reads
 tenant-scoped MongoDB Evidence in parallel, verifies it deterministically, and composes a safe
 response. An opt-in worker path can additionally authorize, enqueue, execute, and receipt the two
 published business mutations, then schedule a receipt-backed depth-one child that durably stores
-the outbound reply. The admin UI now covers environment setup, users, promotion catalogs, live
-ingress, conversations, run inspection, and the read-only simulator.
+the outbound reply. The admin UI now covers environment setup, users, promotion and bonus catalogs,
+durable scenario authoring/lifecycle, live ingress, conversations, run inspection, and the
+read-only simulator.
 
 ## Technology direction
 
@@ -49,22 +50,39 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[api,mongo,gpt,dev]"
 ```
 
-Create the local configuration file and replace the ingress token with a random value. Keep
+Create the local configuration file and replace the ingress and admin OWNER tokens with distinct
+random values. Keep
 `.env` local; it is intentionally excluded from Git. Settings classes never discover this file on
 their own. The local API and worker scripts pass its path explicitly at their process boundaries,
 while tests and reusable constructors remain independent of a developer's checkout.
 
 ```powershell
 Copy-Item .env.example .env
-$tokenBytes = New-Object byte[] 32
-$tokenGenerator = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-$tokenGenerator.GetBytes($tokenBytes)
-$token = [Convert]::ToBase64String($tokenBytes)
-$tokenGenerator.Dispose()
+function New-MasLocalToken {
+    $tokenBytes = New-Object byte[] 32
+    $tokenGenerator = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $tokenGenerator.GetBytes($tokenBytes)
+        [Convert]::ToBase64String($tokenBytes)
+    } finally {
+        $tokenGenerator.Dispose()
+    }
+}
+$token = New-MasLocalToken
+$ownerToken = New-MasLocalToken
 $token
+$ownerToken
 ```
 
-Put the printed value after `MAS_LOCAL_INGRESS_TOKEN=` in `.env`. Keep `MAS_TENANTS` and
+Put the first value after `MAS_LOCAL_INGRESS_TOKEN=` and the second after
+`MAS_LOCAL_ADMIN_OWNER_TOKEN=` in `.env`. They must be distinct. The optional
+`MAS_LOCAL_ADMIN_TESTER_TOKEN` can hold a third distinct value; when it is empty, the ingress
+credential is accepted by admin routes as TESTER only. OWNER authority always requires the
+separate owner credential. Actor, role, and authenticator are derived from the matched server
+credential; `X-MAS-Admin-Role` and `X-MAS-Admin-Actor-ID` are rejected. Local admin routes are
+disabled when `MAS_ENV=production`.
+
+Keep `MAS_TENANTS` and
 `MAS_WORKER_TENANTS` aligned: the former is the API allowlist and the latter is the worker
 allowlist. A syntactically valid tenant header outside `MAS_TENANTS` is rejected with `403` before
 any tenant-scoped service or repository is called. To exercise the real semantic simulator, also
@@ -80,6 +98,8 @@ Start and verify the dedicated MongoDB 8 replica set. The host port is `27018` s
 powershell -ExecutionPolicy Bypass -File scripts\mongo-config-check.ps1
 powershell -ExecutionPolicy Bypass -File scripts\mongo-bootstrap.ps1
 powershell -ExecutionPolicy Bypass -File scripts\mongo-seed.ps1 -PythonPath .\.venv\Scripts\python.exe
+# One-off safe re-key/schema migration for pre-lane scenario records.
+powershell -ExecutionPolicy Bypass -File scripts\mongo-migrate-scenarios.ps1 -PythonPath .\.venv\Scripts\python.exe
 # One-off, only for a database that ran the action path before run_budgets existed.
 powershell -ExecutionPolicy Bypass -File scripts\mongo-migrate-run-budgets.ps1
 powershell -ExecutionPolicy Bypass -File scripts\mongo-smoke.ps1
@@ -231,15 +251,25 @@ corepack pnpm start
 `apps/admin-ui/pnpm-workspace.yaml` uses `allowBuilds` to name the exact packages permitted to run
 install scripts; anything not on that list is installed without executing code.
 
-Open `http://localhost:4200`. On **Environment**, enter `tenant-a` and the same local bearer token
-from `.env`. **Test users** exposes tenant-scoped keyset list/create. **Catalogs** manages the
-tenant's promotion catalog. **Live chat** sends real persist-first ingress messages;
+Open `http://localhost:4200`. On **Environment**, enter `tenant-a` and a configured bearer from
+`.env`: ingress/tester for read-only exploration, or the separate OWNER token for mutations. The
+role selector is presentation-only; the server ignores it for authorization and derives authority
+from the bearer. **Test users** exposes tenant-scoped keyset list/create. **Promotions** manages the
+tenant's promotion catalog; **Bonus catalog** manages authoritative bonus metadata through
+owner-authorized, idempotent, CAS-checked durable receipts without granting `bonus_eligibility`,
+which remains a deterministic verifier/policy decision. **Live chat** sends real persist-first ingress messages;
 **Conversations** and **Run inspector** expose stored turns, bounded audit stages, durable commands,
-and receipts without raw provider payloads. **Simulator** accepts optional history plus 1–10
+and receipts without raw provider payloads. Live chat labels a reply `delivered` only when the
+completed `StoreReply` receipt matches the exact stored outbound message; pending, failed, and
+missing proof remain visibly non-delivered. **Simulator** accepts optional history plus 1–10
 current-turn fragments and renders only the allowlisted understanding/read/verification trace.
 **Scenario Editor** builds a structured draft from tenant-filtered, server-owned
 `intent + tool + purpose` capabilities and compiles it to an immutable `inactive` + `draft`
-scenario; it cannot persist, publish, activate, or run the result. For the seeded combined
+scenario. A TESTER or OWNER credential can save that compiled draft through a durable
+Proposal → Authorization → Command → Receipt chain. **Scenario versions** lists the tenant's
+immutable READ-lane versions and exact runtime assignment; only the server-authenticated OWNER can
+publish, activate a newer version, roll back to an older version, or revoke an inactive published
+version. For the seeded combined
 example, use `shared@example.test`, language `ru`, and two fragments:
 `Когда моя выплата?` and `И могу ли я получить бонус?`. Generate a new `simulation_id` for each
 experiment; reuse is rejected with `409` until durable result replay is implemented.
@@ -247,6 +277,22 @@ experiment; reuse is rejected with `409` until durable result replay is implemen
 The development UI reads `apps/admin-ui/public/runtime-config.json`. Its `/api` base is proxied to
 `http://127.0.0.1:8000`; no backend CORS relaxation is required. The bearer is stored only in the
 current tab's `sessionStorage`.
+
+All admin writes below require `Idempotency-Key`; catalog state changes also carry the current
+`expected_revision` in the JSON body. Reads are available to a server-authenticated TESTER or
+OWNER. User, promotion, bonus, and scenario lifecycle mutations require OWNER, except saving a
+compiled scenario draft, which TESTER may also perform:
+
+- `POST /v1/admin/users`
+- `POST /v1/admin/promotions`
+- `POST /v1/admin/promotions/{promotion_id}/enabled`
+- `POST /v1/admin/bonuses`
+- `POST /v1/admin/bonuses/{bonus_id}/active`
+- `POST /v1/admin/scenario-editor/drafts`
+- `POST /v1/admin/scenario-editor/{publish|activate|rollback|revoke}`
+
+The API derives OWNER/TESTER, actor, and authenticator from the matched server-owned bearer. It
+never trusts a UI selector or actor/role header, and the ingress-token fallback is TESTER-only.
 
 ## Verify
 
@@ -283,10 +329,10 @@ $env:MAS_RUN_LIVE_MONGO_TESTS = "1"
 | Quiet / hard turn window | 2s / 8s |
 | Messages / characters per turn | 10 / 12000 |
 
-The current admin slice includes shell, tenant selection, environment health, test-user and
-promotion management, live ingress chat, conversation/run persistence views, command/receipt
-inspection, the read-only simulator, and a compile-only structured Scenario Editor. Durable
-scenario storage/resolution, scenario lifecycle and RBAC, and an operator approval workspace remain
-open work. The normative specification, implementation plan, current task statuses, and
+The current admin slice includes shell, tenant selection, environment health, receipt-backed
+test-user/promotion/bonus management, live ingress chat, conversation/run persistence views,
+command/receipt inspection, the read-only simulator, and durable structured scenario authoring,
+lifecycle, assignment, and runtime resolution. Remaining roadmap work belongs to the subsequent
+whole-application acceptance and release phases. The normative specification, implementation plan, current task statuses, and
 stabilization snapshots are maintained in Notion; repository code and executable tests remain the
 delivery evidence.

@@ -80,6 +80,94 @@ export interface CreateAdminPromotionRequest {
 
 export interface SetAdminPromotionEnabledRequest {
   readonly enabled: boolean;
+  readonly expected_revision: number;
+}
+
+/** Authoritative catalog metadata; this shape is not an eligibility decision. */
+export interface AdminBonus {
+  readonly tenant_id: string;
+  readonly bonus_id: string;
+  readonly country: string;
+  readonly required_roles: readonly string[];
+  readonly active: boolean;
+  readonly revision: number;
+}
+
+export interface AdminBonusPage {
+  readonly tenant_id: string;
+  readonly items: readonly AdminBonus[];
+  readonly next_after_bonus_id: string | null;
+}
+
+export interface CreateAdminBonusRequest {
+  readonly bonus_id: string;
+  readonly country: string;
+  readonly required_roles: readonly string[];
+  readonly active: boolean;
+}
+
+export interface SetAdminBonusActiveRequest {
+  readonly active: boolean;
+  readonly expected_revision: number;
+}
+
+export type AdminConfigResourceKind = 'user' | 'promotion' | 'bonus';
+export type AdminConfigOperation = 'create' | 'set_active' | 'set_enabled';
+export type AdminConfigReceiptStatus =
+  | 'completed'
+  | 'failed'
+  | 'ambiguous'
+  | 'rejected_stale'
+  | 'cancelled';
+
+export interface AdminConfigTargetRef {
+  readonly schema_version: '1.0';
+  readonly tenant_id: string;
+  readonly resource_kind: AdminConfigResourceKind;
+  readonly resource_id: string;
+}
+
+export interface AdminConfigArtifactRef {
+  readonly schema_version: '1.0';
+  readonly artifact_id: string;
+  readonly artifact_kind:
+    | 'admin_config_proposal'
+    | 'admin_config_authorization'
+    | 'admin_config_command'
+    | 'admin_config_receipt';
+  readonly tenant_id: string;
+  readonly fingerprint: string;
+}
+
+export interface AdminConfigReceipt {
+  readonly schema_version: '1.0';
+  readonly receipt_id: string;
+  readonly tenant_id: string;
+  readonly command_ref: AdminConfigArtifactRef;
+  readonly operation: AdminConfigOperation;
+  readonly target: AdminConfigTargetRef;
+  readonly idempotency_key: string;
+  readonly status: AdminConfigReceiptStatus;
+  readonly before_revision: number;
+  readonly after_revision: number;
+  readonly result_fingerprint: string | null;
+  readonly result_code: string;
+  readonly completed_at: string;
+}
+
+export interface AdminBonusMutationResponse {
+  readonly receipt: AdminConfigReceipt;
+  readonly bonus: AdminBonus | null;
+}
+
+export interface AdminUserMutationResponse {
+  readonly receipt: AdminConfigReceipt;
+  readonly user: AdminUser | null;
+}
+
+export interface AdminPromotionMutationResponse {
+  readonly receipt: AdminConfigReceipt;
+  readonly promotion: AdminPromotion | null;
 }
 
 export interface AdminConversationSummary {
@@ -116,6 +204,21 @@ export type AdminRunAction =
   | 'commit_refused'
   | 'enqueued';
 
+export type AdminReplyDeliveryStatus = 'pending' | 'delivered' | 'failed' | 'missing';
+
+/** Durable StoreReply outcome. Message content exists only with exact receipt proof. */
+export interface AdminReplyDeliverySummary {
+  readonly status: AdminReplyDeliveryStatus;
+  readonly reason_code: string;
+  readonly child_run_id: string | null;
+  readonly receipt_id: string | null;
+  readonly message_id: string | null;
+  readonly message_sequence: number | null;
+  readonly text: string | null;
+  readonly language: string | null;
+  readonly delivered_at: string | null;
+}
+
 export interface AdminRunSummary {
   readonly run_id: string;
   readonly turn_id: string;
@@ -124,6 +227,8 @@ export interface AdminRunSummary {
   readonly action: AdminRunAction | null;
   /** What the run composed. Not proof that anything was delivered. */
   readonly response_text: string | null;
+  /** Receipt-backed projection; only `delivered` may expose stored message text. */
+  readonly delivery: AdminReplyDeliverySummary;
   readonly created_at: string;
 }
 
@@ -509,4 +614,83 @@ export interface ScenarioCompilationResponse {
   readonly audit_trace: ScenarioCompilationAudit;
   readonly diagnostics: readonly ScenarioCompilationDiagnostic[];
   readonly scenario: CompiledScenarioDefinition | null;
+}
+
+export type ScenarioLifecycleOperation =
+  | 'create_draft'
+  | 'publish'
+  | 'activate'
+  | 'rollback'
+  | 'revoke';
+
+export interface AdminScenarioVersion {
+  readonly schema_version: '1.0';
+  readonly tenant_id: string;
+  readonly lane: 'read-runtime';
+  readonly provenance: 'authority-free';
+  readonly definition: CompiledScenarioDefinition;
+  readonly definition_fingerprint: string;
+  readonly record_fingerprint: string;
+  readonly lifecycle_status: 'active' | 'inactive' | 'revoked';
+  readonly publication_status: 'draft' | 'published';
+  readonly state_revision: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface AdminScenarioVersionPage {
+  readonly schema_version: '1.0';
+  readonly tenant_id: string;
+  readonly lane: 'read-runtime';
+  readonly items: readonly AdminScenarioVersion[];
+  readonly next_after_scenario_ref: VersionedReference | null;
+}
+
+export interface AdminScenarioAssignment {
+  readonly tenant_id: string;
+  readonly assignment_key: string;
+  readonly scenario_ref: VersionedReference | null;
+  readonly scenario_state_revision: number | null;
+  readonly assignment_revision: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface AdminScenarioAssignmentResponse {
+  readonly assignment: AdminScenarioAssignment | null;
+}
+
+export interface AdminScenarioLifecycleReceipt {
+  readonly receipt_id: string;
+  readonly tenant_id: string;
+  readonly command_ref: {
+    readonly artifact_id: string;
+    readonly artifact_kind: 'scenario_lifecycle_command';
+    readonly tenant_id: string;
+    readonly fingerprint: string;
+  };
+  readonly operation: ScenarioLifecycleOperation;
+  readonly scenario_ref: VersionedReference;
+  readonly idempotency_key: string;
+  readonly status:
+    | 'completed'
+    | 'failed'
+    | 'ambiguous'
+    | 'rejected_stale'
+    | 'cancelled';
+  readonly before_revision: number;
+  readonly after_revision: number;
+  readonly result_fingerprint: string | null;
+  readonly result_code: string;
+  readonly completed_at: string;
+}
+
+export interface AdminScenarioLifecycleResponse {
+  readonly receipt: AdminScenarioLifecycleReceipt;
+  readonly version: AdminScenarioVersion | null;
+}
+
+export interface AdminScenarioLifecycleRequest {
+  readonly scenario_ref: VersionedReference;
+  readonly expected_revision: number;
 }

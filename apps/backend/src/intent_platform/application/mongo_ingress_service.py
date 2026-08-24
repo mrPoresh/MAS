@@ -130,10 +130,6 @@ class MongoIngressApplicationService:
             raise IngressUnavailableError("ingress dependency is unavailable") from exc
         except (ValidationError, TypeError, ValueError) as exc:
             raise IngressServiceError("ingress contract construction failed") from exc
-        except Exception as exc:
-            if _is_provider_failure(exc):
-                raise IngressUnavailableError("MongoDB provider is unavailable") from exc
-            raise
 
 
 _REJECTED_IDENTITY_ERRORS = (
@@ -245,13 +241,3 @@ def _application_result(
         message_id=persisted.message_id,
         conversation_id=persisted.conversation_id,
     )
-
-
-def _is_provider_failure(exc: Exception) -> bool:
-    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
-        return True
-    try:
-        from pymongo.errors import PyMongoError
-    except (ImportError, ModuleNotFoundError):
-        return False
-    return isinstance(exc, PyMongoError)

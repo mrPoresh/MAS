@@ -3,12 +3,11 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
-from functools import partial
 from typing import Any, Protocol, cast
-from uuid import uuid4
 
 from fastapi import FastAPI
 
+from intent_platform.application.admin_bonuses import AdminBonusesApplicationService
 from intent_platform.application.admin_promotions import AdminPromotionsApplicationService
 from intent_platform.application.admin_users import AdminUsersApplicationService
 from intent_platform.application.default_read_only_scenario import (
@@ -21,8 +20,6 @@ from intent_platform.application.default_read_only_scenario import (
     HISTORY_TOOL_REF,
     PAYOUT_TOOL_REF,
     PROMOTIONS_TOOL_REF,
-    DefaultScenarioRepository,
-    default_dependency_lock,
     default_tool_definitions,
     model_profile_ref,
 )
@@ -53,6 +50,10 @@ from intent_platform.application.scenario_compiler import (
     ScenarioCompiler,
     default_scenario_compiler,
 )
+from intent_platform.application.scenario_lifecycle import (
+    ScenarioLifecycleApplicationService,
+)
+from intent_platform.application.scenario_versions import READ_RUNTIME_ASSIGNMENT
 from intent_platform.application.simulator import (
     InMemorySimulationRunClaims,
     ReadOnlySimulatorService,
@@ -63,7 +64,7 @@ from intent_platform.application.simulator import (
     SimulatorUnavailableError,
 )
 from intent_platform.application.understanding_runtime import UnderstandingRuntime
-from intent_platform.domain.context import RunContext
+from intent_platform.domain.context import DependencyLock, RunContext
 from intent_platform.domain.scenario_authoring import (
     ScenarioCompilation,
     ScenarioCompilerCatalog,
@@ -75,6 +76,7 @@ from intent_platform.storage.errors import (
     UserNotFound,
 )
 from intent_platform.storage.evidence_readers import ScopedEvidenceReader
+from intent_platform.storage.mongo_bonuses import MongoBonusCatalogRepository
 from intent_platform.storage.mongo_business_reads import MongoBusinessReadRepository
 from intent_platform.storage.mongo_identity import MongoUserIdentityRepository
 from intent_platform.storage.mongo_ingress import MongoIngressRepository
@@ -85,6 +87,7 @@ from intent_platform.storage.mongo_run_budget import (
     RunBudgetError,
     RunBudgetScopeMismatch,
 )
+from intent_platform.storage.mongo_scenarios import MongoScenarioVersionRepository
 
 from .app import create_app
 from .settings import AppSettings
@@ -173,9 +176,7 @@ class _SimulatorBudgetInitializer:
         try:
             self._budget.initialize_run(context, created_at)
         except RunBudgetScopeMismatch:
-            raise SimulatorConflictError(
-                "simulation id conflicts with an existing run"
-            ) from None
+            raise SimulatorConflictError("simulation id conflicts with an existing run") from None
         except RunBudgetError:
             raise SimulatorUnavailableError("simulation budget is unavailable") from None
 
@@ -263,9 +264,11 @@ class _MongoReadOnlyRuntimeFactory:
                 reservations=budget,
             ),
             resolver=ScenarioResolver(
-                DefaultScenarioRepository(
-                    model_name=self._model_name,
-                    max_output_tokens=self._max_output_tokens,
+                MongoScenarioVersionRepository(
+                    cast(Any, self._database),
+                    cast(Any, self._shared_client),
+                    tenant_id=tenant_id,
+                    assignment_key=READ_RUNTIME_ASSIGNMENT,
                 )
             ),
             planner=ReadPlanner(registry),
@@ -330,12 +333,28 @@ def create_runtime_app(
         repository_factory=lambda tenant_id: MongoUserIdentityRepository(
             cast(Any, database["users"]),
             tenant_id=tenant_id,
+            client=cast(Any, shared_client),
+            mutation_collection=cast(
+                Any,
+                database["admin_config_mutation_receipts"],
+            ),
         ),
-        user_id_factory=lambda: f"user-{uuid4().hex}",
     )
     admin_promotions_service = AdminPromotionsApplicationService(
         repository_factory=lambda tenant_id: MongoPromotionCatalogRepository(
             cast(Any, database["promotions"]),
+            tenant_id=tenant_id,
+            client=cast(Any, shared_client),
+            mutation_collection=cast(
+                Any,
+                database["admin_config_mutation_receipts"],
+            ),
+        ),
+    )
+    admin_bonuses_service = AdminBonusesApplicationService(
+        repository_factory=lambda tenant_id: MongoBonusCatalogRepository(
+            cast(Any, database),
+            cast(Any, shared_client),
             tenant_id=tenant_id,
         ),
     )
@@ -348,6 +367,14 @@ def create_runtime_app(
     admin_scenario_editor_service = _TenantScenarioEditorCompiler(
         model_name=active_settings.openai_model,
         max_output_tokens=active_settings.openai_max_output_tokens,
+    )
+    admin_scenario_lifecycle_service = ScenarioLifecycleApplicationService(
+        store_factory=lambda tenant_id: MongoScenarioVersionRepository(
+            cast(Any, database),
+            cast(Any, shared_client),
+            tenant_id=tenant_id,
+            assignment_key=READ_RUNTIME_ASSIGNMENT,
+        )
     )
 
     @asynccontextmanager
@@ -370,8 +397,10 @@ def create_runtime_app(
             simulator_service=simulator_service,
             admin_users_service=admin_users_service,
             admin_promotions_service=admin_promotions_service,
+            admin_bonuses_service=admin_bonuses_service,
             admin_inspection_service=admin_inspection_service,
             admin_scenario_editor_service=admin_scenario_editor_service,
+            admin_scenario_lifecycle_service=admin_scenario_lifecycle_service,
             lifespan=lifespan,
         )
     except Exception:
@@ -409,16 +438,27 @@ def _compose_simulator_service(
         model_name=model_name,
         max_output_tokens=max_output_tokens,
     )
+
+    def active_dependency_lock(*, tenant_id: str) -> DependencyLock:
+        try:
+            definition = MongoScenarioVersionRepository(
+                cast(Any, database),
+                cast(Any, shared_client),
+                tenant_id=tenant_id,
+                assignment_key=READ_RUNTIME_ASSIGNMENT,
+            ).get_active_definition()
+        except Exception:
+            raise SimulatorUnavailableError("active scenario storage is unavailable") from None
+        if definition is None:
+            raise SimulatorUnavailableError("active scenario assignment is unavailable")
+        return definition.dependency_lock
+
     return ReadOnlySimulatorService(
         identity=_MongoSimulatorIdentity(database),
         budgets=budget_factory,
         claims=InMemorySimulationRunClaims(),
         runtimes=runtime_factory,
-        dependency_lock_factory=partial(
-            default_dependency_lock,
-            model_name,
-            max_output_tokens,
-        ),
+        dependency_lock_factory=active_dependency_lock,
     )
 
 

@@ -269,7 +269,7 @@ class _Harness:
         )
         self.executor = RequestBonusExecutor(
             roles=self.roles,
-            executor_ref=bonus_binding.executor_ref,
+            binding=bonus_binding,
         )
         reply_binding = next(
             binding
@@ -281,7 +281,7 @@ class _Harness:
             self.executor,
             StoreReplyExecutor(
                 replies=self.replies,
-                executor_ref=reply_binding.executor_ref,
+                binding=reply_binding,
             ),
         )
 

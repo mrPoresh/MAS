@@ -204,13 +204,16 @@ class ScenarioResolverTests(unittest.TestCase):
         self.assertIs(definition, resolved)
         self.assertEqual([("tenant-a", SCENARIO)], repository.lookups)
 
-    def test_rejects_draft_and_inactive_scenarios(self) -> None:
+    def test_rejects_draft_inactive_and_revoked_scenarios(self) -> None:
         cases = (
             scenario(
                 lifecycle=ScenarioLifecycleStatus.INACTIVE,
             ),
             scenario(
                 publication=ScenarioPublicationStatus.DRAFT,
+            ),
+            scenario(
+                lifecycle=ScenarioLifecycleStatus.REVOKED,
             ),
         )
         for definition in cases:

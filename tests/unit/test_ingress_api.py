@@ -412,6 +412,56 @@ class IngressApiTests(unittest.TestCase):
                     local_ingress_token=SecretStr("replace-with-a-token"),
                 )
 
+    def test_non_test_settings_reject_weak_admin_credentials(self) -> None:
+        base: dict[str, object] = {
+            "env": RuntimeEnvironment.LOCAL,
+            "tenants": ("tenant-a",),
+            "local_ingress_token": SecretStr("i" * 32),
+        }
+        for field, token in (
+            ("local_admin_tester_token", "short"),
+            ("local_admin_tester_token", "replace-with-a-tester-token"),
+            ("local_admin_owner_token", "short"),
+            ("local_admin_owner_token", "replace-with-an-owner-token"),
+        ):
+            with self.subTest(field=field, token=token), patch.dict(
+                os.environ, {}, clear=True
+            ), self.assertRaises(ValidationError):
+                AppSettings(_env_file=None, **base, **{field: SecretStr(token)})
+
+    def test_all_configured_local_credentials_must_be_distinct(self) -> None:
+        fields = (
+            "local_ingress_token",
+            "local_admin_tester_token",
+            "local_admin_owner_token",
+        )
+        for first_index, first in enumerate(fields):
+            for second in fields[first_index + 1 :]:
+                values: dict[str, object] = {
+                    "env": RuntimeEnvironment.TEST,
+                    "tenants": ("tenant-a",),
+                    "local_ingress_token": SecretStr("ingress-token"),
+                    "local_admin_tester_token": SecretStr("tester-token"),
+                    "local_admin_owner_token": SecretStr("owner-token"),
+                }
+                values[second] = values[first]
+                with self.subTest(first=first, second=second), self.assertRaises(
+                    ValidationError
+                ):
+                    AppSettings.model_validate(values)
+
+    def test_admin_credentials_are_optional_and_do_not_change_ingress(self) -> None:
+        ingress_only = AppSettings.model_validate(
+            {
+                "env": RuntimeEnvironment.TEST,
+                "tenants": ("tenant-a",),
+                "local_ingress_token": SecretStr("ingress-token"),
+            }
+        )
+
+        self.assertIsNone(ingress_only.local_admin_tester_token)
+        self.assertIsNone(ingress_only.local_admin_owner_token)
+
     def test_a_tenant_this_deployment_does_not_serve_is_refused(self) -> None:
         """A valid token says who is calling, never which brand they may be."""
 

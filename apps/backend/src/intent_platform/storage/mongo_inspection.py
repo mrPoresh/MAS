@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from functools import wraps
 from itertools import islice
 from typing import Any, Protocol
 
 from pydantic import ValidationError
 
+from intent_platform.application.action_executors import reply_content_fingerprint
 from intent_platform.application.run_inspection import (
     CommandSummary,
     ConversationDetail,
@@ -13,15 +15,26 @@ from intent_platform.application.run_inspection import (
     ConversationPage,
     ConversationSummary,
     ReceiptSummary,
+    ReplyDeliveryStatus,
+    ReplyDeliverySummary,
     RunInspection,
     RunSummary,
     TurnSummary,
 )
+from intent_platform.domain.base import fingerprint_text
+from intent_platform.domain.decisions import StoreReplyArgs
+from intent_platform.domain.delivery import expected_delivery_child_run_id
+from intent_platform.domain.enums import ActionName, ReceiptStatus, RunStatus
 from intent_platform.storage.business_codec import (
     conversation_from_document,
     message_from_document,
 )
-from intent_platform.storage.errors import InvalidLookupKey, RepositoryContractError
+from intent_platform.storage.business_models import BusinessMessageRecord, MessageDirection
+from intent_platform.storage.errors import (
+    IdentityRepositoryError,
+    InvalidLookupKey,
+    RepositoryContractError,
+)
 from intent_platform.storage.outbox_codec import (
     outbox_entry_from_document,
     receipt_record_from_document,
@@ -49,7 +62,6 @@ _MAX_RUNS = 50
 _MAX_TURNS = 50
 _MAX_COMMANDS = 8
 
-
 class _Collection(Protocol):
     def find_one(self, query: Mapping[str, Any]) -> dict[str, Any] | None: ...
 
@@ -58,6 +70,37 @@ class _Collection(Protocol):
 
 class _Database(Protocol):
     def __getitem__(self, name: str) -> _Collection: ...
+
+
+def _translate_provider_failures[**P, T](
+    method: Callable[P, T],
+) -> Callable[P, T]:
+    """Keep PyMongo and transport types behind the repository adapter."""
+
+    @wraps(method)
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> T:
+        try:
+            return method(*args, **kwargs)
+        except IdentityRepositoryError:
+            raise
+        except Exception as exc:
+            if _is_provider_failure(exc):
+                raise IdentityRepositoryError(
+                    "run inspection storage is unavailable"
+                ) from exc
+            raise
+
+    return wrapped
+
+
+def _is_provider_failure(exc: Exception) -> bool:
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return True
+    try:
+        from pymongo.errors import PyMongoError
+    except (ImportError, ModuleNotFoundError):
+        return False
+    return isinstance(exc, PyMongoError)
 
 
 class MongoRunInspectionRepository:
@@ -76,6 +119,7 @@ class MongoRunInspectionRepository:
     def tenant_id(self) -> str:
         return self._tenant_id
 
+    @_translate_provider_failures
     def list_conversations(
         self,
         *,
@@ -113,6 +157,7 @@ class MongoRunInspectionRepository:
             next_after_conversation_id=items[-1].conversation_id if has_more else None,
         )
 
+    @_translate_provider_failures
     def get_conversation(self, *, conversation_id: str) -> ConversationDetail | None:
         safe_conversation_id = require_opaque_lookup_id(
             conversation_id,
@@ -130,6 +175,7 @@ class MongoRunInspectionRepository:
             runs=self._runs(safe_conversation_id),
         )
 
+    @_translate_provider_failures
     def get_run(self, *, run_id: str) -> RunInspection | None:
         safe_run_id = require_opaque_lookup_id(run_id, field_name="run_id")
         document = self._database[_RUNS].find_one(
@@ -153,6 +199,7 @@ class MongoRunInspectionRepository:
             receipts=self._receipts(safe_run_id, known),
         )
 
+    @_translate_provider_failures
     def run_was_launched(self, *, run_id: str) -> bool:
         """Whether a sealed turn claims this run, whatever the runs collection holds.
 
@@ -247,9 +294,12 @@ class MongoRunInspectionRepository:
                 _MAX_RUNS,
             )
         )
+        records = tuple(self._run_record(document) for document in documents)
+        children = self._delivery_children(records)
+        messages = self._delivery_messages(children)
         summaries: list[RunSummary] = []
-        for document in documents:
-            record = self._run_record(document)
+        for record in records:
+            child = children.get(record.run_id)
             summaries.append(
                 RunSummary(
                     run_id=record.run_id,
@@ -260,10 +310,302 @@ class MongoRunInspectionRepository:
                     response_text=(
                         record.audit.response_text if record.audit is not None else None
                     ),
+                    delivery=self._delivery_summary(
+                        record,
+                        child=child,
+                        message=(messages.get(child.run_id) if child is not None else None),
+                    ),
                     created_at=record.created_at,
                 )
             )
         return tuple(summaries)
+
+    def _delivery_children(
+        self,
+        records: tuple[RunRecord, ...],
+    ) -> dict[str, RunRecord]:
+        """Load every deterministic delivery child in one tenant-scoped read."""
+
+        parents_by_child_id: dict[str, RunRecord] = {}
+        for parent in records:
+            command = parent.command
+            receipt = parent.receipt
+            if (
+                command is None
+                or command.action == ActionName.STORE_REPLY
+                or receipt is None
+                or receipt.status != ReceiptStatus.COMPLETED
+            ):
+                continue
+            child_run_id = expected_delivery_child_run_id(
+                tenant_id=self._tenant_id,
+                parent_run_id=parent.run_id,
+                parent_turn_id=parent.turn_id,
+                parent_command_ref=command.to_ref(),
+                source_receipt_ref=receipt.to_ref(),
+            )
+            if child_run_id in parents_by_child_id:
+                raise RepositoryContractError(
+                    "two parent runs resolved to the same delivery child"
+                )
+            parents_by_child_id[child_run_id] = parent
+        if not parents_by_child_id:
+            return {}
+
+        documents = list(
+            islice(
+                self._database[_RUNS].find(
+                    tenant_filter(
+                        self._tenant_id,
+                        {"run_id": {"$in": tuple(parents_by_child_id)}},
+                    ),
+                    limit=len(parents_by_child_id),
+                ),
+                len(parents_by_child_id),
+            )
+        )
+        children: dict[str, RunRecord] = {}
+        seen_child_ids: set[str] = set()
+        for document in documents:
+            child = self._run_record(document)
+            matched_parent = parents_by_child_id.get(child.run_id)
+            if matched_parent is None or child.run_id in seen_child_ids:
+                raise RepositoryContractError(
+                    "delivery child batch returned an unexpected run"
+                )
+            self._validate_delivery_child(matched_parent, child)
+            children[matched_parent.run_id] = child
+            seen_child_ids.add(child.run_id)
+        return children
+
+    def _validate_delivery_child(self, parent: RunRecord, child: RunRecord) -> None:
+        command = parent.command
+        receipt = parent.receipt
+        if command is None or receipt is None:
+            raise RepositoryContractError("delivery child has no completed parent chain")
+        prepared = child.prepared_delivery
+        if (
+            prepared is None
+            or prepared.parent_context != parent.context
+            or prepared.lineage.parent_run_id != parent.run_id
+            or prepared.lineage.parent_command_ref != command.to_ref()
+            or prepared.source_command != command
+            or prepared.source_receipt != receipt
+            or prepared.reply_plan != parent.reply_plan
+            or child.conversation_id != parent.conversation_id
+        ):
+            raise RepositoryContractError(
+                "stored delivery child contradicts its exact parent run"
+            )
+
+    def _delivery_messages(
+        self,
+        children: Mapping[str, RunRecord],
+    ) -> dict[str, BusinessMessageRecord]:
+        """Load exact completed StoreReply messages in one tenant-scoped read."""
+
+        children_by_message_id: dict[str, RunRecord] = {}
+        for child in children.values():
+            command = child.command
+            receipt = child.receipt
+            if (
+                command is None
+                or command.action != ActionName.STORE_REPLY
+                or receipt is None
+                or receipt.status != ReceiptStatus.COMPLETED
+            ):
+                continue
+            message_id = "message-reply-" + fingerprint_text(
+                "\x1f".join((self._tenant_id, command.idempotency_key))
+            )
+            if message_id in children_by_message_id:
+                raise RepositoryContractError(
+                    "two delivery children resolved to the same stored message"
+                )
+            children_by_message_id[message_id] = child
+        if not children_by_message_id:
+            return {}
+
+        documents = list(
+            islice(
+                self._database[_MESSAGES].find(
+                    tenant_filter(
+                        self._tenant_id,
+                        {"message_id": {"$in": tuple(children_by_message_id)}},
+                    ),
+                    limit=len(children_by_message_id),
+                ),
+                len(children_by_message_id),
+            )
+        )
+        messages: dict[str, BusinessMessageRecord] = {}
+        seen_message_ids: set[str] = set()
+        for document in documents:
+            try:
+                message = message_from_document(document)
+            except (ValidationError, TypeError, ValueError) as exc:
+                raise MalformedRunStorage("stored delivery message is invalid") from exc
+            matched_child = children_by_message_id.get(message.message_id)
+            if matched_child is None or message.message_id in seen_message_ids:
+                raise RepositoryContractError(
+                    "delivery message batch returned an unexpected message"
+                )
+            if self._message_matches_delivery(matched_child, message):
+                messages[matched_child.run_id] = message
+            seen_message_ids.add(message.message_id)
+        return messages
+
+    def _delivery_summary(
+        self,
+        record: RunRecord,
+        *,
+        child: RunRecord | None,
+        message: BusinessMessageRecord | None,
+    ) -> ReplyDeliverySummary:
+        """Project delivery only from the persisted child receipt and message.
+
+        The audit response is intentionally absent from this calculation.  A
+        model can compose text without delivery; only the StoreReply child can
+        bridge that text into the authoritative conversation transcript.
+        """
+
+        command = record.command
+        if command is not None and command.action == ActionName.STORE_REPLY:
+            return ReplyDeliverySummary(
+                status=ReplyDeliveryStatus.MISSING,
+                reason_code="delivery_child_is_not_a_parent_reply",
+            )
+        if child is None:
+            if command is None:
+                return ReplyDeliverySummary(
+                    status=ReplyDeliveryStatus.MISSING,
+                    reason_code=(
+                        "receipt_backed_delivery_not_requested"
+                        if record.audit is not None
+                        and record.audit.response_text is not None
+                        else "reply_not_composed"
+                    ),
+                )
+            receipt = record.receipt
+            if receipt is not None:
+                if receipt.status == ReceiptStatus.COMPLETED:
+                    # Parent completion and child creation share one transaction.
+                    # Missing the child is incomplete proof, never delivery.
+                    return ReplyDeliverySummary(
+                        status=ReplyDeliveryStatus.MISSING,
+                        reason_code="delivery_child_missing",
+                    )
+                if receipt.status == ReceiptStatus.AMBIGUOUS:
+                    return ReplyDeliverySummary(
+                        status=ReplyDeliveryStatus.PENDING,
+                        reason_code=receipt.result_code,
+                    )
+                return ReplyDeliverySummary(
+                    status=ReplyDeliveryStatus.FAILED,
+                    reason_code=receipt.result_code,
+                )
+            if record.fence.status in {
+                RunStatus.FAILED,
+                RunStatus.CANCELLED,
+                RunStatus.DEAD_LETTERED,
+            }:
+                return ReplyDeliverySummary(
+                    status=ReplyDeliveryStatus.FAILED,
+                    reason_code=record.reason_code,
+                )
+            return ReplyDeliverySummary(
+                status=ReplyDeliveryStatus.PENDING,
+                reason_code=record.reason_code,
+            )
+
+        receipt = child.receipt
+        if receipt is None:
+            if child.fence.status in {
+                RunStatus.FAILED,
+                RunStatus.CANCELLED,
+                RunStatus.DEAD_LETTERED,
+            }:
+                status = ReplyDeliveryStatus.FAILED
+            else:
+                status = ReplyDeliveryStatus.PENDING
+            return ReplyDeliverySummary(
+                status=status,
+                reason_code=child.reason_code,
+                child_run_id=child.run_id,
+            )
+        if receipt.status == ReceiptStatus.AMBIGUOUS:
+            return ReplyDeliverySummary(
+                status=ReplyDeliveryStatus.PENDING,
+                reason_code=receipt.result_code,
+                child_run_id=child.run_id,
+                receipt_id=receipt.receipt_id,
+            )
+        if receipt.status != ReceiptStatus.COMPLETED:
+            return ReplyDeliverySummary(
+                status=ReplyDeliveryStatus.FAILED,
+                reason_code=receipt.result_code,
+                child_run_id=child.run_id,
+                receipt_id=receipt.receipt_id,
+            )
+
+        if message is None:
+            return ReplyDeliverySummary(
+                status=ReplyDeliveryStatus.MISSING,
+                reason_code="delivery_message_proof_missing",
+                child_run_id=child.run_id,
+                receipt_id=receipt.receipt_id,
+            )
+        return ReplyDeliverySummary(
+            status=ReplyDeliveryStatus.DELIVERED,
+            reason_code=receipt.result_code,
+            child_run_id=child.run_id,
+            receipt_id=receipt.receipt_id,
+            message_id=message.message_id,
+            message_sequence=message.sequence,
+            text=message.text,
+            language=message.language,
+            delivered_at=message.created_at,
+        )
+
+    def _message_matches_delivery(
+        self,
+        child: RunRecord,
+        message: BusinessMessageRecord,
+    ) -> bool:
+        command = child.command
+        receipt = child.receipt
+        if command is None or receipt is None or command.action != ActionName.STORE_REPLY:
+            return False
+        arguments = command.arguments
+        if not isinstance(arguments, StoreReplyArgs):
+            return False
+        provenance = message.delivery_provenance
+        expected_fingerprint = reply_content_fingerprint(
+            language=arguments.language,
+            text=arguments.text,
+            command_fingerprint=command.canonical_fingerprint(),
+            deadline_at=command.deadline_at,
+        )
+        return not (
+            arguments.tenant_id != self._tenant_id
+            or arguments.conversation_id != child.conversation_id
+            or message.tenant_id != self._tenant_id
+            or message.conversation_id != child.conversation_id
+            or message.user_id != child.context.subject_id
+            or message.direction != MessageDirection.OUTBOUND
+            or message.text != arguments.text
+            or message.language != arguments.language
+            or message.created_at != receipt.meta.created_at
+            or provenance is None
+            or provenance.idempotency_key != command.idempotency_key
+            or provenance.content_fingerprint != expected_fingerprint
+            or provenance.minimum_conversation_revision
+            != command.revision_fence.expected_conversation_revision
+            or provenance.before_conversation_revision
+            != receipt.before_conversation_revision
+            or provenance.after_conversation_revision
+            != receipt.after_conversation_revision
+        )
 
     def _commands(self, run_id: str) -> tuple[CommandSummary, ...]:
         documents = list(

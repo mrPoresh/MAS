@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Protocol
 
 from pydantic import Field, StringConstraints, model_validator
@@ -14,10 +14,9 @@ from intent_platform.domain.base import (
     OpaqueId,
     ReasonCode,
     UtcDateTime,
-    VersionedRef,
     fingerprint_text,
 )
-from intent_platform.domain.context import RunContext
+from intent_platform.domain.context import ActionBindingLock, RunContext
 from intent_platform.domain.decisions import (
     MarkOperatorRequiredArgs,
     RequestBonusArgs,
@@ -76,6 +75,35 @@ def operator_handoff_content_fingerprint(
             "expected_revision": expected_revision,
             "command_fingerprint": command_fingerprint,
         }
+    )
+
+
+def reply_content_fingerprint(
+    *,
+    language: str,
+    text: str,
+    command_fingerprint: str,
+    deadline_at: datetime,
+) -> str:
+    """Bind a stored reply to the exact command payload and deadline.
+
+    This public helper is shared by the mutation writer, replay verifier, and
+    read projection. Keeping one canonical encoding prevents the inspector from
+    accepting provenance that the StoreReply writer itself would reject.
+    """
+
+    return fingerprint_text(
+        json.dumps(
+            {
+                "deadline_at": deadline_at.astimezone(UTC).isoformat(),
+                "language": language,
+                "text": text,
+                "command_fingerprint": command_fingerprint,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
     )
 
 
@@ -216,16 +244,38 @@ class _BaseExecutor:
 
     action: ActionName
 
-    def __init__(self, *, executor_ref: VersionedRef) -> None:
-        if executor_ref.kind != "executor":
-            raise ValueError("action executor requires an executor ref")
-        self._executor_ref = executor_ref
+    def __init__(self, *, binding: ActionBindingLock) -> None:
+        if not isinstance(binding, ActionBindingLock):
+            raise ValueError("action executor requires a strict action binding")
+        validated = ActionBindingLock.model_validate(
+            binding.model_dump(mode="python"),
+            strict=True,
+        )
+        if validated.action != self.action:
+            raise ValueError(
+                f"{self.action.value} executor requires its own action binding"
+            )
+        self._binding = validated
+
+    @property
+    def binding(self) -> ActionBindingLock:
+        """The exact published binding this executor is allowed to serve."""
+
+        return self._binding
 
     def _require_command(self, command: ActionCommand) -> None:
         if not isinstance(command, ActionCommand):
             raise OutboxPermanentError("executor requires a strict ActionCommand")
         if command.action != self.action:
             raise OutboxPermanentError(f"{self.action.value} executor received {command.action}")
+        if command.action_ref != self._binding.action_ref:
+            raise OutboxPermanentError(
+                f"{self.action.value} executor received another action version"
+            )
+        if command.action_binding_ref != self._binding.binding_ref:
+            raise OutboxPermanentError(
+                f"{self.action.value} executor received another action binding"
+            )
 
     def _receipt(
         self,
@@ -265,8 +315,8 @@ class _BaseExecutor:
                 "\x1f".join((command.meta.tenant_id, command.command_id, command.idempotency_key))
             ),
             command_ref=command.to_ref(),
-            executor_ref=self._executor_ref,
-            action_binding_ref=command.action_binding_ref,
+            executor_ref=self._binding.executor_ref,
+            action_binding_ref=self._binding.binding_ref,
             idempotency_key=command.idempotency_key,
             status=status,
             before_subject_revision=fence.expected_subject_revision,
@@ -295,8 +345,8 @@ class RequestBonusExecutor(_BaseExecutor):
 
     action = ActionName.REQUEST_BONUS
 
-    def __init__(self, *, roles: SubjectRoleGrantPort, executor_ref: VersionedRef) -> None:
-        super().__init__(executor_ref=executor_ref)
+    def __init__(self, *, roles: SubjectRoleGrantPort, binding: ActionBindingLock) -> None:
+        super().__init__(binding=binding)
         self._roles = roles
 
     def execute(self, command: ActionCommand, *, now: datetime) -> ExecutionReceipt:
@@ -361,8 +411,8 @@ class MarkOperatorRequiredExecutor(_BaseExecutor):
 
     action = ActionName.MARK_OPERATOR_REQUIRED
 
-    def __init__(self, *, handoff: OperatorHandoffPort, executor_ref: VersionedRef) -> None:
-        super().__init__(executor_ref=executor_ref)
+    def __init__(self, *, handoff: OperatorHandoffPort, binding: ActionBindingLock) -> None:
+        super().__init__(binding=binding)
         self._handoff = handoff
 
     def execute(self, command: ActionCommand, *, now: datetime) -> ExecutionReceipt:
@@ -427,8 +477,8 @@ class StoreReplyExecutor(_BaseExecutor):
 
     action = ActionName.STORE_REPLY
 
-    def __init__(self, *, replies: ReplyStorePort, executor_ref: VersionedRef) -> None:
-        super().__init__(executor_ref=executor_ref)
+    def __init__(self, *, replies: ReplyStorePort, binding: ActionBindingLock) -> None:
+        super().__init__(binding=binding)
         self._replies = replies
 
     def execute(self, command: ActionCommand, *, now: datetime) -> ExecutionReceipt:

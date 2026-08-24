@@ -1011,7 +1011,7 @@ class ExecutorOverMongoTests(unittest.TestCase):
         from intent_platform.application.action_executors import RequestBonusExecutor
         from intent_platform.domain.enums import ReceiptStatus
 
-        from tests.unit.factories import EXECUTOR
+        from tests.unit.factories import ACTION_BINDING_LOCK
         from tests.unit.test_invariants import chain
 
         database = _database()
@@ -1022,7 +1022,7 @@ class ExecutorOverMongoTests(unittest.TestCase):
                 client=_Client(database),
                 clock=_now,
             ),
-            executor_ref=EXECUTOR,
+            binding=ACTION_BINDING_LOCK,
         )
 
         command = chain().command
@@ -1043,8 +1043,7 @@ class ExecutorOverMongoTests(unittest.TestCase):
         )
         from intent_platform.domain.enums import ActionName, ReceiptStatus
 
-        from tests.unit.factories import EXECUTOR
-        from tests.unit.test_action_executors import _command
+        from tests.unit.test_action_executors import _binding, _command
 
         database = _database()
         command = _command(ActionName.MARK_OPERATOR_REQUIRED)
@@ -1055,7 +1054,7 @@ class ExecutorOverMongoTests(unittest.TestCase):
                 client=_Client(database),
                 clock=_now,
             ),
-            executor_ref=EXECUTOR,
+            binding=_binding(ActionName.MARK_OPERATOR_REQUIRED),
         )
 
         first = executor.execute(command, now=NOW)
@@ -1070,7 +1069,7 @@ class ExecutorOverMongoTests(unittest.TestCase):
         from intent_platform.application.action_executors import RequestBonusExecutor
         from intent_platform.domain.enums import ReceiptStatus
 
-        from tests.unit.factories import EXECUTOR
+        from tests.unit.factories import ACTION_BINDING_LOCK
         from tests.unit.test_invariants import chain
 
         database = _database(roles=("player", "bonus_blocked"))
@@ -1081,7 +1080,7 @@ class ExecutorOverMongoTests(unittest.TestCase):
                 client=_Client(database),
                 clock=_now,
             ),
-            executor_ref=EXECUTOR,
+            binding=ACTION_BINDING_LOCK,
         )
 
         receipt = executor.execute(chain().command, now=NOW)
@@ -1098,8 +1097,7 @@ class ExecutorOverMongoTests(unittest.TestCase):
         from intent_platform.application.action_executors import StoreReplyExecutor
         from intent_platform.domain.enums import ActionName, ReceiptStatus
 
-        from tests.unit.factories import EXECUTOR
-        from tests.unit.test_action_executors import _command
+        from tests.unit.test_action_executors import _binding, _command
 
         database = _database()
         command = _command(ActionName.STORE_REPLY)
@@ -1110,7 +1108,7 @@ class ExecutorOverMongoTests(unittest.TestCase):
                 tenant_id=TENANT,
                 clock=_now,
             ),
-            executor_ref=EXECUTOR,
+            binding=_binding(ActionName.STORE_REPLY),
         )
 
         first = executor.execute(command, now=NOW)

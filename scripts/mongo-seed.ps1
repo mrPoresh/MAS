@@ -36,6 +36,18 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "Mongo seed failed with exit code $LASTEXITCODE."
     }
+    & $PythonPath -m intent_platform.storage.migrate_scenario_storage `
+        --uri $MongoUri `
+        --database $Database
+    if ($LASTEXITCODE -ne 0) {
+        throw "Scenario migration needs remediation or failed with exit code $LASTEXITCODE."
+    }
+    & $PythonPath -m intent_platform.storage.scenario_seed `
+        --uri $MongoUri `
+        --database $Database
+    if ($LASTEXITCODE -ne 0) {
+        throw "Scenario seed failed with exit code $LASTEXITCODE."
+    }
 }
 finally {
     $env:PYTHONPATH = $PreviousPythonPath

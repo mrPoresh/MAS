@@ -47,6 +47,89 @@ describe('AdminApiService', () => {
     request.flush({ tenant_id: 'tenant-a', items: [], next_after_promotion_id: null });
   });
 
+  it('sends receipt-backed user and promotion mutations with exact keys and CAS', () => {
+    const user = {
+      email: 'user@example.test',
+      country: 'PL',
+      roles: ['vip'],
+      turnover: '0',
+      total_deposit: '0',
+      is_active: true,
+    };
+    api.createUser(user, 'user-create-key').subscribe();
+    const userCreate = http.expectOne('/api/v1/admin/users');
+    expect(userCreate.request.body).toEqual(user);
+    expect(userCreate.request.headers.get('Idempotency-Key')).toBe('user-create-key');
+    userCreate.flush({ receipt: {}, user: null });
+
+    const promotion = {
+      promotion_id: 'promo-a',
+      eligible_countries: ['PL'],
+      presentations: [{ language: 'pl', name: 'A', description: 'B' }],
+      enabled: true,
+      active_from: '2026-08-17T12:00:00Z',
+      active_until: null,
+    };
+    api.createPromotion(promotion, 'promotion-create-key').subscribe();
+    const promotionCreate = http.expectOne('/api/v1/admin/promotions');
+    expect(promotionCreate.request.body).toEqual(promotion);
+    expect(promotionCreate.request.headers.get('Idempotency-Key')).toBe(
+      'promotion-create-key',
+    );
+    promotionCreate.flush({ receipt: {}, promotion: null });
+
+    api
+      .setPromotionEnabled('promo-a', false, 7, 'promotion-toggle-key')
+      .subscribe();
+    const toggle = http.expectOne('/api/v1/admin/promotions/promo-a/enabled');
+    expect(toggle.request.body).toEqual({ enabled: false, expected_revision: 7 });
+    expect(toggle.request.headers.get('Idempotency-Key')).toBe(
+      'promotion-toggle-key',
+    );
+    toggle.flush({ receipt: {}, promotion: null });
+  });
+
+  it('uses bounded bonus paths and escapes the bonus id', () => {
+    api.listBonuses('bonus-a', 25).subscribe();
+    const list = http.expectOne(
+      '/api/v1/admin/bonuses?limit=25&after_bonus_id=bonus-a',
+    );
+    expect(list.request.method).toBe('GET');
+    list.flush({ tenant_id: 'tenant-a', items: [], next_after_bonus_id: null });
+
+    const payload = {
+      bonus_id: 'bonus-a',
+      country: 'PL',
+      required_roles: ['vip'],
+      active: true,
+    };
+    api.createBonus(payload, 'bonus-create-key').subscribe();
+    const create = http.expectOne('/api/v1/admin/bonuses');
+    expect(create.request.method).toBe('POST');
+    expect(create.request.body).toEqual(payload);
+    expect(create.request.headers.get('Idempotency-Key')).toBe('bonus-create-key');
+    expect(create.request.body).not.toHaveProperty('tenant_id');
+    create.flush({ tenant_id: 'tenant-a', ...payload, revision: 1 });
+
+    api
+      .setBonusActive('bonus/../admin', false, 4, 'bonus-active-key')
+      .subscribe();
+    const toggle = http.expectOne(
+      '/api/v1/admin/bonuses/bonus%2F..%2Fadmin/active',
+    );
+    expect(toggle.request.method).toBe('POST');
+    expect(toggle.request.body).toEqual({ active: false, expected_revision: 4 });
+    expect(toggle.request.headers.get('Idempotency-Key')).toBe('bonus-active-key');
+    toggle.flush({
+      tenant_id: 'tenant-a',
+      bonus_id: 'bonus/../admin',
+      country: 'PL',
+      required_roles: [],
+      active: false,
+      revision: 2,
+    });
+  });
+
   it('carries the trusted ingress context in headers, never in the body', () => {
     api
       .sendIngressMessage(
@@ -76,13 +159,18 @@ describe('AdminApiService', () => {
   });
 
   it('escapes the promotion id in the enable path', () => {
-    api.setPromotionEnabled('promo/../admin', false).subscribe();
+    api
+      .setPromotionEnabled('promo/../admin', false, 1, 'promotion-toggle-key')
+      .subscribe();
 
     const request = http.expectOne(
       '/api/v1/admin/promotions/promo%2F..%2Fadmin/enabled',
     );
     expect(request.request.method).toBe('POST');
-    expect(request.request.body).toEqual({ enabled: false });
+    expect(request.request.body).toEqual({ enabled: false, expected_revision: 1 });
+    expect(request.request.headers.get('Idempotency-Key')).toBe(
+      'promotion-toggle-key',
+    );
     request.flush({
       tenant_id: 'tenant-a',
       promotion_id: 'promo/../admin',
@@ -212,5 +300,63 @@ describe('AdminApiService', () => {
       ],
       scenario: null,
     });
+  });
+
+  it('uses complete scenario cursors and idempotent authority-free lifecycle bodies', () => {
+    const scenarioRef = {
+      kind: 'scenario',
+      definition_id: 'customer-support',
+      version: '1.2.0',
+      fingerprint: 'a'.repeat(64),
+    };
+    api.listScenarioVersions(scenarioRef, 25).subscribe();
+
+    const list = http.expectOne(
+      `/api/v1/admin/scenario-editor/versions?limit=25&after_definition_id=customer-support&after_version=1.2.0&after_fingerprint=${'a'.repeat(64)}`,
+    );
+    expect(list.request.method).toBe('GET');
+    list.flush({
+      tenant_id: 'tenant-a',
+      items: [],
+      next_after_scenario_ref: null,
+    });
+
+    api.getActiveScenarioAssignment().subscribe();
+    const active = http.expectOne('/api/v1/admin/scenario-editor/active');
+    expect(active.request.method).toBe('GET');
+    active.flush({ assignment: null });
+
+    const draft = {
+      definition_id: 'customer-support',
+      version: '1.2.0',
+      base_profile_id: 'read-only',
+      supported_intents: ['greeting' as const],
+      read_bindings: [],
+    };
+    api.createScenarioDraft(draft, 'draft-key-1').subscribe();
+    const create = http.expectOne('/api/v1/admin/scenario-editor/drafts');
+    expect(create.request.method).toBe('POST');
+    expect(create.request.headers.get('Idempotency-Key')).toBe('draft-key-1');
+    expect(create.request.body).toEqual(draft);
+    expect(create.request.body).not.toHaveProperty('tenant_id');
+    expect(create.request.body).not.toHaveProperty('role');
+    expect(create.request.body).not.toHaveProperty('publication_status');
+    create.flush({ receipt: null, version: null });
+
+    api.transitionScenario(
+      'publish',
+      { scenario_ref: scenarioRef, expected_revision: 3 },
+      'publish-key-1',
+    ).subscribe();
+    const publish = http.expectOne('/api/v1/admin/scenario-editor/publish');
+    expect(publish.request.method).toBe('POST');
+    expect(publish.request.headers.get('Idempotency-Key')).toBe('publish-key-1');
+    expect(publish.request.body).toEqual({
+      scenario_ref: scenarioRef,
+      expected_revision: 3,
+    });
+    expect(publish.request.body).not.toHaveProperty('tenant_id');
+    expect(publish.request.body).not.toHaveProperty('role');
+    publish.flush({ receipt: null, version: null });
   });
 });
