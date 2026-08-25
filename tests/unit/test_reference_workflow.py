@@ -6,6 +6,7 @@ from datetime import timedelta
 from intent_platform.domain.base import (
     TenantScope,
     fingerprint_artifact_refs,
+    fingerprint_text,
 )
 from intent_platform.domain.decisions import (
     ActionProposal,
@@ -68,8 +69,11 @@ def understanding(intent_id: IntentId, suffix: str) -> UnderstandingResult:
         risk_hints=(RiskLevel.MEDIUM,) if intent_id == IntentId.BONUS_REQUEST else (),
     )
     return UnderstandingResult(
-        meta=meta(f"{suffix}-understanding"),
+        meta=meta(f"{suffix}-understanding").model_copy(
+            update={"schema_version": "2.0"}
+        ),
         turn_fingerprint=context().turn_fingerprint,
+        model_input_fingerprint=fingerprint_text("text"),
         language="ru",
         semantic_status=SemanticStatus.COMPLETE,
         intents=(hypothesis,),

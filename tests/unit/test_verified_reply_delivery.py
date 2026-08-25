@@ -209,6 +209,25 @@ class VerifiedReplyDeliveryTests(unittest.TestCase):
         self.assertIn("no request has been recorded yet", prepared.reply_plan.text)
         self.assertEqual(prepared.reply_plan.text, prepared.command.arguments.text)
 
+    def test_bonus_request_status_is_delivered_as_read_only_information(self) -> None:
+        verification, response = _outcome(
+            IntentId.BONUS_REQUEST_STATUS,
+            text="Your previous loyalty bonus request is already being reviewed.",
+            reason="bonus.request_in_review",
+        )
+
+        prepared = prepare_verified_response_delivery(
+            _context(),
+            _verified_fence(),
+            verification,
+            response,
+            NOW + timedelta(seconds=1),
+        )
+
+        assert prepared is not None
+        self.assertEqual(ActionName.STORE_REPLY, prepared.command.action)
+        self.assertEqual(response.text, prepared.reply_plan.text)
+
     def test_operator_information_never_claims_that_routing_happened(self) -> None:
         verification, response = _outcome(
             IntentId.HUMAN_OPERATOR,

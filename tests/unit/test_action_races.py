@@ -47,6 +47,7 @@ from tests.unit.test_action_pipeline import (
 from tests.unit.test_action_pipeline import (
     _bonus_case,
     _pipeline,
+    _understanding,
 )
 from tests.unit.test_action_pipeline import (
     _context as _acting_context,
@@ -238,6 +239,7 @@ class _Harness:
             self.action_context,
             verification,
             evidence,
+            understanding=_understanding(context=self.action_context),
             active_run=_pipeline_active_run(),
             now=NOW,
         )
@@ -254,6 +256,20 @@ class _Harness:
             NOW,
         )
         self.database = _FakeDatabase()
+        self.database["conversations"].insert_one(
+            {
+                "tenant_id": self.action_context.tenant_id,
+                "conversation_id": self.action_context.conversation_id,
+                "user_id": self.action_context.subject_id,
+                "preferred_language": "pl",
+                "revision": self.action_context.conversation_revision,
+                "last_message_sequence": self.action_context.conversation_revision,
+                "delivery_proof_epoch": 0,
+                "requires_operator": False,
+                "created_at": NOW - timedelta(minutes=1),
+                "updated_at": NOW,
+            }
+        )
         self.outbox = _repository(self.database)
         self.roles = InMemorySubjectRoles()
         self.roles.seed(

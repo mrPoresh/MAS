@@ -613,6 +613,38 @@ export interface SimulatorIntentResult {
   readonly action_executed: false;
 }
 
+export type SimulatorActionPreviewDisposition =
+  | 'no_action'
+  | 'denied'
+  | 'approval_required'
+  | 'authorized';
+
+export type SimulatorActionName =
+  | 'request_bonus'
+  | 'mark_operator_required'
+  | 'store_reply';
+
+export type SimulatorAuthorizationDecision =
+  | 'allowed'
+  | 'denied'
+  | 'approval_required'
+  | 'expired'
+  | 'revoked';
+
+/** Product proposal/policy projection that cannot cross the commit boundary. */
+export interface SimulatorActionPreview {
+  readonly dry_run: true;
+  readonly disposition: SimulatorActionPreviewDisposition;
+  readonly reason_code: string;
+  readonly action: SimulatorActionName | null;
+  readonly authorization_decision: SimulatorAuthorizationDecision | null;
+  readonly proposal_id: string | null;
+  readonly authorization_id: string | null;
+  readonly commit_attempted: false;
+  readonly command_prepared: false;
+  readonly receipt_created: false;
+}
+
 export interface SimulatorRunResponse {
   readonly tenant_id: string;
   readonly simulation_id: string;
@@ -627,11 +659,13 @@ export interface SimulatorRunResponse {
   readonly handoff_required: boolean;
   readonly response_text: string | null;
   readonly intent_results: readonly SimulatorIntentResult[];
+  readonly action_preview: SimulatorActionPreview | null;
 }
 
 export type ScenarioIntentId =
   | 'bonus_eligibility'
   | 'bonus_request'
+  | 'bonus_request_status'
   | 'promotions'
   | 'payout_status'
   | 'document_status'

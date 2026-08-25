@@ -139,7 +139,11 @@ class EvidenceReadToolHandler:
         observed_at: datetime,
     ) -> EvidenceReadOutcome:
         if self._operation == EvidenceToolOperation.ACCOUNT_PROFILE:
-            if intent_id not in {IntentId.BONUS_ELIGIBILITY, IntentId.BONUS_REQUEST}:
+            if intent_id not in {
+                IntentId.BONUS_ELIGIBILITY,
+                IntentId.BONUS_REQUEST,
+                IntentId.BONUS_REQUEST_STATUS,
+            }:
                 raise ValueError("account profile operation has an invalid intent owner")
             return self._reader.read_user(
                 context,

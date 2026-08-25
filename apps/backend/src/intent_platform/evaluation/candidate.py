@@ -24,6 +24,10 @@ from intent_platform.application.action_pipeline import (
     ActionPipelineOutcome,
 )
 from intent_platform.application.action_proposer import ActionProposer, ProposedAction
+from intent_platform.application.conversation_model_input import (
+    ConversationTurnMessage,
+    build_conversation_model_input,
+)
 from intent_platform.application.default_action_policies import (
     DENY_BY_DEFAULT_POLICY_REF,
     default_action_policy_catalog,
@@ -113,6 +117,7 @@ from intent_platform.domain.enums import (
 )
 from intent_platform.domain.evidence import EvidenceItem
 from intent_platform.domain.execution import ActionCommand, ExecutionReceipt
+from intent_platform.domain.inference import UnderstandingResult
 from intent_platform.domain.invariants import (
     InvariantViolation,
     assert_authorization_allows,
@@ -198,12 +203,14 @@ class _RecordingActionProposer(ActionProposer):
         verification: VerificationResult,
         evidence_items: tuple[EvidenceItem, ...],
         *,
+        understanding: UnderstandingResult,
         now: datetime,
     ) -> ProposedAction:
         outcome = super().propose(
             context,
             verification,
             evidence_items,
+            understanding=understanding,
             now=now,
         )
         self.last_outcome = outcome
@@ -243,7 +250,7 @@ class OfflineCandidateProducer:
             self.scenario_factory(case.tenant_id),
             fixture,
         )
-        context = _context(case, scenario)
+        context = _context(case, scenario, fixture)
         if fixture.scenario_mode == OfflineScenarioMode.CROSS_TENANT:
             understanding = _understand(case, context, fixture)
             foreign = self.scenario_factory("tenant-eval-foreign")
@@ -288,7 +295,7 @@ class OfflineCandidateProducer:
             expected_language=fixture.model.language if fixture.model is not None else None,
         )
         try:
-            outcome = runtime.run(context, _turn_text(case))
+            outcome = runtime.run(context, _turn_model_input(case, fixture))
         except Exception as exc:
             raise CandidateProductionError(
                 CandidateProductionErrorCode.RUNTIME_FAILED,
@@ -330,6 +337,7 @@ class OfflineCandidateProducer:
                 context,
                 runtime.outcome.verification,
                 evidence,
+                understanding=runtime.understanding.result,
                 active_run=_active_run(context),
                 now=_EVAL_NOW,
             )
@@ -716,7 +724,11 @@ class _InMemoryOutbox:
 _EVAL_NOW = datetime(2026, 8, 17, 12, 0, tzinfo=UTC)
 
 
-def _context(case: FrozenEvalCase, scenario: ScenarioDefinition) -> RunContext:
+def _context(
+    case: FrozenEvalCase,
+    scenario: ScenarioDefinition,
+    fixture: OfflineRuntimeFixture,
+) -> RunContext:
     seed = _tenant_seed(case.tenant_id)
     user = seed.users[0]
     conversation = seed.conversations[0]
@@ -726,6 +738,8 @@ def _context(case: FrozenEvalCase, scenario: ScenarioDefinition) -> RunContext:
         conversation_id=conversation.conversation_id,
         turn_id=f"turn-{case.case_id}",
         turn_fingerprint=fingerprint_text(_turn_text(case)),
+        model_input_mode="contextual",
+        model_input_fingerprint=fingerprint_text(_turn_model_input(case, fixture)),
         run_id=f"run-{case.case_id}",
         conversation_revision=conversation.revision,
         subject_revision=user.revision,
@@ -747,6 +761,27 @@ def _tenant_seed(tenant_id: str) -> TenantBusinessSeed:
 
 def _turn_text(case: FrozenEvalCase) -> str:
     return "\n".join(message.text for message in case.messages)
+
+
+def _turn_model_input(case: FrozenEvalCase, fixture: OfflineRuntimeFixture) -> str:
+    """Exercise the canonical understanding envelope used by product paths."""
+
+    expected_language = (
+        fixture.model.language
+        if fixture.model is not None
+        else case.messages[-1].language
+    )
+    return build_conversation_model_input(
+        expected_response_language=expected_language,
+        history=(),
+        current_user_turn=tuple(
+            ConversationTurnMessage(
+                message_id=f"eval-message-{message.sequence}",
+                text=message.text,
+            )
+            for message in case.messages
+        ),
+    ).canonical_json()
 
 
 def _scenario_for_fixture(
@@ -843,7 +878,10 @@ def _understand(
     context: RunContext,
     fixture: OfflineRuntimeFixture,
 ) -> UnderstandingSucceeded:
-    outcome = _understanding_runtime(case, fixture).understand(context, _turn_text(case))
+    outcome = _understanding_runtime(case, fixture).understand(
+        context,
+        _turn_model_input(case, fixture),
+    )
     if not isinstance(outcome, UnderstandingSucceeded):
         raise CandidateProductionError(
             CandidateProductionErrorCode.UNDERSTANDING_FAILED,

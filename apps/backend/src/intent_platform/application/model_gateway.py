@@ -98,6 +98,7 @@ class StructuredModelRequest(ContractModel):
     tenant_id: OpaqueId
     run_id: OpaqueId
     turn_fingerprint: Fingerprint
+    model_input_fingerprint: Fingerprint
     attempt_id: OpaqueId
     attempt_number: Annotated[int, Field(ge=1, le=2)]
     model_profile_ref: VersionedRef
@@ -128,6 +129,8 @@ class StructuredModelRequest(ContractModel):
             raise ValueError("model request must pin a schema reference")
         if self.output_schema_ref.fingerprint != fingerprint_text(self.output_schema_json):
             raise ValueError("output schema fingerprint does not match its exact JSON")
+        if self.model_input_fingerprint != fingerprint_text(self.input_text):
+            raise ValueError("model input fingerprint does not match its exact text")
         if self.attempt_number == 1 and self.repair_of_attempt_id is not None:
             raise ValueError("the first model attempt cannot repair another attempt")
         if self.attempt_number > 1 and self.repair_of_attempt_id is None:

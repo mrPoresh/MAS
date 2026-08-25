@@ -14,6 +14,7 @@ from intent_platform.application.action_pipeline import (
     ActionPipelineDisposition,
     ActionPipelineError,
     ActionPipelineOutcome,
+    ActionPreviewDisposition,
 )
 from intent_platform.application.action_proposer import (
     ActionProposer,
@@ -62,9 +63,11 @@ from intent_platform.domain.enums import (
     IntentId,
     RiskLevel,
     RunStatus,
+    SemanticStatus,
     VerificationDecision,
 )
 from intent_platform.domain.evidence import EvidenceFact, EvidenceItem
+from intent_platform.domain.inference import IntentHypothesis, UnderstandingResult
 from intent_platform.domain.invariants import (
     assert_authorization_allows,
     assert_command_chain,
@@ -110,6 +113,8 @@ def _context(*, deadline_seconds: int = 30) -> RunContext:
         conversation_id=CONVERSATION,
         turn_id="turn-1",
         turn_fingerprint=fingerprint_text("turn"),
+        model_input_mode="contextual",
+        model_input_fingerprint=fingerprint_text("model-input"),
         run_id="run-1",
         conversation_revision=4,
         subject_revision=7,
@@ -183,6 +188,45 @@ def _bonus_case() -> tuple[VerificationResult, tuple[EvidenceItem, ...]]:
     )
 
 
+def _understanding(
+    intent_id: IntentId = IntentId.BONUS_REQUEST,
+    *,
+    explicit_action_requested: bool = True,
+    context: RunContext | None = None,
+) -> UnderstandingResult:
+    active_context = context if context is not None else _context()
+    return UnderstandingResult(
+        meta=ArtifactMeta(
+            artifact_id="understanding-current-turn",
+            tenant_id=active_context.tenant_id,
+            run_id=active_context.run_id,
+            created_at=NOW,
+            schema_version="2.0",
+        ),
+        turn_fingerprint=active_context.turn_fingerprint,
+        model_input_fingerprint=(
+            active_context.model_input_fingerprint or fingerprint_text("model-input")
+        ),
+        language="en",
+        semantic_status=SemanticStatus.COMPLETE,
+        intents=(
+            IntentHypothesis(
+                meta=ArtifactMeta(
+                    artifact_id=f"intent-current-{intent_id.value}",
+                    tenant_id=active_context.tenant_id,
+                    run_id=active_context.run_id,
+                    created_at=NOW,
+                ),
+                intent_id=intent_id,
+                confidence=0.99,
+                explicit_action_requested=explicit_action_requested,
+            ),
+        ),
+        model_profile_ref=active_context.dependency_lock.model_profile,
+        prompt_ref=active_context.dependency_lock.prompt_bundle,
+    )
+
+
 def _operator_case() -> tuple[VerificationResult, tuple[EvidenceItem, ...]]:
     item = _evidence(IntentId.HUMAN_OPERATOR)
     return (
@@ -200,6 +244,16 @@ class _Activation:
 
     def read_activation(self, context: RunContext) -> ActivationState:
         return self.state
+
+
+class _CountingActivation(_Activation):
+    def __init__(self, state: ActivationState) -> None:
+        super().__init__(state)
+        self.calls = 0
+
+    def read_activation(self, context: RunContext) -> ActivationState:
+        self.calls += 1
+        return super().read_activation(context)
 
 
 def _activation(**overrides: object) -> ActivationState:
@@ -288,7 +342,13 @@ class ActionProposerTests(unittest.TestCase):
     def test_an_approved_bonus_intent_produces_a_supported_proposal(self) -> None:
         verification, evidence = _bonus_case()
 
-        proposed = self.proposer.propose(self.context, verification, evidence, now=NOW)
+        proposed = self.proposer.propose(
+            self.context,
+            verification,
+            evidence,
+            understanding=_understanding(context=self.context),
+            now=NOW,
+        )
 
         self.assertEqual(ProposalDisposition.PROPOSED, proposed.disposition)
         assert proposed.proposal is not None and proposed.verification is not None
@@ -302,10 +362,82 @@ class ActionProposerTests(unittest.TestCase):
         self.assertEqual(4, proposed.proposal.revision_fence.expected_conversation_revision)
         self.assertEqual(7, proposed.proposal.revision_fence.expected_subject_revision)
 
+    def test_bonus_request_requires_an_explicit_signal_from_this_turn(self) -> None:
+        verification, evidence = _bonus_case()
+        current = _understanding(context=self.context)
+        cases = (
+            current.model_copy(
+                update={
+                    "intents": (
+                        current.intents[0].model_copy(
+                            update={"explicit_action_requested": False}
+                        ),
+                    )
+                }
+            ),
+            current.model_copy(update={"turn_fingerprint": fingerprint_text("older-turn")}),
+        )
+
+        for signal in cases:
+            with self.subTest(signal=signal):
+                proposed = self.proposer.propose(
+                    self.context,
+                    verification,
+                    evidence,
+                    understanding=signal,
+                    now=NOW,
+                )
+
+                self.assertEqual(ProposalDisposition.NO_ACTION, proposed.disposition)
+
+    def test_bonus_request_requires_the_exact_eligible_reason(self) -> None:
+        verification, evidence = _bonus_case()
+        pending_result = verification.intent_results[0].model_copy(
+            update={"reason_codes": ("bonus.request_in_review",)}
+        )
+        pending = verification.model_copy(update={"intent_results": (pending_result,)})
+
+        proposed = self.proposer.propose(
+            self.context,
+            pending,
+            evidence,
+            understanding=_understanding(context=self.context),
+            now=NOW,
+        )
+
+        self.assertEqual(ProposalDisposition.NO_ACTION, proposed.disposition)
+
+    def test_bonus_request_status_never_owns_the_business_action(self) -> None:
+        item = _evidence(IntentId.BONUS_REQUEST_STATUS)
+        verification = _verification(
+            (IntentId.BONUS_REQUEST_STATUS, VerificationDecision.APPROVED),
+            evidence=(item,),
+        )
+
+        proposed = self.proposer.propose(
+            self.context,
+            verification,
+            (item,),
+            understanding=_understanding(
+                IntentId.BONUS_REQUEST_STATUS,
+                explicit_action_requested=True,
+                context=self.context,
+            ),
+            now=NOW,
+        )
+
+        self.assertEqual(ProposalDisposition.NO_ACTION, proposed.disposition)
+
     def test_the_acting_verification_is_derived_not_mutated(self) -> None:
         verification, evidence = _bonus_case()
 
-        proposed = self.proposer.propose(self.context, verification, evidence, now=NOW)
+        proposed = self.proposer.propose(
+            self.context,
+            verification,
+            evidence,
+            understanding=_understanding(context=self.context),
+            now=NOW,
+        )
 
         assert proposed.verification is not None
         self.assertFalse(any(r.action_allowed for r in verification.intent_results))
@@ -320,7 +452,15 @@ class ActionProposerTests(unittest.TestCase):
     def test_an_operator_intent_proposes_a_handoff_with_its_reason(self) -> None:
         verification, evidence = _operator_case()
 
-        proposed = self.proposer.propose(self.context, verification, evidence, now=NOW)
+        proposed = self.proposer.propose(
+            self.context,
+            verification,
+            evidence,
+            understanding=_understanding(
+                IntentId.HUMAN_OPERATOR, context=self.context
+            ),
+            now=NOW,
+        )
 
         assert proposed.proposal is not None
         self.assertEqual(ActionName.MARK_OPERATOR_REQUIRED, proposed.proposal.action)
@@ -342,7 +482,13 @@ class ActionProposerTests(unittest.TestCase):
             evidence=(item,),
         )
 
-        proposed = self.proposer.propose(self.context, verification, (item,), now=NOW)
+        proposed = self.proposer.propose(
+            self.context,
+            verification,
+            (item,),
+            understanding=_understanding(IntentId.PROMOTIONS, context=self.context),
+            now=NOW,
+        )
 
         self.assertEqual(ProposalDisposition.NO_ACTION, proposed.disposition)
         self.assertEqual("no_intent_owns_a_granted_action", proposed.reason_code)
@@ -357,7 +503,13 @@ class ActionProposerTests(unittest.TestCase):
             evidence=(item,),
         )
 
-        proposed = self.proposer.propose(self.context, verification, (item,), now=NOW)
+        proposed = self.proposer.propose(
+            self.context,
+            verification,
+            (item,),
+            understanding=_understanding(IntentId.GREETING, context=self.context),
+            now=NOW,
+        )
 
         self.assertEqual(ProposalDisposition.NO_ACTION, proposed.disposition)
         self.assertEqual("no_intent_owns_a_granted_action", proposed.reason_code)
@@ -369,7 +521,13 @@ class ActionProposerTests(unittest.TestCase):
             evidence=(item,),
         )
 
-        proposed = self.proposer.propose(self.context, verification, (item,), now=NOW)
+        proposed = self.proposer.propose(
+            self.context,
+            verification,
+            (item,),
+            understanding=_understanding(context=self.context),
+            now=NOW,
+        )
 
         self.assertEqual(ProposalDisposition.NO_ACTION, proposed.disposition)
         self.assertEqual("verification_did_not_approve", proposed.reason_code)
@@ -378,7 +536,13 @@ class ActionProposerTests(unittest.TestCase):
         verification, evidence = _bonus_case()
         proposer = ActionProposer(catalog=default_action_policy_catalog("tenant-b"))
 
-        proposed = proposer.propose(self.context, verification, evidence, now=NOW)
+        proposed = proposer.propose(
+            self.context,
+            verification,
+            evidence,
+            understanding=_understanding(context=self.context),
+            now=NOW,
+        )
 
         self.assertEqual(ProposalDisposition.NO_ACTION, proposed.disposition)
         self.assertEqual("no_intent_owns_a_granted_action", proposed.reason_code)
@@ -397,7 +561,13 @@ class ActionProposerTests(unittest.TestCase):
             }
         )
 
-        proposed = self.proposer.propose(read_only, verification, evidence, now=NOW)
+        proposed = self.proposer.propose(
+            read_only,
+            verification,
+            evidence,
+            understanding=_understanding(context=read_only),
+            now=NOW,
+        )
 
         self.assertEqual(ProposalDisposition.NO_ACTION, proposed.disposition)
 
@@ -414,6 +584,7 @@ class ActionProposerTests(unittest.TestCase):
             self.context,
             verification,
             (bonus, operator),
+            understanding=_understanding(context=self.context),
             now=NOW,
         )
 
@@ -431,6 +602,7 @@ class ActionProposerTests(unittest.TestCase):
                 self.context,
                 verification,
                 evidence,
+                understanding=_understanding(context=self.context),
                 now=NOW.replace(tzinfo=None),
             )
 
@@ -450,6 +622,9 @@ class ActionPipelineTests(unittest.TestCase):
             self.context,
             verification,
             evidence,
+            understanding=_understanding(
+                IntentId.HUMAN_OPERATOR, context=self.context
+            ),
             active_run=_active_run(),
             now=NOW,
         )
@@ -462,6 +637,146 @@ class ActionPipelineTests(unittest.TestCase):
             outcome.commit.disposition,
         )
         self.assertEqual(outcome.command.command_id, outcome.commit.commit.command_id)  # type: ignore[union-attr]
+
+    def test_cross_run_understanding_with_same_input_hash_stops_before_commit(self) -> None:
+        verification, evidence = _operator_case()
+        activation = _CountingActivation(_activation())
+        catalog = default_action_policy_catalog(TENANT)
+        pipeline = ActionPipeline(
+            proposer=ActionProposer(catalog=catalog),
+            engine=DenyByDefaultPolicyEngine(
+                deny_by_default_ref=DENY_BY_DEFAULT_POLICY_REF,
+                catalog=catalog,
+                emergency=StaticEmergencyDeny(),
+            ),
+            gate=ActionCommitGate(activation=activation),
+        )
+        foreign = _understanding(IntentId.HUMAN_OPERATOR, context=self.context).model_copy(
+            update={
+                "meta": _understanding(
+                    IntentId.HUMAN_OPERATOR, context=self.context
+                ).meta.model_copy(update={"run_id": "run-foreign"})
+            }
+        )
+
+        with self.assertRaises(ActionPipelineError):
+            pipeline.run(
+                self.context,
+                verification,
+                evidence,
+                understanding=foreign,
+                active_run=_active_run(),
+                now=NOW,
+            )
+
+        self.assertEqual(0, activation.calls)
+
+    def test_handoff_verification_requires_matching_current_understanding(self) -> None:
+        verification, evidence = _operator_case()
+        activation = _CountingActivation(_activation())
+        catalog = default_action_policy_catalog(TENANT)
+        pipeline = ActionPipeline(
+            proposer=ActionProposer(catalog=catalog),
+            engine=DenyByDefaultPolicyEngine(
+                deny_by_default_ref=DENY_BY_DEFAULT_POLICY_REF,
+                catalog=catalog,
+                emergency=StaticEmergencyDeny(),
+            ),
+            gate=ActionCommitGate(activation=activation),
+        )
+
+        outcome = pipeline.run(
+            self.context,
+            verification,
+            evidence,
+            understanding=_understanding(IntentId.GREETING, context=self.context),
+            active_run=_active_run(),
+            now=NOW,
+        )
+
+        self.assertEqual(ActionPipelineDisposition.NO_ACTION, outcome.disposition)
+        self.assertEqual(0, activation.calls)
+
+    def test_preview_rejects_foreign_or_stale_fence_before_proposal(self) -> None:
+        verification, evidence = _operator_case()
+        activation = _CountingActivation(_activation())
+        catalog = default_action_policy_catalog(TENANT)
+        pipeline = ActionPipeline(
+            proposer=ActionProposer(catalog=catalog),
+            engine=DenyByDefaultPolicyEngine(
+                deny_by_default_ref=DENY_BY_DEFAULT_POLICY_REF,
+                catalog=catalog,
+                emergency=StaticEmergencyDeny(),
+            ),
+            gate=ActionCommitGate(activation=activation),
+        )
+        fences = (
+            _active_run().model_copy(update={"conversation_id": "conversation-other"}),
+            _active_run().model_copy(update={"turn_id": "turn-other"}),
+            _active_run().model_copy(
+                update={"conversation_revision": 5, "turn_high_watermark": 5}
+            ),
+        )
+
+        for fence in fences:
+            with self.subTest(fence=fence), self.assertRaises(ActionPipelineError):
+                pipeline.preview(
+                    self.context,
+                    verification,
+                    evidence,
+                    understanding=_understanding(
+                        IntentId.HUMAN_OPERATOR, context=self.context
+                    ),
+                    active_run=fence,
+                    now=NOW,
+                )
+
+        self.assertEqual(0, activation.calls)
+
+    def test_preview_and_live_share_precommit_decision_but_preview_never_commits(self) -> None:
+        verification, evidence = _bonus_case()
+        activation = _CountingActivation(_activation())
+        catalog = default_action_policy_catalog(TENANT)
+        pipeline = ActionPipeline(
+            proposer=ActionProposer(catalog=catalog),
+            engine=DenyByDefaultPolicyEngine(
+                deny_by_default_ref=DENY_BY_DEFAULT_POLICY_REF,
+                catalog=catalog,
+                emergency=StaticEmergencyDeny(),
+            ),
+            gate=ActionCommitGate(activation=activation),
+        )
+        understanding = _understanding(context=self.context)
+
+        preview = pipeline.preview(
+            self.context,
+            verification,
+            evidence,
+            understanding=understanding,
+            active_run=_active_run(),
+            now=NOW,
+        )
+
+        self.assertEqual(ActionPreviewDisposition.AUTHORIZED, preview.disposition)
+        self.assertTrue(preview.dry_run)
+        self.assertFalse(preview.commit_attempted)
+        self.assertFalse(preview.command_prepared)
+        self.assertFalse(preview.receipt_created)
+        self.assertEqual(0, activation.calls)
+
+        live = pipeline.run(
+            self.context,
+            verification,
+            evidence,
+            understanding=understanding,
+            active_run=_active_run(),
+            now=NOW,
+        )
+
+        self.assertEqual(ActionPipelineDisposition.ENQUEUED, live.disposition)
+        self.assertEqual(1, activation.calls)
+        self.assertEqual(preview.proposal, live.proposal)
+        self.assertEqual(preview.authorization, live.authorization)
 
     def test_action_stage_events_carry_bounded_authoritative_references(self) -> None:
         verification, evidence = _operator_case()
@@ -481,6 +796,9 @@ class ActionPipelineTests(unittest.TestCase):
             self.context,
             verification,
             evidence,
+            understanding=_understanding(
+                IntentId.HUMAN_OPERATOR, context=self.context
+            ),
             active_run=_active_run(),
             now=NOW,
         )
@@ -519,6 +837,9 @@ class ActionPipelineTests(unittest.TestCase):
             self.context,
             verification,
             evidence,
+            understanding=_understanding(
+                IntentId.HUMAN_OPERATOR, context=self.context
+            ),
             active_run=_active_run(),
             now=NOW,
         )
@@ -527,7 +848,15 @@ class ActionPipelineTests(unittest.TestCase):
         assert outcome.command is not None
         acting = ActionProposer(
             catalog=default_action_policy_catalog(TENANT)
-        ).propose(self.context, verification, evidence, now=NOW)
+        ).propose(
+            self.context,
+            verification,
+            evidence,
+            understanding=_understanding(
+                IntentId.HUMAN_OPERATOR, context=self.context
+            ),
+            now=NOW,
+        )
         assert acting.verification is not None
         assert_command_chain(
             self.context,
@@ -553,6 +882,9 @@ class ActionPipelineTests(unittest.TestCase):
             self.context,
             verification,
             (*evidence, contextual_history),
+            understanding=_understanding(
+                IntentId.HUMAN_OPERATOR, context=self.context
+            ),
             active_run=_active_run(),
             now=NOW,
         )
@@ -567,6 +899,7 @@ class ActionPipelineTests(unittest.TestCase):
             self.context,
             verification,
             evidence,
+            understanding=_understanding(context=self.context),
             active_run=_active_run(),
             now=NOW,
         )
@@ -583,6 +916,7 @@ class ActionPipelineTests(unittest.TestCase):
             self.context,
             verification,
             evidence,
+            understanding=_understanding(context=self.context),
             active_run=_active_run(),
             now=NOW,
         )
@@ -602,6 +936,7 @@ class ActionPipelineTests(unittest.TestCase):
             self.context,
             verification,
             evidence,
+            understanding=_understanding(context=self.context),
             active_run=_active_run(),
             now=NOW,
             approval=_approval(),
@@ -613,6 +948,7 @@ class ActionPipelineTests(unittest.TestCase):
             self.context,
             verification,
             evidence,
+            understanding=_understanding(context=self.context),
             active_run=_active_run(),
             now=NOW,
             approval=_approval(provisional.authorization.to_ref()),
@@ -633,6 +969,9 @@ class ActionPipelineTests(unittest.TestCase):
             self.context,
             verification,
             evidence,
+            understanding=_understanding(
+                IntentId.HUMAN_OPERATOR, context=self.context
+            ),
             active_run=_active_run(),
             now=NOW,
         )
@@ -652,6 +991,9 @@ class ActionPipelineTests(unittest.TestCase):
             self.context,
             verification,
             evidence,
+            understanding=_understanding(
+                IntentId.HUMAN_OPERATOR, context=self.context
+            ),
             active_run=_active_run(),
             now=NOW,
         )
@@ -670,6 +1012,7 @@ class ActionPipelineTests(unittest.TestCase):
             self.context,
             verification,
             (item,),
+            understanding=_understanding(IntentId.PROMOTIONS, context=self.context),
             active_run=_active_run(),
             now=NOW,
         )
@@ -689,6 +1032,9 @@ class ActionPipelineTests(unittest.TestCase):
                 self.context,
                 foreign,
                 evidence,
+                understanding=_understanding(
+                    IntentId.HUMAN_OPERATOR, context=self.context
+                ),
                 active_run=_active_run(),
                 now=NOW,
             )
@@ -701,6 +1047,7 @@ class ActionPipelineTests(unittest.TestCase):
             context,
             verification,
             evidence,
+            understanding=_understanding(IntentId.HUMAN_OPERATOR, context=context),
             active_run=_active_run(),
             now=NOW,
         )
@@ -720,6 +1067,9 @@ class RunFenceTests(unittest.TestCase):
             self.context,
             verification,
             evidence,
+            understanding=_understanding(
+                IntentId.HUMAN_OPERATOR, context=self.context
+            ),
             active_run=_active_run(),
             now=NOW,
         )
@@ -735,6 +1085,7 @@ class RunFenceTests(unittest.TestCase):
             self.context,
             verification,
             evidence,
+            understanding=_understanding(context=self.context),
             active_run=_active_run(),
             now=NOW,
         )
@@ -753,6 +1104,7 @@ class RunFenceTests(unittest.TestCase):
             self.context,
             verification,
             (item,),
+            understanding=_understanding(IntentId.PROMOTIONS, context=self.context),
             active_run=_active_run(),
             now=NOW,
         )
@@ -768,6 +1120,9 @@ class RunFenceTests(unittest.TestCase):
                     self.context,
                     verification,
                     evidence,
+                    understanding=_understanding(
+                        IntentId.HUMAN_OPERATOR, context=self.context
+                    ),
                     active_run=_active_run(status=status),
                     now=NOW,
                 )
@@ -778,7 +1133,13 @@ class ActionPipelineContractTests(unittest.TestCase):
         verification, evidence = _bonus_case()
         proposed = ActionProposer(
             catalog=default_action_policy_catalog(TENANT)
-        ).propose(_context(), verification, evidence, now=NOW)
+        ).propose(
+            _context(),
+            verification,
+            evidence,
+            understanding=_understanding(),
+            now=NOW,
+        )
 
         with self.assertRaises(ValidationError):
             ActionPipelineOutcome(

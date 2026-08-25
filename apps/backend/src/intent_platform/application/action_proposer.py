@@ -5,6 +5,7 @@ from enum import StrEnum
 
 from pydantic import model_validator
 
+from intent_platform.application.clarification_handoff import ClarificationHandoffMaterial
 from intent_platform.domain.base import (
     ArtifactMeta,
     ArtifactRef,
@@ -23,11 +24,18 @@ from intent_platform.domain.decisions import (
     RevisionFence,
     VerificationResult,
 )
-from intent_platform.domain.enums import ActionName, IntentId, VerificationDecision
+from intent_platform.domain.enums import (
+    ActionName,
+    IntentId,
+    SemanticStatus,
+    VerificationDecision,
+)
 from intent_platform.domain.evidence import EvidenceItem
+from intent_platform.domain.inference import UnderstandingResult
 from intent_platform.domain.invariants import (
     InvariantViolation,
     assert_proposal_supported,
+    assert_understanding_budget,
     expected_idempotency_scope,
 )
 from intent_platform.domain.policies import ActionPolicy, ActionPolicyCatalog
@@ -39,6 +47,8 @@ _INTENT_ACTIONS: dict[IntentId, ActionName] = {
     IntentId.TECHNICAL_ISSUE: ActionName.MARK_OPERATOR_REQUIRED,
     IntentId.HUMAN_OPERATOR: ActionName.MARK_OPERATOR_REQUIRED,
 }
+
+_BONUS_ELIGIBLE_REASON = "bonus.eligible_request_not_submitted"
 
 
 class ProposalDisposition(StrEnum):
@@ -86,6 +96,7 @@ class ActionProposer:
         verification: VerificationResult,
         evidence_items: tuple[EvidenceItem, ...],
         *,
+        understanding: UnderstandingResult,
         now: datetime,
     ) -> ProposedAction:
         if now.tzinfo is None or now.utcoffset() is None:
@@ -100,14 +111,95 @@ class ActionProposer:
         if verification.aggregate_decision != VerificationDecision.APPROVED:
             return no_action("verification_did_not_approve")
 
-        candidate = self._first_actionable(context, verification)
+        try:
+            assert_understanding_budget(context, understanding)
+        except InvariantViolation:
+            return no_action("understanding_model_input_mismatch")
+
+        candidate = self._first_actionable(context, understanding, verification)
         if candidate is None:
             return no_action("no_intent_owns_a_granted_action")
         result, action, policy = candidate
 
+        return self._build_supported_action(
+            context,
+            verification,
+            evidence_items,
+            result=result,
+            action=action,
+            policy=policy,
+            now=now,
+        )
+
+    def propose_clarification_handoff(
+        self,
+        context: RunContext,
+        material: ClarificationHandoffMaterial,
+        *,
+        now: datetime,
+    ) -> ProposedAction:
+        """Propose only the deterministic operator handoff proved by ``material``."""
+
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("proposer clock must be timezone-aware")
+        # Re-validate even when a caller manufactured a Pydantic instance with
+        # ``model_construct``. This entrypoint accepts the exact typed proof,
+        # never an arbitrary verification/evidence pair.
+        exact = ClarificationHandoffMaterial.model_validate(
+            material.model_dump(mode="python"),
+            strict=True,
+        )
+        verification = exact.verification
+        evidence = exact.evidence
+        if (
+            verification.meta.tenant_id != context.tenant_id
+            or verification.meta.run_id != context.run_id
+            or evidence.meta.tenant_id != context.tenant_id
+            or evidence.meta.run_id != context.run_id
+        ):
+            raise ValueError("clarification handoff material is outside the run scope")
+        result = verification.intent_results[0]
+        action = ActionName.MARK_OPERATOR_REQUIRED
+        policy = self._catalog.policy_for(action)
+        if (
+            policy is None
+            or not policy.grants_action(
+                tenant_id=context.tenant_id,
+                intent_id=IntentId.HUMAN_OPERATOR,
+            )
+            or policy.action_ref not in context.dependency_lock.actions
+        ):
+            return ProposedAction(
+                disposition=ProposalDisposition.NO_ACTION,
+                reason_code="no_intent_owns_a_granted_action",
+            )
+        return self._build_supported_action(
+            context,
+            verification,
+            (evidence,),
+            result=result,
+            action=action,
+            policy=policy,
+            now=now,
+        )
+
+    def _build_supported_action(
+        self,
+        context: RunContext,
+        verification: VerificationResult,
+        evidence_items: tuple[EvidenceItem, ...],
+        *,
+        result: IntentVerification,
+        action: ActionName,
+        policy: ActionPolicy,
+        now: datetime,
+    ) -> ProposedAction:
         arguments = _arguments_for(context, action, result)
         if arguments is None:
-            return no_action("action_arguments_cannot_be_derived")
+            return ProposedAction(
+                disposition=ProposalDisposition.NO_ACTION,
+                reason_code="action_arguments_cannot_be_derived",
+            )
 
         acting = _acting_verification(verification, result, now=now)
         proposal = _build_proposal(
@@ -132,7 +224,10 @@ class ActionProposer:
                 now,
             )
         except InvariantViolation:
-            return no_action("proposal_is_not_supported_by_evidence")
+            return ProposedAction(
+                disposition=ProposalDisposition.NO_ACTION,
+                reason_code="proposal_is_not_supported_by_evidence",
+            )
         return ProposedAction(
             disposition=ProposalDisposition.PROPOSED,
             reason_code="intent_owns_a_granted_action",
@@ -143,6 +238,7 @@ class ActionProposer:
     def _first_actionable(
         self,
         context: RunContext,
+        understanding: UnderstandingResult,
         verification: VerificationResult,
     ) -> tuple[IntentVerification, ActionName, ActionPolicy] | None:
         """Pick at most one action; the platform allows one per run, deterministically."""
@@ -152,6 +248,14 @@ class ActionProposer:
                 continue
             action = _INTENT_ACTIONS.get(result.intent_id)
             if action is None:
+                continue
+            if not _understanding_owns_action(understanding, result.intent_id):
+                continue
+            if action == ActionName.REQUEST_BONUS and not _bonus_request_is_explicit_and_eligible(
+                context,
+                understanding,
+                result,
+            ):
                 continue
             policy = self._catalog.policy_for(action)
             if policy is None:
@@ -165,6 +269,48 @@ class ActionProposer:
                 continue
             return result, action, policy
         return None
+
+
+def _understanding_owns_action(
+    understanding: UnderstandingResult,
+    intent_id: IntentId,
+) -> bool:
+    if understanding.semantic_status != SemanticStatus.COMPLETE:
+        return False
+    return sum(intent.intent_id == intent_id for intent in understanding.intents) == 1
+
+
+def _bonus_request_is_explicit_and_eligible(
+    context: RunContext,
+    understanding: UnderstandingResult,
+    result: IntentVerification,
+) -> bool:
+    """Require both current-turn inference and exact authoritative eligibility.
+
+    The inference is only a request gate. Evidence-backed verification remains
+    the authority for eligibility, and neither history nor a status question can
+    independently create a business action.
+    """
+
+    if (
+        understanding.meta.tenant_id != context.tenant_id
+        or understanding.meta.run_id != context.run_id
+        or understanding.turn_fingerprint != context.turn_fingerprint
+        or understanding.model_input_fingerprint != context.model_input_fingerprint
+        or understanding.semantic_status != SemanticStatus.COMPLETE
+        or result.reason_codes != (_BONUS_ELIGIBLE_REASON,)
+    ):
+        return False
+    matches = tuple(
+        intent
+        for intent in understanding.intents
+        if intent.intent_id == IntentId.BONUS_REQUEST
+    )
+    return (
+        len(matches) == 1
+        and matches[0].explicit_action_requested
+        and not matches[0].missing_fields
+    )
 
 
 def _arguments_for(

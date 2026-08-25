@@ -7,6 +7,11 @@ from typing import Any, Protocol, cast
 
 from fastapi import FastAPI
 
+from intent_platform.application.action_pipeline import ActionPipeline
+from intent_platform.application.action_pipeline_factory import (
+    EMERGENCY_DENY_EPOCH,
+    build_default_action_pipeline,
+)
 from intent_platform.application.admin_bonuses import AdminBonusesApplicationService
 from intent_platform.application.admin_promotions import AdminPromotionsApplicationService
 from intent_platform.application.admin_users import AdminUsersApplicationService
@@ -54,7 +59,10 @@ from intent_platform.application.scenario_compiler import (
 from intent_platform.application.scenario_lifecycle import (
     ScenarioLifecycleApplicationService,
 )
-from intent_platform.application.scenario_versions import READ_RUNTIME_ASSIGNMENT
+from intent_platform.application.scenario_versions import (
+    ACTION_RUNTIME_ASSIGNMENT,
+    READ_RUNTIME_ASSIGNMENT,
+)
 from intent_platform.application.simulator import (
     InMemorySimulationRunClaims,
     ReadOnlySimulatorService,
@@ -99,6 +107,7 @@ from intent_platform.storage.mongo_run_budget import (
     RunBudgetError,
     RunBudgetScopeMismatch,
 )
+from intent_platform.storage.mongo_run_context import MongoActivation
 from intent_platform.storage.mongo_scenarios import MongoScenarioVersionRepository
 from intent_platform.storage.mongo_worker_operations import (
     MongoWorkerOperationsRepository,
@@ -210,6 +219,33 @@ class _MongoRunBudgetFactory:
         )
 
 
+class _MongoSimulatorActionPipelineFactory:
+    def __init__(
+        self,
+        database: _SharedMongoDatabase,
+        shared_client: _SharedMongoClient,
+    ) -> None:
+        self._database = database
+        self._shared_client = shared_client
+
+    def for_tenant(self, tenant_id: str) -> ActionPipeline:
+        scenarios = MongoScenarioVersionRepository(
+            cast(Any, self._database),
+            cast(Any, self._shared_client),
+            tenant_id=tenant_id,
+            assignment_key=ACTION_RUNTIME_ASSIGNMENT,
+        )
+        return build_default_action_pipeline(
+            tenant_id=tenant_id,
+            activation=MongoActivation(
+                cast(Any, self._database),
+                tenant_id=tenant_id,
+                scenarios=scenarios,
+                emergency_deny_epoch=EMERGENCY_DENY_EPOCH,
+            ),
+        )
+
+
 class _MongoReadOnlyRuntimeFactory:
     def __init__(
         self,
@@ -219,12 +255,14 @@ class _MongoReadOnlyRuntimeFactory:
         gateway: ModelGateway,
         model_name: str,
         max_output_tokens: int = 2_048,
+        assignment_key: str = READ_RUNTIME_ASSIGNMENT,
     ) -> None:
         self._database = database
         self._shared_client = shared_client
         self._gateway = gateway
         self._model_name = model_name
         self._max_output_tokens = max_output_tokens
+        self._assignment_key = assignment_key
 
     def create(self, *, tenant_id: str, language: str) -> ReadOnlyIntentRuntime:
         identity = MongoUserIdentityRepository(
@@ -283,7 +321,7 @@ class _MongoReadOnlyRuntimeFactory:
                     cast(Any, self._database),
                     cast(Any, self._shared_client),
                     tenant_id=tenant_id,
-                    assignment_key=READ_RUNTIME_ASSIGNMENT,
+                    assignment_key=self._assignment_key,
                 )
             ),
             planner=ReadPlanner(registry),
@@ -514,6 +552,7 @@ def _compose_simulator_service(
         gateway=gateway,
         model_name=model_name,
         max_output_tokens=max_output_tokens,
+        assignment_key=ACTION_RUNTIME_ASSIGNMENT,
     )
 
     def active_dependency_lock(*, tenant_id: str) -> DependencyLock:
@@ -522,7 +561,7 @@ def _compose_simulator_service(
                 cast(Any, database),
                 cast(Any, shared_client),
                 tenant_id=tenant_id,
-                assignment_key=READ_RUNTIME_ASSIGNMENT,
+                assignment_key=ACTION_RUNTIME_ASSIGNMENT,
             ).get_active_definition()
         except Exception:
             raise SimulatorUnavailableError("active scenario storage is unavailable") from None
@@ -536,6 +575,10 @@ def _compose_simulator_service(
         claims=InMemorySimulationRunClaims(),
         runtimes=runtime_factory,
         dependency_lock_factory=active_dependency_lock,
+        action_pipelines=_MongoSimulatorActionPipelineFactory(
+            database,
+            shared_client,
+        ),
     )
 
 

@@ -1191,6 +1191,8 @@ def _ceiling_planner_fixture() -> tuple[
         conversation_id="ceiling-conversation",
         turn_id="ceiling-turn",
         turn_fingerprint=fingerprint_text("ceiling-turn"),
+        model_input_mode="contextual",
+        model_input_fingerprint=fingerprint_text("ceiling-model-input"),
         run_id="ceiling-run",
         conversation_revision=1,
         subject_revision=0,
@@ -1252,8 +1254,11 @@ def _ceiling_understanding(
         for index, intent_id in enumerate(intents, start=1)
     )
     return UnderstandingResult(
-        meta=_ceiling_meta("understanding"),
+        meta=_ceiling_meta("understanding").model_copy(
+            update={"schema_version": "2.0"}
+        ),
         turn_fingerprint=context.turn_fingerprint,
+        model_input_fingerprint=fingerprint_text("ceiling-model-input"),
         language="ru",
         semantic_status=SemanticStatus.COMPLETE,
         intents=hypotheses,

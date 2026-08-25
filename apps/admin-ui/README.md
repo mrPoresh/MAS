@@ -11,7 +11,7 @@ contains:
   mutation receipt, and never grant eligibility;
 - persist-first live chat and conversation/turn inspection;
 - a bounded run inspector for verification, authorization, commands, and receipts;
-- a read-only message/history simulator with an allowlisted trace view;
+- a read-only message/history simulator with an allowlisted trace and dry-run action-policy view;
 - a structured Scenario Editor that compiles and durably saves tenant-scoped immutable drafts;
 - a Scenario versions workspace for exact READ-lane assignment and owner-only publish, activate,
   rollback, and revoke transitions.
@@ -88,8 +88,12 @@ the deterministic verifier/policy boundary can approve `bonus_eligibility`.
 Bonus writes are not optimistic UI state: the page updates only after an exact `COMPLETED`
 Proposal/Authorization/Command/Receipt result. Non-completed receipts trigger a bounded refresh.
 The simulator request carries stable simulation/conversation/message IDs, up to ten history items,
-and one to ten current-turn fragments. Its inspector renders only the explicit safe response DTO;
-it never dumps arbitrary provider or repository payloads.
+and one to ten current-turn fragments. Its inspector renders only the explicit safe response DTO,
+the exact pinned ACTION scenario, and a typed proposal/authorization preview. The preview stops
+before commit, command, receipt, or mutation and does not imply that Live Chat's contextual-action
+rollout gate is enabled. It never dumps arbitrary provider or repository payloads. The current
+Scenario Editor manages the READ lane; Simulator deliberately resolves the ACTION lane for Live
+semantic parity.
 
 The simulator is deliberately unavailable in the backend's production environment. The Scenario
 Editor accepts only structured selections from exact server-owned
@@ -101,6 +105,15 @@ published READ assignment. OWNER lifecycle changes use revision CAS, idempotency
 Proposal → Authorization → Command → Receipt chain; TESTER remains read-only except for saving a
 compiled draft. The UI has no raw scenario/policy editor, arbitrary endpoint runner, or
 secret-bearing configuration surface.
+
+Live Chat and Simulator use the same canonical split between prior `history` and the
+`current_user_turn`. Live Chat reconstructs bounded history from persisted, tenant-scoped messages
+and includes assistant replies only when durable delivery is proven; Simulator lets a tester enter
+the equivalent context directly and remains mutation-free. Context can resolve follow-ups but
+cannot serve as Evidence, authorization, or proof that an action ran. The repository runbook
+[`docs/runbooks/contextual-conversations.md`](../../docs/runbooks/contextual-conversations.md)
+documents the envelope, rollout controls, scenario safety rules, and the bonus request -> status
+regression flow.
 
 ## Verification
 

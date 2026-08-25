@@ -298,6 +298,8 @@ def _acting_context(
         conversation_id=conversation.conversation_id,
         turn_id=turn_id,
         turn_fingerprint=fingerprint_text(f"reachability:{turn_id}"),
+        model_input_mode="contextual",
+        model_input_fingerprint=fingerprint_text("model-input"),
         run_id=f"run-{turn_id}",
         conversation_revision=(
             conversation.revision if conversation_revision is None else conversation_revision
@@ -331,8 +333,11 @@ def _understanding(context: RunContext, intent_id: IntentId) -> UnderstandingRes
         explicit_action_requested=True,
     )
     return UnderstandingResult(
-        meta=_artifact_meta(context, f"understanding-{intent_id.value}"),
+        meta=_artifact_meta(
+            context, f"understanding-{intent_id.value}"
+        ).model_copy(update={"schema_version": "2.0"}),
         turn_fingerprint=context.turn_fingerprint,
+        model_input_fingerprint=fingerprint_text("model-input"),
         language="en",
         semantic_status=SemanticStatus.COMPLETE,
         intents=(hypothesis,),
@@ -369,6 +374,7 @@ def _active_run(context: RunContext) -> ActiveRunFence:
 
 def _operator_path(intent_id: IntentId):
     context = _acting_context()
+    understanding = _understanding(context, intent_id)
     tenant = deterministic_business_seed().tenants[0]
     user = tenant.users[0]
     conversation = tenant.conversations[0]
@@ -385,9 +391,9 @@ def _operator_path(intent_id: IntentId):
     verified = DeterministicReadOnlyVerifier(
         verifier_ref=DEFAULT_VERIFIER_REF,
         policy_refs=(DEFAULT_POLICY_REF,),
-    ).verify(
-        context,
-        _understanding(context, intent_id),
+        ).verify(
+            context,
+            understanding,
         (history,),
         AuthoritativeVersionMap(
             tenant_id=context.tenant_id,
@@ -400,6 +406,7 @@ def _operator_path(intent_id: IntentId):
         context,
         verified.verification,
         history.items,
+        understanding=understanding,
         active_run=_active_run(context),
         now=NOW,
     )
@@ -501,10 +508,9 @@ class ActionReachabilityTests(unittest.TestCase):
             NOW,
         )
 
-        outcome = _pipeline().run(
+        outcome = _pipeline().run_clarification_handoff(
             context,
-            material.verification,
-            (material.evidence,),
+            material,
             active_run=_active_run(context),
             now=NOW,
         )

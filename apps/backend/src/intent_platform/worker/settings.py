@@ -16,6 +16,8 @@ TenantId = Annotated[
     str,
     StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$"),
 ]
+WorkerContextMode = Literal["legacy", "shadow", "contextual"]
+CanonicalContextTarget = Literal["legacy", "contextual"]
 
 
 class WorkerSettings(BaseSettings):
@@ -48,6 +50,16 @@ class WorkerSettings(BaseSettings):
     # change user roles and write conversation replies, so it must be an
     # explicit operator decision rather than a side effect of an upgrade.
     worker_action_path_enabled: bool = False
+    # Contextual input is the product target.  ``legacy`` remains an explicit
+    # rollback, while ``shadow`` computes contextual input without making it
+    # canonical.  An empty tenant allowlist means every worker tenant; a
+    # non-empty one is an explicit canary subset.
+    worker_context_mode: WorkerContextMode = "contextual"
+    worker_context_tenants: Annotated[tuple[TenantId, ...], NoDecode] = ()
+    # Contextual understanding may be canaried while business actions stay
+    # disabled.  Enabling this separate gate is meaningful only for the
+    # canonical contextual mode and an already-enabled action path.
+    worker_context_actions_enabled: bool = False
     openai_api_key: SecretStr | None = None
     openai_model: Annotated[
         str,
@@ -84,6 +96,20 @@ class WorkerSettings(BaseSettings):
             raise ValueError("MAS_WORKER_TENANTS must be a non-empty CSV allowlist")
         return tuple(part.strip() for part in parts)
 
+    @field_validator("worker_context_tenants", mode="before")
+    @classmethod
+    def parse_optional_context_tenant_allowlist(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        if not value.strip():
+            return ()
+        parts = value.split(",")
+        if any(not part.strip() for part in parts):
+            raise ValueError(
+                "MAS_WORKER_CONTEXT_TENANTS must be empty or a strict CSV allowlist"
+            )
+        return tuple(part.strip() for part in parts)
+
     @model_validator(mode="after")
     def validate_runtime_relationships(self) -> WorkerSettings:
         if not self.worker_tenants:
@@ -92,6 +118,32 @@ class WorkerSettings(BaseSettings):
             raise ValueError("MAS_WORKER_TENANTS cannot contain more than 64 tenants")
         if len(self.worker_tenants) != len(set(self.worker_tenants)):
             raise ValueError("MAS_WORKER_TENANTS cannot contain duplicates")
+        if len(self.worker_context_tenants) > 64:
+            raise ValueError(
+                "MAS_WORKER_CONTEXT_TENANTS cannot contain more than 64 tenants"
+            )
+        if len(self.worker_context_tenants) != len(set(self.worker_context_tenants)):
+            raise ValueError("MAS_WORKER_CONTEXT_TENANTS cannot contain duplicates")
+        if any(
+            tenant_id not in self.worker_tenants
+            for tenant_id in self.worker_context_tenants
+        ):
+            raise ValueError(
+                "MAS_WORKER_CONTEXT_TENANTS must be a subset of MAS_WORKER_TENANTS"
+            )
+        if self.worker_context_mode == "legacy" and self.worker_context_tenants:
+            raise ValueError(
+                "MAS_WORKER_CONTEXT_TENANTS must be empty in legacy context mode"
+            )
+        if self.worker_context_actions_enabled:
+            if self.worker_context_mode != "contextual":
+                raise ValueError(
+                    "MAS_WORKER_CONTEXT_ACTIONS_ENABLED requires contextual mode"
+                )
+            if not self.worker_action_path_enabled:
+                raise ValueError(
+                    "MAS_WORKER_CONTEXT_ACTIONS_ENABLED requires the action path"
+                )
         if self.worker_lease_seconds <= self.worker_poll_seconds:
             raise ValueError("worker lease must be longer than the polling interval")
         if self.worker_action_path_enabled and self.openai_api_key is None:
@@ -108,3 +160,43 @@ class WorkerSettings(BaseSettings):
                 "path is enabled"
             )
         return self
+
+    @property
+    def effective_context_tenants(self) -> tuple[TenantId, ...]:
+        """Return the explicit contextual/shadow rollout population."""
+
+        if self.worker_context_mode == "legacy":
+            return ()
+        return self.worker_context_tenants or self.worker_tenants
+
+    def canonical_context_target(self, tenant_id: str) -> CanonicalContextTarget:
+        """Return the one canonical model-input target for an allowlisted tenant."""
+
+        self._require_worker_tenant(tenant_id)
+        if (
+            self.worker_context_mode == "contextual"
+            and tenant_id in self.effective_context_tenants
+        ):
+            return "contextual"
+        return "legacy"
+
+    def shadows_context_for(self, tenant_id: str) -> bool:
+        """Say whether a tenant computes contextual input without using it."""
+
+        self._require_worker_tenant(tenant_id)
+        return (
+            self.worker_context_mode == "shadow"
+            and tenant_id in self.effective_context_tenants
+        )
+
+    def contextual_actions_enabled_for(self, tenant_id: str) -> bool:
+        """Apply the business-action gate only to canonical contextual tenants."""
+
+        return (
+            self.worker_context_actions_enabled
+            and self.canonical_context_target(tenant_id) == "contextual"
+        )
+
+    def _require_worker_tenant(self, tenant_id: str) -> None:
+        if tenant_id not in self.worker_tenants:
+            raise ValueError("context rollout lookup is outside the worker tenant allowlist")

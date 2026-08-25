@@ -18,7 +18,12 @@ from intent_platform.domain.base import (
     ReasonCode,
     fingerprint_text,
 )
-from intent_platform.domain.context import DependencyLock, RunContext, TurnSnapshot
+from intent_platform.domain.context import (
+    DependencyLock,
+    ModelInputMode,
+    RunContext,
+    TurnSnapshot,
+)
 from intent_platform.domain.enums import RunContinuationDisposition, RunStatus
 from intent_platform.domain.read_outcomes import CombinedReadOnlyResponse
 
@@ -68,6 +73,39 @@ class PreparedRun(ContractModel):
         if self.fence.conversation_revision != self.context.conversation_revision:
             raise ValueError("run fence and run context pin different revisions")
         return self
+
+
+def bind_prepared_model_input(
+    prepared: PreparedRun,
+    *,
+    model_input: str,
+    mode: ModelInputMode,
+) -> PreparedRun:
+    """Bind the exact Understanding input before any durable run write.
+
+    The initial prepared context intentionally has no input binding because the
+    live context source is snapshot-dependent and can fail closed. Once bound,
+    the same prepared run cannot be reused with another mode or input.
+    """
+
+    fingerprint = fingerprint_text(model_input)
+    context = prepared.context
+    if context.model_input_mode is not None or context.model_input_fingerprint is not None:
+        if (
+            context.model_input_mode != mode
+            or context.model_input_fingerprint != fingerprint
+        ):
+            raise RunLaunchError("prepared run is already bound to another model input")
+        return prepared
+    payload = context.model_dump(mode="python")
+    payload.update(
+        {
+            "model_input_mode": mode,
+            "model_input_fingerprint": fingerprint,
+        }
+    )
+    bound_context = RunContext.model_validate(payload, strict=True)
+    return PreparedRun(context=bound_context, fence=prepared.fence)
 
 
 class RunLaunchDisposition(StrEnum):
@@ -168,6 +206,11 @@ class TurnRunLauncher:
         model_input: str,
         language: str,
     ) -> TurnRunLaunch:
+        if (
+            prepared.context.model_input_mode is None
+            or prepared.context.model_input_fingerprint != fingerprint_text(model_input)
+        ):
+            raise RunLaunchError("run context is not bound to the exact model input")
         superseded = self._superseded(prepared)
         if superseded is not None:
             return TurnRunLaunch(

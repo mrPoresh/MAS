@@ -22,6 +22,7 @@ from intent_platform.application.model_gateway import (
 from intent_platform.domain.base import (
     ArtifactMeta,
     ContractModel,
+    Fingerprint,
     JsonScalar,
     VersionedRef,
     fingerprint_text,
@@ -110,6 +111,7 @@ class UnderstandingFailureReason(StrEnum):
     MODEL_CALL_BUDGET_EXHAUSTED = "model_call_budget_exhausted"
     RESERVATION_REJECTED = "reservation_rejected"
     RESERVATION_REPLAYED = "reservation_replayed"
+    MODEL_INPUT_BINDING_MISMATCH = "model_input_binding_mismatch"
 
 
 class ModelAttemptRecord(ContractModel):
@@ -274,6 +276,12 @@ class UnderstandingRuntime:
 
     def understand(self, context: RunContext, text: str) -> UnderstandingRuntimeOutcome:
         attempts: list[ModelAttemptRecord] = []
+        model_input_fingerprint = fingerprint_text(text)
+        if context.model_input_fingerprint != model_input_fingerprint:
+            return self._failure(
+                UnderstandingFailureReason.MODEL_INPUT_BINDING_MISMATCH,
+                attempts,
+            )
         repair_of_attempt_id: str | None = None
         repair_feedback: str | None = None
         saw_invalid_output = False
@@ -334,6 +342,7 @@ class UnderstandingRuntime:
                 tenant_id=context.tenant_id,
                 run_id=context.run_id,
                 turn_fingerprint=context.turn_fingerprint,
+                model_input_fingerprint=model_input_fingerprint,
                 attempt_id=attempt_id,
                 attempt_number=attempt_number,
                 model_profile_ref=context.dependency_lock.model_profile,
@@ -402,7 +411,12 @@ class UnderstandingRuntime:
                     usage=response.usage,
                 )
             )
-            return self._success(context, parsed, tuple(attempts))
+            return self._success(
+                context,
+                parsed,
+                tuple(attempts),
+                model_input_fingerprint=model_input_fingerprint,
+            )
 
         reason = (
             UnderstandingFailureReason.MALFORMED_OUTPUT
@@ -465,6 +479,8 @@ class UnderstandingRuntime:
         context: RunContext,
         parsed: UnderstandingModelOutput,
         attempts: tuple[ModelAttemptRecord, ...],
+        *,
+        model_input_fingerprint: Fingerprint,
     ) -> UnderstandingSucceeded:
         created_at = self._clock()
         entity_artifacts: list[EntityValue] = []
@@ -501,8 +517,11 @@ class UnderstandingRuntime:
                 )
             )
         result = UnderstandingResult(
-            meta=self._meta(context, "understanding", created_at=created_at),
+            meta=self._meta(context, "understanding", created_at=created_at).model_copy(
+                update={"schema_version": "2.0"}
+            ),
             turn_fingerprint=context.turn_fingerprint,
+            model_input_fingerprint=model_input_fingerprint,
             language=parsed.language,
             semantic_status=parsed.semantic_status,
             intents=tuple(hypotheses),

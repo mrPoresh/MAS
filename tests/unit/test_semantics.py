@@ -37,10 +37,64 @@ def hypothesis(intent_id: IntentId, index: int) -> IntentHypothesis:
 
 
 class UnderstandingContractTests(unittest.TestCase):
+    def test_legacy_v1_understanding_cannot_claim_a_model_input_binding(self) -> None:
+        with self.assertRaises(ValidationError):
+            UnderstandingResult(
+                meta=meta("legacy-understanding"),
+                turn_fingerprint=fingerprint_text("turn"),
+                model_input_fingerprint=fingerprint_text("text"),
+                language="ru",
+                semantic_status=SemanticStatus.COMPLETE,
+                intents=(hypothesis(IntentId.PROMOTIONS, 1),),
+                model_profile_ref=MODEL,
+                prompt_ref=PROMPT,
+            )
+
+    def test_legacy_payload_without_binding_fails_closed_at_the_central_guard(self) -> None:
+        legacy = UnderstandingResult.model_construct(
+            meta=meta("legacy-understanding"),
+            turn_fingerprint=fingerprint_text("turn"),
+            language="ru",
+            semantic_status=SemanticStatus.COMPLETE,
+            intents=(hypothesis(IntentId.PROMOTIONS, 1),),
+            context_requests=(),
+            model_profile_ref=MODEL,
+            prompt_ref=PROMPT,
+            model_calls_used=1,
+        )
+
+        with self.assertRaises(InvariantViolation):
+            assert_understanding_budget(context(), legacy)
+
+    def test_unbound_context_and_mismatched_input_are_rejected(self) -> None:
+        result = UnderstandingResult(
+            meta=meta("understanding").model_copy(update={"schema_version": "2.0"}),
+            turn_fingerprint=fingerprint_text("turn"),
+            model_input_fingerprint=fingerprint_text("other-input"),
+            language="ru",
+            semantic_status=SemanticStatus.COMPLETE,
+            intents=(hypothesis(IntentId.PROMOTIONS, 1),),
+            model_profile_ref=MODEL,
+            prompt_ref=PROMPT,
+        )
+        with self.assertRaises(InvariantViolation):
+            assert_understanding_budget(context(), result)
+        with self.assertRaises(InvariantViolation):
+            assert_understanding_budget(
+                context().model_copy(
+                    update={
+                        "model_input_mode": None,
+                        "model_input_fingerprint": None,
+                    }
+                ),
+                result,
+            )
+
     def test_three_intents_and_two_model_calls_are_the_ceiling(self) -> None:
         result = UnderstandingResult(
-            meta=meta("understanding"),
+            meta=meta("understanding").model_copy(update={"schema_version": "2.0"}),
             turn_fingerprint=fingerprint_text("turn"),
+            model_input_fingerprint=fingerprint_text("text"),
             language="ru",
             semantic_status=SemanticStatus.COMPLETE,
             intents=(
@@ -57,8 +111,11 @@ class UnderstandingContractTests(unittest.TestCase):
     def test_four_intents_are_rejected(self) -> None:
         with self.assertRaises(ValidationError):
             UnderstandingResult(
-                meta=meta("understanding"),
+                meta=meta("understanding").model_copy(
+                    update={"schema_version": "2.0"}
+                ),
                 turn_fingerprint=fingerprint_text("turn"),
+                model_input_fingerprint=fingerprint_text("text"),
                 language="ru",
                 semantic_status=SemanticStatus.COMPLETE,
                 intents=(
@@ -75,8 +132,11 @@ class UnderstandingContractTests(unittest.TestCase):
     def test_complete_understanding_requires_an_intent(self) -> None:
         with self.assertRaises(ValidationError):
             UnderstandingResult(
-                meta=meta("understanding"),
+                meta=meta("understanding").model_copy(
+                    update={"schema_version": "2.0"}
+                ),
                 turn_fingerprint=fingerprint_text("turn"),
+                model_input_fingerprint=fingerprint_text("text"),
                 language="ru",
                 semantic_status=SemanticStatus.COMPLETE,
                 model_profile_ref=MODEL,
@@ -85,8 +145,9 @@ class UnderstandingContractTests(unittest.TestCase):
 
     def test_unpinned_prompt_is_rejected(self) -> None:
         result = UnderstandingResult(
-            meta=meta("understanding"),
+            meta=meta("understanding").model_copy(update={"schema_version": "2.0"}),
             turn_fingerprint=fingerprint_text("turn"),
+            model_input_fingerprint=fingerprint_text("text"),
             language="ru",
             semantic_status=SemanticStatus.COMPLETE,
             intents=(hypothesis(IntentId.PROMOTIONS, 1),),
@@ -98,8 +159,9 @@ class UnderstandingContractTests(unittest.TestCase):
 
     def test_unpinned_model_and_wrong_turn_are_rejected(self) -> None:
         result = UnderstandingResult(
-            meta=meta("understanding"),
+            meta=meta("understanding").model_copy(update={"schema_version": "2.0"}),
             turn_fingerprint=fingerprint_text("other-turn"),
+            model_input_fingerprint=fingerprint_text("text"),
             language="ru",
             semantic_status=SemanticStatus.COMPLETE,
             intents=(hypothesis(IntentId.PROMOTIONS, 1),),

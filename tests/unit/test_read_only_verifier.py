@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 
 from intent_platform.application.read_only_verifier import DeterministicReadOnlyVerifier
-from intent_platform.domain.base import ArtifactMeta, VersionedRef
+from intent_platform.domain.base import ArtifactMeta, VersionedRef, fingerprint_text
 from intent_platform.domain.enums import (
     EvidenceRevisionScope,
     IntentId,
@@ -51,8 +51,9 @@ def understanding(
         for index, intent_id in enumerate(intent_ids, start=1)
     )
     return UnderstandingResult(
-        meta=meta("understanding"),
+        meta=meta("understanding").model_copy(update={"schema_version": "2.0"}),
         turn_fingerprint=active_context.turn_fingerprint,
+        model_input_fingerprint=fingerprint_text("text"),
         language=language,
         semantic_status=semantic_status,
         intents=hypotheses,
@@ -267,6 +268,57 @@ class ReadOnlyVerifierTests(unittest.TestCase):
         self.assertIn("принята в обработку", request_text)
         self.assertNotIn("отправлена", request_text)
         self.assertIn("можно подготовить", eligibility_text)
+
+    def test_bonus_request_status_is_localized_and_read_only(self) -> None:
+        active_context = run_context()
+        for language, expected in (
+            ("en", "No loyalty bonus request"),
+            ("pl", "nie ma obecnie zarejestrowanego wniosku"),
+            ("de", "keine Anfrage zum Treuebonus"),
+            ("ru", "не зарегистрирована заявка"),
+        ):
+            with self.subTest(language=language):
+                status = reader().read_user(
+                    active_context,
+                    intent_id=IntentId.BONUS_REQUEST_STATUS,
+                    observed_at=NOW,
+                )
+                result = verifier().verify(
+                    active_context,
+                    understanding(IntentId.BONUS_REQUEST_STATUS, language=language),
+                    (status,),
+                    versions(status),
+                    now=NOW,
+                )
+
+                part = result.response.intent_parts[0]
+                self.assertEqual(VerificationDecision.APPROVED, part.decision)
+                self.assertEqual(("bonus.request_not_submitted",), part.reason_codes)
+                self.assertIn(expected, part.text)
+                self.assertFalse(part.action_executed)
+                self.assertFalse(result.verification.intent_results[0].action_allowed)
+
+    def test_bonus_request_status_reports_an_existing_pending_request(self) -> None:
+        base_user, *_ = tenant_a_records()
+        status = reader(
+            user=base_user.model_copy(update={"roles": ("bonus_req",)})
+        ).read_user(
+            run_context(),
+            intent_id=IntentId.BONUS_REQUEST_STATUS,
+            observed_at=NOW,
+        )
+
+        result = verifier().verify(
+            run_context(),
+            understanding(IntentId.BONUS_REQUEST_STATUS, language="ru"),
+            (status,),
+            versions(status),
+            now=NOW,
+        )
+
+        part = result.response.intent_parts[0]
+        self.assertEqual(("bonus.request_in_review",), part.reason_codes)
+        self.assertIn("уже рассматривается", part.text)
 
     def test_no_data_and_unknown_status_remain_conservative(self) -> None:
         active_context = run_context()

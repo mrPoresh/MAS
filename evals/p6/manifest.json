@@ -44,7 +44,7 @@
     {
       "name": "offline-candidate-producer",
       "version": "1.0.0",
-      "fingerprint": "21276310d06cee3ec031bed127c0a4e3d96f7245e9dacd1e600967626f22b8e6"
+      "fingerprint": "203ba72dd38c10915682f4b4f3e38ab73dbecf5db59015ea0ec6f0c0526c53a7"
     },
     {
       "name": "action-commit",
@@ -54,22 +54,22 @@
     {
       "name": "action-proposer",
       "version": "1.0.0",
-      "fingerprint": "b33b9acef1c45cec6aaa8410be143e57f345b188476599c8211ed235cc4e12cc"
+      "fingerprint": "a86a26a7978dd69040f28b1d00c0ca82e3e24ff0e03b4c6bc8a06912c8d37288"
     },
     {
       "name": "evidence-tool-handlers",
       "version": "1.0.0",
-      "fingerprint": "d203b2f3046c3601dca5dbf76bbdc447df9e4f36c60f9fa0bb111cdb62bc921e"
+      "fingerprint": "428fd1a3b2603d095e8b88ad1dc77c3b4017bb2474d7d002f305df2f33d200ed"
     },
     {
       "name": "model-gateway",
       "version": "1.0.0",
-      "fingerprint": "db67edc08891ba3bce6e986daae5d421c8ec7ac7920b7fab88ca60074fa3866d"
+      "fingerprint": "2004ec8af46d2d92eebaebe748e6944c6477c68528678d68cc7e5fcaedc4026b"
     },
     {
       "name": "simulation-claims",
       "version": "1.0.0",
-      "fingerprint": "9ed07a23163621b71b16d6fbb51f988833a73338c2b647cf8dde6b65d677f1fe"
+      "fingerprint": "31dd36abfd755b24ff8eaf8ae4413a0c0976a1cf907e2a57ac2c66b8c69e8136"
     },
     {
       "name": "run-receipt-outcomes",
@@ -79,12 +79,12 @@
     {
       "name": "understanding-runtime",
       "version": "1.0.0",
-      "fingerprint": "2415bb32e4262d09beb23292ba134386d4ee461623b359cfe32733969832bcc3"
+      "fingerprint": "c958621545ca751401dfad2a3c02ef7c5878702e0481cdab7fb2d02803f3ea52"
     },
     {
       "name": "default-read-scenario",
       "version": "1.0.0",
-      "fingerprint": "df549cd1acfba4dc58fc11dd374360fee9481b3db2d51fd4187edf3f73fadd79"
+      "fingerprint": "a07232a72b951338faaaed1ea039d031ff1e701a03935854af1655f1178fa7a9"
     },
     {
       "name": "default-action-policies",
@@ -109,17 +109,17 @@
     {
       "name": "read-only-verifier",
       "version": "1.0.0",
-      "fingerprint": "70d9e46f0f9a8d3dc2e7d0393fcad1fece7b2e474f873af955bfeb71706404f9"
+      "fingerprint": "ecbe9d69a7f4deeaa113a705d802b94e35aad3033128e68c51ac0b862e685315"
     },
     {
       "name": "evidence-readers",
       "version": "1.0.0",
-      "fingerprint": "f4df02a587e8adcc3960a89c439036ef4c0bdf3fefb608916fca7a1721973cac"
+      "fingerprint": "68edc1801711291f34678f839b53a371f998f1a71c3b90e637027af6fbfba09a"
     },
     {
       "name": "action-pipeline",
       "version": "1.0.0",
-      "fingerprint": "4cda9ee3bed2e38d3873fa8677f01ebce739f6a2aa5ed78c0c474a69b02fcc97"
+      "fingerprint": "3e642580c784924192c029ab9f4522b2a9d076392142a68c5a813aade3ec7885"
     },
     {
       "name": "policy-engine",
@@ -149,7 +149,7 @@
     {
       "name": "run-context",
       "version": "1.0.0",
-      "fingerprint": "133d18d92bdaf0e03549697b8fe3d110759cffcba06fd876f8c894d42797b04c"
+      "fingerprint": "7d65428453f8a44eb81dc9753e6834031f9f1976652398e34b547e0a77ed1200"
     },
     {
       "name": "decision-contracts",
@@ -159,7 +159,7 @@
     {
       "name": "domain-enums",
       "version": "1.0.0",
-      "fingerprint": "a99edd2d636303b1bf2aada154a01b29662c38eb1f9fce80a32740a5f2073437"
+      "fingerprint": "e5a71bf58513d891fbfcef55b2872c9641419c4efb96ed51ad77438567225454"
     },
     {
       "name": "evidence-contracts",
@@ -174,7 +174,7 @@
     {
       "name": "domain-invariants",
       "version": "1.0.0",
-      "fingerprint": "60bd533b061f156897fa69965db8907f646b04fe7498210515731449ae1b5e9e"
+      "fingerprint": "99506fac59398413e08f4b369c68854f5a7edf5c394a7799d415e45dd78152ba"
     },
     {
       "name": "policy-contracts",
@@ -194,7 +194,7 @@
     {
       "name": "business-read-models",
       "version": "1.0.0",
-      "fingerprint": "44c57765252d0edd1bcd3a4ef0811658355cc08732e315d2989fb0f375b80cf3"
+      "fingerprint": "5a47abfb7f458d4450971a8fd44b3e8eaf1311789d35fd5adef795c2bd40b1e7"
     },
     {
       "name": "deterministic-business-fixtures",

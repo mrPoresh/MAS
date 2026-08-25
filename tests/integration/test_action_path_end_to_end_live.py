@@ -60,6 +60,7 @@ from intent_platform.domain.scenario_lifecycle import (
     ScenarioAdminPrincipal,
     ScenarioAdminRole,
 )
+from intent_platform.observability import FlowEvent, FlowRecorder, set_flow_recorder
 from intent_platform.storage.identity import UserRecord, user_document_payload
 from intent_platform.storage.ingress_models import (
     InboundPersistRequest,
@@ -144,7 +145,11 @@ class _AdvancingUtcClock:
             return tuple(self._observations)
 
 
-def _intent_response(intent_id: str) -> StructuredModelResponse:
+def _intent_response(
+    intent_id: str,
+    *,
+    explicit_action_requested: bool = True,
+) -> StructuredModelResponse:
     """The only inference in the chain, pinned so the rest stays deterministic."""
 
     return StructuredModelResponse(
@@ -156,7 +161,7 @@ def _intent_response(intent_id: str) -> StructuredModelResponse:
                     {
                         "intent_id": intent_id,
                         "confidence": 0.98,
-                        "explicit_action_requested": True,
+                        "explicit_action_requested": explicit_action_requested,
                         "entities": [],
                         "missing_fields": [],
                     }
@@ -285,6 +290,283 @@ class LiveActionPathEndToEndTests(unittest.TestCase):
             intent_id="human_operator",
             conversation_key="operator-end-to-end",
             expected_action="mark_operator_required",
+        )
+
+    def test_bonus_status_follow_up_uses_delivered_history_without_a_second_bonus(self) -> None:
+        """A contextual follow-up may answer, but history can never repeat the action."""
+
+        conversation_key = "bonus-context-follow-up"
+        self._drive_action(
+            message_text="Хочу получить бонус",
+            intent_id="bonus_request",
+            conversation_key=conversation_key,
+            expected_action="request_bonus",
+        )
+        scope = {"tenant_id": self.tenant_id}
+        binding = self.database["conversation_bindings"].find_one(
+            {**scope, "source": "live_e2e", "conversation_key": conversation_key}
+        )
+        self.assertIsNotNone(binding)
+        assert binding is not None
+        conversation_id = binding["conversation_id"]
+        first_outbound = self.database["messages"].find_one(
+            {**scope, "conversation_id": conversation_id, "direction": "outbound"}
+        )
+        self.assertIsNotNone(first_outbound)
+        assert first_outbound is not None
+        received_at = first_outbound["created_at"] + timedelta(seconds=1)
+
+        ingress = MongoIngressRepository(
+            cast(Any, self.database),
+            client=cast(Any, self.client),
+            tenant_id=self.tenant_id,
+            owns_client=False,
+        )
+        ingress.persist(
+            InboundPersistRequest(
+                source="live_e2e",
+                source_event_id=f"event-{uuid4().hex}",
+                conversation_key=conversation_key,
+                identity=TrustedIdentityPin.from_trusted_email(
+                    user_id=USER_ID,
+                    email=EMAIL,
+                ),
+                source_language="ru",
+                message_text="Когда я его получу?",
+                received_at=received_at,
+                idempotency_key=f"idempotency-{uuid4().hex}",
+            )
+        )
+        assembled_at = received_at + timedelta(seconds=2)
+        assembly = TurnAssemblyWorker(ingress, worker_id="e2e-follow-up-assembly")
+        self.assertEqual(
+            TurnAssemblyTickDisposition.EVENT_APPLIED,
+            assembly.process_once(assembled_at).disposition,
+        )
+        self.assertEqual(
+            TurnAssemblyTickDisposition.TURN_COMPLETED,
+            assembly.process_once(assembled_at).disposition,
+        )
+
+        gateway = DeterministicFakeModelGateway(
+            (
+                _intent_response(
+                    "bonus_request_status",
+                    explicit_action_requested=False,
+                ),
+            )
+        )
+        launch_tick_at = assembled_at + timedelta(milliseconds=100)
+        runtime_clock = _AdvancingUtcClock(after=launch_tick_at)
+        launch = build_run_launch_worker(
+            database=self.database,
+            shared_client=self.client,
+            gateway=gateway,
+            tenant_id=self.tenant_id,
+            worker_id="e2e-follow-up-launch",
+            model_name="gpt-5.6-luna",
+            lease_duration=MIN_ACTION_RUN_LEASE,
+            retry_delay=timedelta(seconds=5),
+            model_input_mode="contextual",
+            business_actions_enabled=True,
+            clock=runtime_clock,
+        )
+        launched = launch.process_once(launch_tick_at)
+        self.assertEqual(RunLaunchTickDisposition.RUN_COMPLETED, launched.disposition)
+        self.assertEqual(1, len(gateway.calls))
+
+        model_input = json.loads(gateway.calls[0].input_text)
+        self.assertEqual("ru", model_input["expected_response_language"])
+        self.assertEqual(
+            ["Хочу получить бонус", first_outbound["text"]],
+            [item["text"] for item in model_input["history"]],
+        )
+        self.assertEqual(
+            ["Когда я его получу?"],
+            [item["text"] for item in model_input["current_user_turn"]],
+        )
+
+        decision_at = runtime_clock.observations[-1]
+        outbox = build_outbox_worker(
+            database=self.database,
+            shared_client=self.client,
+            tenant_id=self.tenant_id,
+            worker_id="e2e-follow-up-outbox",
+            lease_duration=timedelta(seconds=60),
+            retry_delay=timedelta(seconds=5),
+        )
+        delivered = outbox.process_once(decision_at + timedelta(seconds=1))
+        drained = outbox.process_once(decision_at + timedelta(seconds=1))
+        self.assertEqual(OutboxTickDisposition.COMMAND_EXECUTED, delivered.disposition)
+        self.assertEqual(OutboxTickDisposition.IDLE, drained.disposition)
+
+        request_bonus_commands = self.database["action_commands"].count_documents(
+            {**scope, "command.action": "request_bonus"}
+        )
+        self.assertEqual(1, request_bonus_commands)
+        self.assertEqual(
+            1,
+            self.database["action_mutations"].count_documents(
+                {**scope, "mutation_kind": "subject_role_grant"}
+            ),
+        )
+        user = self.database["users"].find_one({**scope, "user_id": USER_ID})
+        assert user is not None
+        self.assertEqual(2, user["revision"])
+        self.assertEqual(1, user["roles"].count("bonus_req"))
+        outbound = list(
+            self.database["messages"].find(
+                {**scope, "conversation_id": conversation_id, "direction": "outbound"}
+            ).sort("sequence", 1)
+        )
+        self.assertEqual(2, len(outbound))
+        self.assertIn("рассматривается", outbound[-1]["text"])
+
+    def test_shadow_mode_observes_real_history_but_calls_model_with_legacy_turn(self) -> None:
+        """Shadow reads and measures context without changing inference or acting twice."""
+
+        conversation_key = "bonus-shadow-follow-up"
+        self._drive_action(
+            message_text="Хочу получить бонус",
+            intent_id="bonus_request",
+            conversation_key=conversation_key,
+            expected_action="request_bonus",
+        )
+        scope = {"tenant_id": self.tenant_id}
+        binding = self.database["conversation_bindings"].find_one(
+            {**scope, "source": "live_e2e", "conversation_key": conversation_key}
+        )
+        self.assertIsNotNone(binding)
+        assert binding is not None
+        conversation_id = binding["conversation_id"]
+        first_outbound = self.database["messages"].find_one(
+            {**scope, "conversation_id": conversation_id, "direction": "outbound"}
+        )
+        self.assertIsNotNone(first_outbound)
+        assert first_outbound is not None
+
+        follow_up = "Когда я его получу?"
+        received_at = first_outbound["created_at"] + timedelta(seconds=1)
+        ingress = MongoIngressRepository(
+            cast(Any, self.database),
+            client=cast(Any, self.client),
+            tenant_id=self.tenant_id,
+            owns_client=False,
+        )
+        ingress.persist(
+            InboundPersistRequest(
+                source="live_e2e",
+                source_event_id=f"event-{uuid4().hex}",
+                conversation_key=conversation_key,
+                identity=TrustedIdentityPin.from_trusted_email(
+                    user_id=USER_ID,
+                    email=EMAIL,
+                ),
+                source_language="ru",
+                message_text=follow_up,
+                received_at=received_at,
+                idempotency_key=f"idempotency-{uuid4().hex}",
+            )
+        )
+        assembled_at = received_at + timedelta(seconds=2)
+        assembly = TurnAssemblyWorker(ingress, worker_id="e2e-shadow-assembly")
+        self.assertEqual(
+            TurnAssemblyTickDisposition.EVENT_APPLIED,
+            assembly.process_once(assembled_at).disposition,
+        )
+        self.assertEqual(
+            TurnAssemblyTickDisposition.TURN_COMPLETED,
+            assembly.process_once(assembled_at).disposition,
+        )
+
+        events: list[FlowEvent] = []
+
+        class _Capture:
+            def export(self, event: FlowEvent) -> None:
+                events.append(event)
+
+        recorder = FlowRecorder(
+            service="worker",
+            environment="live-test",
+            exporter=_Capture(),
+        )
+        set_flow_recorder(recorder)
+        self.addCleanup(set_flow_recorder, None)
+        self.addCleanup(recorder.close)
+
+        gateway = DeterministicFakeModelGateway(
+            (
+                _intent_response(
+                    "bonus_request_status",
+                    explicit_action_requested=False,
+                ),
+            )
+        )
+        request_bonus_commands_before = self.database["action_commands"].count_documents(
+            {**scope, "command.action": "request_bonus"}
+        )
+        bonus_mutations_before = self.database["action_mutations"].count_documents(
+            {**scope, "mutation_kind": "subject_role_grant"}
+        )
+        launch_tick_at = assembled_at + timedelta(milliseconds=100)
+        runtime_clock = _AdvancingUtcClock(after=launch_tick_at)
+        launch = build_run_launch_worker(
+            database=self.database,
+            shared_client=self.client,
+            gateway=gateway,
+            tenant_id=self.tenant_id,
+            worker_id="e2e-shadow-launch",
+            model_name="gpt-5.6-luna",
+            lease_duration=MIN_ACTION_RUN_LEASE,
+            retry_delay=timedelta(seconds=5),
+            model_input_mode="shadow",
+            business_actions_enabled=True,
+            clock=runtime_clock,
+        )
+        launched = launch.process_once(launch_tick_at)
+
+        self.assertEqual(RunLaunchTickDisposition.RUN_COMPLETED, launched.disposition)
+        self.assertEqual(1, len(gateway.calls))
+        self.assertEqual(
+            follow_up,
+            gateway.calls[0].input_text,
+            "shadow mode must preserve the exact legacy current-turn model input",
+        )
+
+        context_finished = next(
+            event for event in events if event.event == "model.input.context.finished"
+        )
+        selected = next(event for event in events if event.event == "model.input.selected")
+        self.assertEqual("completed", context_finished.status)
+        self.assertEqual("shadow", context_finished.model_input_mode)
+        self.assertIsNotNone(context_finished.duration_ms)
+        assert context_finished.duration_ms is not None
+        self.assertGreaterEqual(context_finished.duration_ms, 0)
+        self.assertEqual("shadowed", selected.status)
+        self.assertEqual("shadow", selected.model_input_mode)
+        self.assertEqual(2, selected.history_message_count)
+        self.assertEqual(1, selected.current_turn_message_count)
+        self.assertEqual(len(follow_up), selected.current_turn_character_count)
+        self.assertEqual(3, selected.current_turn_sequence_from)
+        self.assertEqual(3, selected.current_turn_sequence_to)
+        self.assertNotIn(
+            "model_input_fingerprint",
+            selected.model_dump(mode="json"),
+            "normal telemetry must not expose a content-derived cross-tenant correlator",
+        )
+
+        self.assertEqual(
+            request_bonus_commands_before,
+            self.database["action_commands"].count_documents(
+                {**scope, "command.action": "request_bonus"}
+            ),
+        )
+        self.assertEqual(
+            bonus_mutations_before,
+            self.database["action_mutations"].count_documents(
+                {**scope, "mutation_kind": "subject_role_grant"}
+            ),
+            "context history must not authorize a second bonus mutation",
         )
 
     def _drive_action(

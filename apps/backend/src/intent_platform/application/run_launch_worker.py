@@ -15,6 +15,13 @@ from intent_platform.application.action_pipeline import (
 from intent_platform.application.clarification_handoff import (
     build_clarification_handoff_material,
 )
+from intent_platform.application.conversation_model_input import (
+    ConversationModelInput,
+    ConversationModelInputError,
+)
+from intent_platform.application.decision_time import (
+    capture_post_runtime_decision_time,
+)
 from intent_platform.application.read_only_runtime import (
     ReadOnlyRuntimeCompleted,
     ReadOnlyRuntimeError,
@@ -27,6 +34,7 @@ from intent_platform.application.turn_run_launcher import (
     RunLaunchError,
     RunSubject,
     TurnRunLauncher,
+    bind_prepared_model_input,
 )
 from intent_platform.application.verified_reply_delivery import (
     PreparedVerifiedResponseDelivery,
@@ -39,8 +47,13 @@ from intent_platform.domain.assembly import (
     commit_clarification_transition,
     commit_resolution_transition,
 )
-from intent_platform.domain.base import ContractModel, OpaqueId, ReasonCode, UtcDateTime
-from intent_platform.domain.context import RunContext, TurnSnapshot
+from intent_platform.domain.base import (
+    ContractModel,
+    OpaqueId,
+    ReasonCode,
+    UtcDateTime,
+)
+from intent_platform.domain.context import ModelInputMode, RunContext, TurnSnapshot
 from intent_platform.domain.decisions import VerificationResult
 from intent_platform.domain.delivery import ReplyPlan
 from intent_platform.domain.enums import (
@@ -62,6 +75,7 @@ from intent_platform.observability import (
 _OPAQUE_ID_ADAPTER = TypeAdapter(OpaqueId)
 _UTC_DATETIME_ADAPTER = TypeAdapter(UtcDateTime)
 Clock = Callable[[], datetime]
+ConversationModelInputMode = ModelInputMode
 
 # A sealed turn that has produced a verification has walked this far already;
 # the launcher records the fence at CREATED, so the worker replays the states
@@ -147,6 +161,18 @@ class RunConversationLookup(Protocol):
         tenant_id: str,
         conversation_id: str,
     ) -> RunConversation: ...
+
+
+class ConversationModelInputSource(Protocol):
+    """Load one snapshot-pinned, tenant-scoped understanding envelope."""
+
+    def model_input_for(
+        self,
+        *,
+        snapshot: TurnSnapshot,
+        subject_id: str,
+        expected_response_language: str,
+    ) -> ConversationModelInput: ...
 
 
 class SealedTurnRepository(Protocol):
@@ -281,6 +307,8 @@ class RunLaunchWorker:
         *,
         launcher: TurnRunLauncher,
         conversations: RunConversationLookup,
+        model_inputs: ConversationModelInputSource | None = None,
+        model_input_mode: ConversationModelInputMode = "legacy",
         budgets: RunBudgetOpener,
         clock: Clock,
         pipeline: ActionPipeline | None = None,
@@ -293,6 +321,12 @@ class RunLaunchWorker:
         self._repository = repository
         self._launcher = launcher
         self._conversations = conversations
+        if model_input_mode not in {"legacy", "shadow", "contextual"}:
+            raise ValueError("model_input_mode is invalid")
+        if model_input_mode != "legacy" and model_inputs is None:
+            raise ValueError("contextual and shadow modes require a model input source")
+        self._model_inputs = model_inputs
+        self._model_input_mode = model_input_mode
         self._budgets = budgets
         self._clock = clock
         self._pipeline = pipeline
@@ -384,13 +418,19 @@ class RunLaunchWorker:
                 subject=conversation.subject,
                 observed_at=observed_at,
             )
+            model_input = self._model_input_for(sealed, conversation)
+            prepared = bind_prepared_model_input(
+                prepared,
+                model_input=model_input,
+                mode=self._model_input_mode,
+            )
             # The runtime reserves every model call against this ledger and
             # refuses to call anything when it is missing, so it has to exist
             # before the run starts rather than after it asks.
             self._budgets.initialize_run(prepared.context, observed_at)
             launch = self._launcher.launch(
                 prepared,
-                model_input=sealed.snapshot.text,
+                model_input=model_input,
                 # The language the conversation recorded, not one this process was
                 # configured with: a single worker serves every tenant and every
                 # conversation, and each of them may have chosen a different one.
@@ -408,7 +448,8 @@ class RunLaunchWorker:
                 reason=launch.reason_code,
                 observed_at=observed_at,
                 audit=build_run_audit(
-                    raw_input=sealed.snapshot.text,
+                    context=prepared.context,
+                    current_turn_input=sealed.snapshot.text,
                     reason_code=launch.reason_code,
                     runtime=None,
                 ),
@@ -424,7 +465,8 @@ class RunLaunchWorker:
                 reason="read_only_runtime_failed_closed",
                 observed_at=observed_at,
                 audit=build_run_audit(
-                    raw_input=sealed.snapshot.text,
+                    context=prepared.context,
+                    current_turn_input=sealed.snapshot.text,
                     reason_code="read_only_runtime_failed_closed",
                     runtime=runtime,
                 ),
@@ -460,7 +502,8 @@ class RunLaunchWorker:
                 observed_at=decision_at,
                 action=failed_action.disposition,
                 audit=build_run_audit(
-                    raw_input=sealed.snapshot.text,
+                    context=prepared.context,
+                    current_turn_input=sealed.snapshot.text,
                     reason_code=decision_failure,
                     runtime=runtime,
                     action=failed_action,
@@ -482,7 +525,8 @@ class RunLaunchWorker:
                     reason=reason,
                     observed_at=decision_at,
                     audit=build_run_audit(
-                        raw_input=sealed.snapshot.text,
+                        context=prepared.context,
+                        current_turn_input=sealed.snapshot.text,
                         reason_code=reason,
                         runtime=runtime,
                     ),
@@ -505,10 +549,9 @@ class RunLaunchWorker:
                     clarification,
                     decision_at,
                 )
-                handoff_action = self._pipeline.run(
+                handoff_action = self._pipeline.run_clarification_handoff(
                     prepared.context,
-                    material.verification,
-                    (material.evidence,),
+                    material,
                     active_run=verified,
                     now=decision_at,
                 )
@@ -541,7 +584,8 @@ class RunLaunchWorker:
                     command=command,
                     reply_plan=handoff_reply_plan,
                     audit=build_run_audit(
-                        raw_input=sealed.snapshot.text,
+                        context=prepared.context,
+                        current_turn_input=sealed.snapshot.text,
                         reason_code=reason,
                         runtime=runtime,
                         action=handoff_action,
@@ -571,7 +615,8 @@ class RunLaunchWorker:
                         reply_plan=clarification_delivery.reply_plan,
                         verified_delivery=clarification_delivery,
                         audit=build_run_audit(
-                            raw_input=sealed.snapshot.text,
+                            context=prepared.context,
+                            current_turn_input=sealed.snapshot.text,
                             reason_code=reason,
                             runtime=runtime,
                         ),
@@ -585,7 +630,8 @@ class RunLaunchWorker:
                 observed_at=decision_at,
                 clarification=clarification,
                 audit=build_run_audit(
-                    raw_input=sealed.snapshot.text,
+                    context=prepared.context,
+                    current_turn_input=sealed.snapshot.text,
                     reason_code=reason,
                     runtime=runtime,
                 ),
@@ -608,6 +654,7 @@ class RunLaunchWorker:
                     if runtime.read_execution is not None
                     else ()
                 ),
+                understanding=runtime.understanding.result,
                 active_run=verified,
                 now=decision_at,
             )
@@ -662,11 +709,129 @@ class RunLaunchWorker:
             reply_plan=reply_plan,
             verified_delivery=verified_delivery,
             audit=build_run_audit(
-                raw_input=sealed.snapshot.text,
+                context=prepared.context,
+                current_turn_input=sealed.snapshot.text,
                 reason_code=reason,
                 runtime=runtime,
                 action=action,
             ),
+        )
+
+    def _model_input_for(
+        self,
+        sealed: SealedTurnView,
+        conversation: RunConversation,
+    ) -> str:
+        """Choose exactly one canonical model input without an extra model call.
+
+        ``shadow`` validates and measures the contextual envelope but keeps the
+        sealed turn as the input to Understanding.  ``contextual`` fails
+        closed when the snapshot-pinned source is unavailable; it never silently
+        falls back to a context-free decision.
+        """
+
+        if self._model_input_mode == "legacy":
+            self._emit_model_input(
+                sealed,
+                status="legacy",
+                history_message_count=0,
+                history_character_count=0,
+                current_turn_message_count=len(sealed.snapshot.message_ids),
+                current_turn_character_count=len(sealed.snapshot.text),
+            )
+            return sealed.snapshot.text
+
+        source = self._model_inputs
+        if source is None:  # Constructor validation keeps this unreachable.
+            raise RunLaunchWorkerContractError("model input source disappeared")
+        recorder = get_flow_recorder()
+        source_fields = {
+            "tenant_id": self._tenant_id,
+            "conversation_id": sealed.conversation_id,
+            "turn_id": sealed.turn_id,
+            "model_input_mode": self._model_input_mode,
+        }
+        try:
+            envelope = (
+                recorder.observe(
+                    event="model.input.context",
+                    stage="launch",
+                    operation=lambda: source.model_input_for(
+                        snapshot=sealed.snapshot,
+                        subject_id=conversation.subject.subject_id,
+                        expected_response_language=conversation.language,
+                    ),
+                    fields=source_fields,
+                )
+                if recorder is not None
+                else source.model_input_for(
+                    snapshot=sealed.snapshot,
+                    subject_id=conversation.subject.subject_id,
+                    expected_response_language=conversation.language,
+                )
+            )
+            if not isinstance(envelope, ConversationModelInput):
+                raise ConversationModelInputError(
+                    "model input source returned an invalid contract"
+                )
+            canonical = envelope.canonical_json()
+        except ConversationModelInputError:
+            self._emit_model_input(
+                sealed,
+                status="degraded",
+                reason_code="conversation_context_unavailable",
+                history_message_count=0,
+                history_character_count=0,
+                current_turn_message_count=len(sealed.snapshot.message_ids),
+                current_turn_character_count=len(sealed.snapshot.text),
+            )
+            if self._model_input_mode == "shadow":
+                return sealed.snapshot.text
+            raise RunLaunchError("conversation model input is unavailable") from None
+
+        self._emit_model_input(
+            sealed,
+            status=("selected" if self._model_input_mode == "contextual" else "shadowed"),
+            history_message_count=len(envelope.history),
+            history_character_count=sum(len(message.text) for message in envelope.history),
+            current_turn_message_count=len(envelope.current_user_turn),
+            current_turn_character_count=sum(
+                len(message.text) for message in envelope.current_user_turn
+            ),
+        )
+        return canonical if self._model_input_mode == "contextual" else sealed.snapshot.text
+
+    def _emit_model_input(
+        self,
+        sealed: SealedTurnView,
+        *,
+        status: str,
+        history_message_count: int,
+        history_character_count: int,
+        current_turn_message_count: int,
+        current_turn_character_count: int,
+        reason_code: str | None = None,
+    ) -> None:
+        recorder = get_flow_recorder()
+        if recorder is None:
+            return
+        recorder.emit(
+            event="model.input.selected",
+            stage="launch",
+            status=status,
+            reason_code=reason_code,
+            tenant_id=self._tenant_id,
+            conversation_id=sealed.conversation_id,
+            turn_id=sealed.turn_id,
+            model_input_mode=self._model_input_mode,
+            history_message_count=history_message_count,
+            history_character_count=history_character_count,
+            current_turn_message_count=current_turn_message_count,
+            current_turn_character_count=current_turn_character_count,
+            current_turn_sequence_from=(
+                sealed.snapshot.high_watermark - len(sealed.snapshot.message_ids) + 1
+            ),
+            current_turn_sequence_to=sealed.snapshot.high_watermark,
         )
 
     def _decision_time(
@@ -676,39 +841,12 @@ class RunLaunchWorker:
         *,
         tick_at: datetime,
     ) -> tuple[datetime, ReasonCode | None]:
-        """Capture one trusted timestamp for the complete post-runtime decision.
-
-        The outer tick time remains the stable claim/deadline anchor. Runtime
-        artifacts are created later, so proposal, authorization, command,
-        reply-plan, and run persistence must share a fresh logical time that
-        cannot precede any input they consume. A broken clock fails closed and
-        records the latest already-trusted artifact time without preparing a
-        command.
-        """
-
-        evidence_items = (
-            runtime.read_execution.evidence_items if runtime.read_execution is not None else ()
+        return capture_post_runtime_decision_time(
+            context,
+            runtime,
+            tick_at=tick_at,
+            clock=self._clock,
         )
-        runtime_floor = max(
-            tick_at,
-            runtime.outcome.verification.meta.created_at,
-            runtime.outcome.response.meta.created_at,
-            *(item.observed_at for item in evidence_items),
-        )
-        try:
-            decision_at = _validate_datetime(
-                self._clock(),
-                field_name="decision clock",
-            )
-        except (TypeError, ValueError):
-            return runtime_floor, "action_decision_clock_invalid"
-        if decision_at < tick_at:
-            return runtime_floor, "action_decision_clock_regressed"
-        if decision_at < runtime_floor:
-            return runtime_floor, "action_decision_clock_precedes_runtime_artifact"
-        if decision_at >= context.deadline_at:
-            return decision_at, "run_deadline_expired"
-        return decision_at, None
 
     def _record(
         self,

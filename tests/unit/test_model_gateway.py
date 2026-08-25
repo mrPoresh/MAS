@@ -38,17 +38,19 @@ def usage(*, input_tokens: int = 8, output_tokens: int = 3) -> ModelUsageMetadat
 
 def request(*, attempt_number: int = 1) -> StructuredModelRequest:
     schema_json = canonical_understanding_schema_json()
+    input_text = "Когда моя выплата?"
     return StructuredModelRequest(
         tenant_id="tenant-a",
         run_id="run-1",
         turn_fingerprint=fingerprint_text("turn"),
+        model_input_fingerprint=fingerprint_text(input_text),
         attempt_id=f"attempt-{attempt_number}",
         attempt_number=attempt_number,
         model_profile_ref=MODEL,
         prompt_ref=PROMPT,
         output_schema_ref=understanding_schema_ref(),
         output_schema_json=schema_json,
-        input_text="Когда моя выплата?",
+        input_text=input_text,
         repair_of_attempt_id="attempt-1" if attempt_number == 2 else None,
     )
 
@@ -106,18 +108,37 @@ class StructuredGatewayContractTests(unittest.TestCase):
                 output_schema_json="{}",
             )
 
+    def test_request_rejects_model_input_fingerprint_drift(self) -> None:
+        invocation = request()
+        with self.assertRaises(ValidationError):
+            StructuredModelRequest(
+                **invocation.model_dump(
+                    mode="python",
+                    exclude={"model_input_fingerprint"},
+                ),
+                model_input_fingerprint=fingerprint_text("another input"),
+            )
+
     def test_request_accepts_bounded_history_plus_turn_envelope(self) -> None:
         invocation = request()
         combined = "x" * 25_000
         accepted = StructuredModelRequest(
-            **invocation.model_dump(mode="python", exclude={"input_text"}),
+            **invocation.model_dump(
+                mode="python",
+                exclude={"input_text", "model_input_fingerprint"},
+            ),
             input_text=combined,
+            model_input_fingerprint=fingerprint_text(combined),
         )
         self.assertEqual(25_000, len(accepted.input_text))
         with self.assertRaises(ValidationError):
             StructuredModelRequest(
-                **invocation.model_dump(mode="python", exclude={"input_text"}),
+                **invocation.model_dump(
+                    mode="python",
+                    exclude={"input_text", "model_input_fingerprint"},
+                ),
                 input_text="x" * 32_001,
+                model_input_fingerprint=fingerprint_text("x" * 32_001),
             )
 
     def test_usage_is_strict_and_aggregates_integer_cost(self) -> None:

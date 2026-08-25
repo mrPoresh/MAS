@@ -4,18 +4,17 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, cast
 
-from intent_platform.application.action_commit import ActionCommitGate
 from intent_platform.application.action_executors import (
     MarkOperatorRequiredExecutor,
     RequestBonusExecutor,
     StoreReplyExecutor,
 )
-from intent_platform.application.action_pipeline import ActionPipeline
-from intent_platform.application.action_proposer import ActionProposer
+from intent_platform.application.action_pipeline_factory import (
+    EMERGENCY_DENY_EPOCH,
+    build_default_action_pipeline,
+)
 from intent_platform.application.default_action_policies import (
-    DENY_BY_DEFAULT_POLICY_REF,
     default_action_dependency_lock,
-    default_action_policy_catalog,
 )
 from intent_platform.application.default_read_only_scenario import (
     ACCOUNT_PROFILE_TOOL_REF,
@@ -36,10 +35,6 @@ from intent_platform.application.outbox import (
     ActionOutboxWorker,
     OutboxPermanentError,
 )
-from intent_platform.application.policy_engine import (
-    DenyByDefaultPolicyEngine,
-    StaticEmergencyDeny,
-)
 from intent_platform.application.read_executor import (
     ReadExecutor,
     ReadToolRegistry,
@@ -48,7 +43,10 @@ from intent_platform.application.read_executor import (
 from intent_platform.application.read_only_runtime import ReadOnlyIntentRuntime
 from intent_platform.application.read_only_verifier import DeterministicReadOnlyVerifier
 from intent_platform.application.read_planner import ReadPlanner, ScenarioResolver
-from intent_platform.application.run_launch_worker import RunLaunchWorker
+from intent_platform.application.run_launch_worker import (
+    ConversationModelInputMode,
+    RunLaunchWorker,
+)
 from intent_platform.application.run_timing import (
     ACTION_RUN_DEADLINE,
     MIN_ACTION_RUN_LEASE,
@@ -62,6 +60,9 @@ from intent_platform.domain.enums import ActionName
 from intent_platform.domain.execution import ActionCommand, ExecutionReceipt
 from intent_platform.storage.evidence_readers import ScopedEvidenceReader
 from intent_platform.storage.mongo_business_reads import MongoBusinessReadRepository
+from intent_platform.storage.mongo_conversation_model_input import (
+    MongoConversationModelInputReader,
+)
 from intent_platform.storage.mongo_identity import MongoUserIdentityRepository
 from intent_platform.storage.mongo_mutations import (
     MongoOperatorHandoff,
@@ -78,9 +79,6 @@ from intent_platform.storage.mongo_run_context import (
 from intent_platform.storage.mongo_runs import MongoSealedTurnRepository
 from intent_platform.storage.mongo_scenarios import MongoScenarioVersionRepository
 
-# No live emergency deny source exists yet. The policy engine and the commit
-# boundary must agree on the epoch, so both read this one constant.
-EMERGENCY_DENY_EPOCH = 0
 Clock = Callable[[], datetime]
 
 
@@ -256,6 +254,8 @@ def build_run_launch_worker(
     model_name: str,
     lease_duration: timedelta,
     retry_delay: timedelta,
+    model_input_mode: ConversationModelInputMode = "contextual",
+    business_actions_enabled: bool = True,
     clock: Clock = _utc_now,
 ) -> RunLaunchWorker:
     """Compose the sealed-turn launcher and the action path behind it."""
@@ -291,21 +291,20 @@ def build_run_launch_worker(
         ),
         deadline=ACTION_RUN_DEADLINE,
     )
-    pipeline = ActionPipeline(
-        proposer=ActionProposer(catalog=default_action_policy_catalog(tenant_id)),
-        engine=DenyByDefaultPolicyEngine(
-            deny_by_default_ref=DENY_BY_DEFAULT_POLICY_REF,
-            catalog=default_action_policy_catalog(tenant_id),
-            emergency=StaticEmergencyDeny(),
-        ),
-        gate=ActionCommitGate(
+    if not isinstance(business_actions_enabled, bool):
+        raise TypeError("business_actions_enabled must be a boolean")
+    pipeline = (
+        build_default_action_pipeline(
+            tenant_id=tenant_id,
             activation=MongoActivation(
                 cast(Any, database),
                 tenant_id=tenant_id,
                 scenarios=scenarios,
                 emergency_deny_epoch=EMERGENCY_DENY_EPOCH,
-            )
-        ),
+            ),
+        )
+        if business_actions_enabled
+        else None
     )
     return RunLaunchWorker(
         MongoSealedTurnRepository(
@@ -315,6 +314,11 @@ def build_run_launch_worker(
         ),
         launcher=launcher,
         conversations=MongoRunConversations(cast(Any, database), tenant_id=tenant_id),
+        model_inputs=MongoConversationModelInputReader(
+            cast(Any, database),
+            tenant_id=tenant_id,
+        ),
+        model_input_mode=model_input_mode,
         budgets=_LaunchRunBudget(
             MongoRunBudget(cast(Any, database["run_budgets"]), tenant_id=tenant_id)
         ),

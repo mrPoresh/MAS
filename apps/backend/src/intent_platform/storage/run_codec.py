@@ -38,7 +38,9 @@ def run_document_payload(
 ) -> dict[str, object]:
     if not isinstance(record, RunRecord):
         raise TypeError("run codec requires a strict RunRecord")
-    if record.schema_version != "2.0":
+    if record.schema_version != "3.0" and not (
+        _allow_legacy_mixed_precision and record.schema_version == "2.0"
+    ):
         raise TypeError("legacy run records are read-only inspection artifacts")
     if not _allow_legacy_mixed_precision:
         _require_bson_stable_delivery_mirror(record)
@@ -111,7 +113,7 @@ def sealed_turn_from_document(payload: Mapping[str, object]) -> SealedTurnRecord
 def run_record_from_document(payload: Mapping[str, object]) -> RunRecord:
     values = _document_without_mongo_id(payload)
     _decode_trace(values)
-    if values.get("schema_version") not in {"1.0", "2.0"}:
+    if values.get("schema_version") not in {"1.0", "2.0", "3.0"}:
         raise ValueError("stored run schema version is unsupported")
     values["context"] = _context_from_value(values.get("context"))
     values["fence"] = _fence_from_value(values.get("fence"))

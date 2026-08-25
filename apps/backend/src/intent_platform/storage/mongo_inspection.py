@@ -7,7 +7,6 @@ from typing import Any, Protocol
 
 from pydantic import ValidationError
 
-from intent_platform.application.action_executors import reply_content_fingerprint
 from intent_platform.application.run_inspection import (
     CommandSummary,
     ConversationDetail,
@@ -27,7 +26,6 @@ from intent_platform.application.run_inspection import (
     encode_conversation_cursor,
 )
 from intent_platform.domain.base import fingerprint_text
-from intent_platform.domain.decisions import StoreReplyArgs
 from intent_platform.domain.delivery import expected_delivery_child_run_id
 from intent_platform.domain.enums import ActionName, ReceiptStatus, RunStatus
 from intent_platform.storage.business_codec import (
@@ -37,8 +35,8 @@ from intent_platform.storage.business_codec import (
 from intent_platform.storage.business_models import (
     BusinessMessageRecord,
     ConversationRecord,
-    MessageDirection,
 )
+from intent_platform.storage.delivery_proof import matches_completed_store_reply
 from intent_platform.storage.errors import (
     IdentityRepositoryError,
     InvalidLookupKey,
@@ -713,7 +711,11 @@ class MongoRunInspectionRepository:
                 raise RepositoryContractError(
                     "delivery message batch returned an unexpected message"
                 )
-            if self._message_matches_delivery(matched_child, message):
+            if matches_completed_store_reply(
+                run=matched_child,
+                message=message,
+                tenant_id=self._tenant_id,
+            ):
                 messages[matched_child.run_id] = message
             seen_message_ids.add(message.message_id)
         return messages
@@ -832,46 +834,6 @@ class MongoRunInspectionRepository:
             text=message.text,
             language=message.language,
             delivered_at=message.created_at,
-        )
-
-    def _message_matches_delivery(
-        self,
-        child: RunRecord,
-        message: BusinessMessageRecord,
-    ) -> bool:
-        command = child.command
-        receipt = child.receipt
-        if command is None or receipt is None or command.action != ActionName.STORE_REPLY:
-            return False
-        arguments = command.arguments
-        if not isinstance(arguments, StoreReplyArgs):
-            return False
-        provenance = message.delivery_provenance
-        expected_fingerprint = reply_content_fingerprint(
-            language=arguments.language,
-            text=arguments.text,
-            command_fingerprint=command.canonical_fingerprint(),
-            deadline_at=command.deadline_at,
-        )
-        return not (
-            arguments.tenant_id != self._tenant_id
-            or arguments.conversation_id != child.conversation_id
-            or message.tenant_id != self._tenant_id
-            or message.conversation_id != child.conversation_id
-            or message.user_id != child.context.subject_id
-            or message.direction != MessageDirection.OUTBOUND
-            or message.text != arguments.text
-            or message.language != arguments.language
-            or message.created_at != receipt.meta.created_at
-            or provenance is None
-            or provenance.idempotency_key != command.idempotency_key
-            or provenance.content_fingerprint != expected_fingerprint
-            or provenance.minimum_conversation_revision
-            != command.revision_fence.expected_conversation_revision
-            or provenance.before_conversation_revision
-            != receipt.before_conversation_revision
-            or provenance.after_conversation_revision
-            != receipt.after_conversation_revision
         )
 
     def _commands(self, run_id: str) -> tuple[CommandSummary, ...]:

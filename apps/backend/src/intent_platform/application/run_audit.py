@@ -7,13 +7,24 @@ from pydantic import Field, StringConstraints, model_validator
 from intent_platform.application.action_pipeline import (
     ActionPipelineDisposition,
     ActionPipelineOutcome,
+    ActionSourceKind,
 )
 from intent_platform.application.read_only_runtime import (
     ReadOnlyRuntimeCompleted,
     ReadOnlyRuntimeOutcome,
 )
-from intent_platform.domain.base import ContractModel, OpaqueId, ReasonCode, VersionedRef
-from intent_platform.domain.decisions import aggregate_verification_decision
+from intent_platform.domain.base import (
+    ContractModel,
+    Fingerprint,
+    OpaqueId,
+    ReasonCode,
+    VersionedRef,
+)
+from intent_platform.domain.context import ModelInputMode, RunContext
+from intent_platform.domain.decisions import (
+    MarkOperatorRequiredArgs,
+    aggregate_verification_decision,
+)
 from intent_platform.domain.enums import (
     ActionName,
     AuthorizationDecision,
@@ -23,8 +34,13 @@ from intent_platform.domain.enums import (
     SemanticStatus,
     VerificationDecision,
 )
+from intent_platform.domain.invariants import assert_understanding_budget
 
 DisplayText = Annotated[str, StringConstraints(min_length=1, max_length=8_000)]
+CurrentTurnAuditText = Annotated[
+    str,
+    StringConstraints(min_length=1, max_length=12_000),
+]
 
 
 class RunUsageAudit(ContractModel):
@@ -173,7 +189,15 @@ class RunAudit(ContractModel):
 
     disposition: ActionPipelineDisposition | None = None
     reason_code: ReasonCode
-    raw_input: DisplayText
+    # This is the sealed current turn only.  Contextual model input may also
+    # contain bounded history, but history is deliberately excluded from the
+    # persisted admin audit projection.
+    raw_input: CurrentTurnAuditText
+    # Older run records may omit this pair. New runs always persist it so the
+    # decision is tied to the exact bytes sent to Understanding without copying
+    # conversation history into the audit.
+    model_input_mode: ModelInputMode | None = None
+    model_input_fingerprint: Fingerprint | None = None
     understanding: UnderstandingAudit
     reads: Annotated[tuple[ReadCallAudit, ...], Field(max_length=4)] = ()
     evidence: Annotated[tuple[EvidenceAudit, ...], Field(max_length=32)] = ()
@@ -183,6 +207,8 @@ class RunAudit(ContractModel):
 
     @model_validator(mode="after")
     def validate_audit(self) -> RunAudit:
+        if (self.model_input_mode is None) != (self.model_input_fingerprint is None):
+            raise ValueError("audit model input mode and fingerprint must move together")
         if self.understanding.outcome == "failed_closed" and self.verification is not None:
             raise ValueError("a fail-closed understanding cannot carry a verification")
         authorization = self.authorization
@@ -220,30 +246,77 @@ class RunAudit(ContractModel):
 
 def build_run_audit(
     *,
-    raw_input: str,
+    context: RunContext,
+    current_turn_input: str,
     reason_code: ReasonCode,
     runtime: ReadOnlyRuntimeOutcome | None,
     action: ActionPipelineOutcome | None = None,
 ) -> RunAudit:
-    """Project one run into the exact shape the inspector is allowed to show."""
+    """Project one run into the exact shape the inspector is allowed to show.
+
+    ``current_turn_input`` names the immutable sealed turn rather than the
+    model request.  Keeping those concepts separate prevents a future
+    contextual request envelope from copying conversation history into the
+    durable audit projection.
+    """
+
+    model_input_mode = context.model_input_mode
+    model_input_fingerprint = context.model_input_fingerprint
+    if model_input_mode is None or model_input_fingerprint is None:
+        raise ValueError("run audit requires a bound model input")
+    if runtime is not None and (
+        runtime.tenant_id != context.tenant_id
+        or runtime.run_id != context.run_id
+        or runtime.scenario_ref != context.scenario_ref
+    ):
+        raise ValueError("run audit runtime is outside the exact run scope")
+    if action is not None and (
+        action.tenant_id != context.tenant_id
+        or action.run_id != context.run_id
+        or action.run_fence.tenant_id != context.tenant_id
+        or action.run_fence.conversation_id != context.conversation_id
+        or action.run_fence.turn_id != context.turn_id
+        or action.run_fence.run_id != context.run_id
+        or action.run_fence.conversation_revision != context.conversation_revision
+    ):
+        raise ValueError("run audit action is outside the exact run scope")
+    if action is not None and action.proposal is not None:
+        if not isinstance(runtime, ReadOnlyRuntimeCompleted):
+            raise ValueError("run audit action requires a completed runtime source")
+        if action.source_kind == ActionSourceKind.RUNTIME_VERIFICATION:
+            if (
+                action.source_verification_ref
+                != runtime.outcome.verification.to_ref()
+            ):
+                raise ValueError("run audit action uses another runtime verification")
+            _assert_runtime_action_derivation(action, runtime)
+        elif action.source_kind == ActionSourceKind.CLARIFICATION_HANDOFF:
+            _assert_exact_clarification_handoff_source(action)
+        else:
+            raise ValueError("run audit action is missing its typed source")
 
     if runtime is None or not isinstance(runtime, ReadOnlyRuntimeCompleted):
         return RunAudit(
             disposition=action.disposition if action is not None else None,
             reason_code=reason_code,
-            raw_input=raw_input,
+            raw_input=current_turn_input,
+            model_input_mode=model_input_mode,
+            model_input_fingerprint=model_input_fingerprint,
             understanding=_failed_understanding(runtime),
         )
 
     understanding = runtime.understanding
     result = understanding.result
+    assert_understanding_budget(context, result)
     evidence_items = (
         runtime.read_execution.evidence_items if runtime.read_execution is not None else ()
     )
     return RunAudit(
         disposition=action.disposition if action is not None else None,
         reason_code=reason_code,
-        raw_input=raw_input,
+        raw_input=current_turn_input,
+        model_input_mode=model_input_mode,
+        model_input_fingerprint=model_input_fingerprint,
         understanding=UnderstandingAudit(
             outcome="succeeded",
             language=result.language,
@@ -336,6 +409,66 @@ def _failed_understanding(runtime: ReadOnlyRuntimeOutcome | None) -> Understandi
         failure_reason=reason,
         usage=usage,
     )
+
+
+def _assert_exact_clarification_handoff_source(action: ActionPipelineOutcome) -> None:
+    proposal = action.proposal
+    source = action.source_verification_ref
+    if proposal is None or source is None:
+        raise ValueError("clarification handoff audit is missing source artifacts")
+    arguments = proposal.arguments
+    if (
+        proposal.action != ActionName.MARK_OPERATOR_REQUIRED
+        or proposal.intent_id != IntentId.HUMAN_OPERATOR
+        or not isinstance(arguments, MarkOperatorRequiredArgs)
+        or arguments.reason_code != "clarification_attempts_exhausted"
+        or source.artifact_kind != "verification_result"
+        or not source.artifact_id.startswith("verification-clarification-handoff-")
+        or len(proposal.evidence_refs) != 1
+        or not proposal.evidence_refs[0].artifact_id.startswith(
+            "evidence-clarification-handoff-"
+        )
+    ):
+        raise ValueError("run audit action is not an exact clarification handoff")
+
+
+def _assert_runtime_action_derivation(
+    action: ActionPipelineOutcome,
+    runtime: ReadOnlyRuntimeCompleted,
+) -> None:
+    proposal = action.proposal
+    if proposal is None:
+        raise ValueError("runtime action audit is missing its proposal")
+    matches = tuple(
+        result
+        for result in runtime.outcome.verification.intent_results
+        if result.intent_id == proposal.intent_id
+    )
+    if (
+        len(matches) != 1
+        or matches[0].decision != VerificationDecision.APPROVED
+        or matches[0].evidence_refs != proposal.evidence_refs
+    ):
+        raise ValueError("run audit proposal is not derived from runtime verification")
+    source_result = matches[0]
+    if proposal.action == ActionName.MARK_OPERATOR_REQUIRED:
+        arguments = proposal.arguments
+        if (
+            proposal.intent_id
+            not in {IntentId.TECHNICAL_ISSUE, IntentId.HUMAN_OPERATOR}
+            or not isinstance(arguments, MarkOperatorRequiredArgs)
+            or arguments.reason_code != source_result.reason_codes[0]
+        ):
+            raise ValueError("run audit operator action changed verification semantics")
+    elif proposal.action == ActionName.REQUEST_BONUS:
+        if (
+            proposal.intent_id != IntentId.BONUS_REQUEST
+            or source_result.reason_codes
+            != ("bonus.eligible_request_not_submitted",)
+        ):
+            raise ValueError("run audit bonus action changed eligibility semantics")
+    else:
+        raise ValueError("run audit action is outside the exact action allowlist")
 
 
 def _authorization_audit(action: ActionPipelineOutcome | None) -> AuthorizationAudit | None:

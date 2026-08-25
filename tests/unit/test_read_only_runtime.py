@@ -55,7 +55,7 @@ class _NoReadReservations:
         raise AssertionError("pure handoff or clarification must not reserve reads")
 
 
-def _context() -> RunContext:
+def _context(model_input: str) -> RunContext:
     lock = default_dependency_lock()
     return RunContext(
         tenant_id="tenant-a",
@@ -63,6 +63,8 @@ def _context() -> RunContext:
         conversation_id="conversation-1",
         turn_id="turn-1",
         turn_fingerprint=fingerprint_text("turn"),
+        model_input_mode="contextual",
+        model_input_fingerprint=fingerprint_text(model_input),
         run_id="run-1",
         conversation_revision=1,
         subject_revision=1,
@@ -202,10 +204,10 @@ class ReadOnlyRuntimeNoReadTests(unittest.TestCase):
 
     def test_operator_handoff_requires_the_pinned_history_reader(self) -> None:
         with self.assertRaises(ReadPlanningError):
-            _runtime(_response(human=True)).run(_context(), "human please")
+            _runtime(_response(human=True)).run(_context("human please"), "human please")
 
     def test_pure_clarification_skips_scenario_reads(self) -> None:
-        result = _runtime(_response(human=False)).run(_context(), "???")
+        result = _runtime(_response(human=False)).run(_context("???"), "???")
         self.assertEqual("completed", result.status)
         assert result.status == "completed"
         self.assertIsNone(result.read_batch)
@@ -217,7 +219,7 @@ class ReadOnlyRuntimeNoReadTests(unittest.TestCase):
 
     def test_a_greeting_completes_with_an_answer_and_no_read(self) -> None:
         # This whole turn used to end as failed_closed / malformed_output.
-        result = _runtime(_intent_response("greeting")).run(_context(), "Привет")
+        result = _runtime(_intent_response("greeting")).run(_context("Привет"), "Привет")
 
         self.assertEqual("completed", result.status)
         assert result.status == "completed"
@@ -243,7 +245,7 @@ class ReadOnlyRuntimeNoReadTests(unittest.TestCase):
             )
         )
 
-        result = _runtime(_intent_response("greeting")).run(_context(), "Привет")
+        result = _runtime(_intent_response("greeting")).run(_context("Привет"), "Привет")
 
         self.assertEqual("completed", result.status)
         recorded = next(
@@ -267,7 +269,7 @@ class ReadOnlyRuntimeNoReadTests(unittest.TestCase):
             _runtime(
                 _response(human=True),
                 expected_language="de-DE",
-            ).run(_context(), "human please")
+            ).run(_context("human please"), "human please")
 
     def test_deadline_expiring_after_understanding_stops_before_reads(self) -> None:
         ticks = iter((NOW, NOW + timedelta(seconds=31)))
@@ -275,7 +277,7 @@ class ReadOnlyRuntimeNoReadTests(unittest.TestCase):
             _runtime(
                 _response(human=True),
                 clock=lambda: next(ticks),
-            ).run(_context(), "human please")
+            ).run(_context("human please"), "human please")
 
 
 if __name__ == "__main__":

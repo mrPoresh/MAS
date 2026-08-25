@@ -54,6 +54,18 @@ const RESULT: SimulatorRunResponse = {
       action_executed: false,
     },
   ],
+  action_preview: {
+    dry_run: true,
+    disposition: 'authorized',
+    reason_code: 'commit_fence_intact',
+    action: 'request_bonus',
+    authorization_decision: 'allowed',
+    proposal_id: 'proposal-preview-1',
+    authorization_id: 'authorization-preview-1',
+    commit_attempted: false,
+    command_prepared: false,
+    receipt_created: false,
+  },
 };
 
 describe('SimulatorPage', () => {
@@ -179,5 +191,33 @@ describe('SimulatorPage', () => {
     expect(createSimulatorRun).not.toHaveBeenCalled();
     expect(page.simulationId).toBe(untouched);
     expect(page.submittedSimulationId()).toBe('');
+  });
+
+  it('renders the pinned action scenario and an explicit mutation-free preview', () => {
+    const session = TestBed.inject(AdminSessionService);
+    session.setTenant('tenant-a');
+    session.setBearerToken('token-value');
+    const fixture = TestBed.createComponent(SimulatorPage);
+    const page = fixture.componentInstance;
+    page.trustedEmail = 'user@example.test';
+    page.sourceLanguage = 'en';
+    page.turnMessages = [{ messageId: 'message-1', text: 'Request my bonus' }];
+
+    page.run();
+    fixture.detectChanges();
+
+    const text = (fixture.nativeElement.textContent as string).replace(/\s+/g, ' ');
+    expect(text).toContain('Business action preview');
+    expect(text).toContain('request_bonus');
+    expect(text).toContain('authorized');
+    expect(text).toContain('commit_fence_intact');
+    expect(text).toContain('No commit, command, receipt, or business mutation occurred');
+    expect(text).toContain('ACTION scenario');
+    expect(text).toContain('support@1.0.0');
+    expect(page.result()?.action_preview).toMatchObject({
+      commit_attempted: false,
+      command_prepared: false,
+      receipt_created: false,
+    });
   });
 });

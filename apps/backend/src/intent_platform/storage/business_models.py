@@ -288,6 +288,7 @@ class ConversationRecord(ContractModel):
     preferred_language: LanguageCode
     revision: Annotated[int, Field(ge=1)]
     last_message_sequence: Annotated[int, Field(ge=0)] = 0
+    delivery_proof_epoch: Annotated[int, Field(ge=0)] = 0
     clarification_episode: ClarificationEpisodeState = Field(
         default_factory=ClarificationEpisodeState
     )

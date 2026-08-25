@@ -241,6 +241,8 @@ def _audit() -> RunAudit:
         disposition=ActionPipelineDisposition.ENQUEUED,
         reason_code="commit_fence_intact",
         raw_input="нужен оператор",
+        model_input_mode="contextual",
+        model_input_fingerprint=fingerprint_text("model-input"),
         understanding=UnderstandingAudit(outcome="succeeded", language="ru"),
         authorization=AuthorizationAudit(
             proposal_id="proposal-1",
@@ -443,6 +445,12 @@ def _receipt_backed_delivery_records(
         reply_plan=prepared.reply_plan,
         prepared_delivery=prepared,
         receipt=child_receipt,
+        receipt_visible_from_sequence=(
+            4
+            if child_receipt is not None
+            and child_receipt.status == ReceiptStatus.COMPLETED
+            else None
+        ),
         created_at=NOW,
     )
     message = None
@@ -574,6 +582,7 @@ def _direct_delivery_database(*, include_message: bool = True) -> _Database:
         reply_plan=prepared.reply_plan,
         verified_delivery=prepared,
         receipt=receipt,
+        receipt_visible_from_sequence=4,
         audit=audit,
         created_at=command.meta.created_at,
     )

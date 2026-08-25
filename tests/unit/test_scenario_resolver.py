@@ -77,6 +77,8 @@ def context(definition: ScenarioDefinition) -> RunContext:
         conversation_id="conversation-1",
         turn_id="turn-1",
         turn_fingerprint=fingerprint_text("turn"),
+        model_input_mode="contextual",
+        model_input_fingerprint=fingerprint_text("text"),
         run_id="run-1",
         conversation_revision=2,
         subject_revision=3,
@@ -96,8 +98,9 @@ def understanding(*intents: IntentId) -> UnderstandingResult:
         for index, intent in enumerate(intents)
     )
     return UnderstandingResult(
-        meta=meta("understanding"),
+        meta=meta("understanding").model_copy(update={"schema_version": "2.0"}),
         turn_fingerprint=fingerprint_text("turn"),
+        model_input_fingerprint=fingerprint_text("text"),
         language="ru",
         semantic_status=SemanticStatus.COMPLETE,
         intents=hypotheses,

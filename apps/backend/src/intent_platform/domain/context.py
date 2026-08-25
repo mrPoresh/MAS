@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field, StringConstraints, field_validator, model_validator
 
 from .base import ContractModel, Fingerprint, OpaqueId, UtcDateTime, VersionedRef
 from .enums import ActionName, TurnCloseReason
 from .limits import ExecutionLimits
+
+ModelInputMode = Literal["legacy", "shadow", "contextual"]
 
 
 class ActionBindingLock(ContractModel):
@@ -145,6 +147,11 @@ class RunContext(ContractModel):
     conversation_id: OpaqueId
     turn_id: OpaqueId
     turn_fingerprint: Fingerprint
+    # These fields are absent only while a sealed turn is being prepared, or
+    # when decoding a pre-contextual run. Every new run must bind both values
+    # before its budget is initialized or Understanding is invoked.
+    model_input_mode: ModelInputMode | None = None
+    model_input_fingerprint: Fingerprint | None = None
     run_id: OpaqueId
     conversation_revision: Annotated[int, Field(ge=1)]
     subject_revision: Annotated[int, Field(ge=0)]
@@ -157,4 +164,6 @@ class RunContext(ContractModel):
     def scenario_must_be_pinned(self) -> RunContext:
         if self.scenario_ref != self.dependency_lock.scenario:
             raise ValueError("run scenario must match the pinned dependency lock")
+        if (self.model_input_mode is None) != (self.model_input_fingerprint is None):
+            raise ValueError("model input mode and fingerprint must move together")
         return self

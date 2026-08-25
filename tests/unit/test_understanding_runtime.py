@@ -87,7 +87,7 @@ class UnderstandingRuntimeTests(unittest.TestCase):
     def test_valid_output_builds_scoped_artifacts_and_usage(self) -> None:
         service, gateway, reservations = runtime(response(valid_payload()))
         outcome = service.understand(
-            context(),
+            context(model_input="Когда моя выплата и могу ли я получить бонус?"),
             "Когда моя выплата и могу ли я получить бонус?",
         )
         self.assertIsInstance(outcome, UnderstandingSucceeded)
@@ -118,6 +118,7 @@ class UnderstandingRuntimeTests(unittest.TestCase):
             invocation.output_schema_json,
         )
         self.assertIn('"maxItems":3', invocation.output_schema_json)
+        self.assertIn('"bonus_request_status"', invocation.output_schema_json)
         self.assertNotIn("permission", invocation.output_schema_json.lower())
         self.assertNotIn("authorization", invocation.output_schema_json.lower())
 
@@ -131,7 +132,7 @@ class UnderstandingRuntimeTests(unittest.TestCase):
                 }
             )
         )
-        outcome = service.understand(context(), "???")
+        outcome = service.understand(context(model_input="???"), "???")
         self.assertIsInstance(outcome, UnderstandingSucceeded)
         assert isinstance(outcome, UnderstandingSucceeded)
         self.assertEqual(SemanticStatus.AMBIGUOUS, outcome.result.semantic_status)
@@ -158,7 +159,10 @@ class UnderstandingRuntimeTests(unittest.TestCase):
             response(four_intents),
             response(valid_payload(), suffix=2),
         )
-        outcome = service.understand(context(), "combined question")
+        outcome = service.understand(
+            context(model_input="combined question"),
+            "combined question",
+        )
         self.assertIsInstance(outcome, UnderstandingSucceeded)
         assert isinstance(outcome, UnderstandingSucceeded)
         self.assertEqual(2, outcome.result.model_calls_used)
@@ -351,9 +355,10 @@ class UnderstandingRuntimeTests(unittest.TestCase):
             response(valid_payload()),
             response(valid_payload(), suffix=2),
         )
-        first = service.understand(context(), "first")
+        replay_context = context(model_input="first")
+        first = service.understand(replay_context, "first")
         self.assertIsInstance(first, UnderstandingSucceeded)
-        second = service.understand(context(), "second")
+        second = service.understand(replay_context, "first")
         self.assertIsInstance(second, UnderstandingFailedClosed)
         assert isinstance(second, UnderstandingFailedClosed)
         self.assertEqual(UnderstandingFailureReason.RESERVATION_REPLAYED, second.reason)
@@ -400,6 +405,23 @@ class UnderstandingRuntimeTests(unittest.TestCase):
             outcome.attempts[0].status,
         )
         self.assertEqual((), gateway.calls)
+
+    def test_mismatched_model_input_fails_before_reservation_or_provider_io(self) -> None:
+        service, gateway, reservations = runtime(response(valid_payload()))
+
+        outcome = service.understand(context(model_input="bound"), "different")
+
+        self.assertIsInstance(outcome, UnderstandingFailedClosed)
+        assert isinstance(outcome, UnderstandingFailedClosed)
+        self.assertEqual(
+            UnderstandingFailureReason.MODEL_INPUT_BINDING_MISMATCH,
+            outcome.reason,
+        )
+        self.assertEqual((), gateway.calls)
+        self.assertEqual(
+            0,
+            reservations.reserved_calls(tenant_id="tenant-a", run_id="run-1"),
+        )
 
 
 if __name__ == "__main__":

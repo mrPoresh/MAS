@@ -84,6 +84,8 @@ def _inspection(
         disposition=ActionPipelineDisposition.ENQUEUED,
         reason_code="run completed with private operator note",
         raw_input=RAW_INPUT,
+        model_input_mode="contextual",
+        model_input_fingerprint=fingerprint_text("model-input"),
         understanding=UnderstandingAudit(
             outcome="succeeded",
             language="en",
@@ -631,6 +633,8 @@ class AuditReplayTests(unittest.TestCase):
         failed_closed_audit = RunAudit(
             reason_code="read_only_runtime_failed_closed",
             raw_input=RAW_INPUT,
+            model_input_mode="contextual",
+            model_input_fingerprint=fingerprint_text("model-input"),
             understanding=UnderstandingAudit(
                 outcome="failed_closed",
                 failure_reason="runtime_failed_closed",

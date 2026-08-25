@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
+from intent_platform.application.action_pipeline import ActionPreviewDisposition
 from intent_platform.application.ingress import IngressDisposition, IngressResult
 from intent_platform.application.simulator import (
     SimulationHistoryMessage,
@@ -14,6 +15,8 @@ from intent_platform.application.simulator import (
 )
 from intent_platform.domain.base import VersionedRef
 from intent_platform.domain.enums import (
+    ActionName,
+    AuthorizationDecision,
     IntentId,
     ReadCallStatus,
     SemanticStatus,
@@ -170,6 +173,21 @@ class SimulatorIntentResultTrace(StrictApiModel):
     action_executed: Literal[False] = False
 
 
+class SimulatorActionPreviewTrace(StrictApiModel):
+    """Proposal/policy trace; the simulator cannot cross the commit boundary."""
+
+    dry_run: Literal[True]
+    disposition: ActionPreviewDisposition
+    reason_code: str
+    action: ActionName | None = None
+    authorization_decision: AuthorizationDecision | None = None
+    proposal_id: ResponseId | None = None
+    authorization_id: ResponseId | None = None
+    commit_attempted: Literal[False]
+    command_prepared: Literal[False]
+    receipt_created: Literal[False]
+
+
 class AdminSimulationRunResponse(StrictApiModel):
     tenant_id: ResponseId
     simulation_id: ResponseId
@@ -184,6 +202,7 @@ class AdminSimulationRunResponse(StrictApiModel):
     handoff_required: bool = False
     response_text: str | None = None
     intent_results: tuple[SimulatorIntentResultTrace, ...] = ()
+    action_preview: SimulatorActionPreviewTrace | None = None
 
     @classmethod
     def from_result(cls, result: SimulatorRun) -> AdminSimulationRunResponse:
@@ -279,5 +298,37 @@ class AdminSimulationRunResponse(StrictApiModel):
                     action_executed=part.action_executed,
                 )
                 for part in response.intent_parts
+            ),
+            action_preview=(
+                SimulatorActionPreviewTrace(
+                    dry_run=result.action_preview.dry_run,
+                    disposition=result.action_preview.disposition,
+                    reason_code=result.action_preview.reason_code,
+                    action=(
+                        result.action_preview.proposal.action
+                        if result.action_preview.proposal is not None
+                        else None
+                    ),
+                    authorization_decision=(
+                        result.action_preview.authorization.decision
+                        if result.action_preview.authorization is not None
+                        else None
+                    ),
+                    proposal_id=(
+                        result.action_preview.proposal.proposal_id
+                        if result.action_preview.proposal is not None
+                        else None
+                    ),
+                    authorization_id=(
+                        result.action_preview.authorization.authorization_id
+                        if result.action_preview.authorization is not None
+                        else None
+                    ),
+                    commit_attempted=result.action_preview.commit_attempted,
+                    command_prepared=result.action_preview.command_prepared,
+                    receipt_created=result.action_preview.receipt_created,
+                )
+                if result.action_preview is not None
+                else None
             ),
         )

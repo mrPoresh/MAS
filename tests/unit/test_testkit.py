@@ -53,8 +53,9 @@ def understanding(artifact_id: str) -> UnderstandingResult:
         risk_hints=(RiskLevel.MEDIUM,),
     )
     return UnderstandingResult(
-        meta=meta(artifact_id),
+        meta=meta(artifact_id).model_copy(update={"schema_version": "2.0"}),
         turn_fingerprint=fingerprint_text("turn"),
+        model_input_fingerprint=fingerprint_text("text"),
         language="ru",
         semantic_status=SemanticStatus.COMPLETE,
         intents=(intent,),

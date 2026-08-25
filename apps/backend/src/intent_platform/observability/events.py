@@ -103,6 +103,12 @@ class FlowEvent(BaseModel):
         StringConstraints(pattern=r"^[0-9]{20}/[a-f0-9]{32}/[0-9]{20}$"),
     ]
     message_count: Annotated[int, Field(ge=0, le=10)] | None = None
+    history_message_count: Annotated[int, Field(ge=0, le=10)] | None = None
+    current_turn_message_count: Annotated[int, Field(ge=0, le=10)] | None = None
+    history_character_count: Annotated[int, Field(ge=0, le=12_000)] | None = None
+    current_turn_character_count: Annotated[int, Field(ge=0, le=12_000)] | None = None
+    current_turn_sequence_from: Annotated[int, Field(ge=1)] | None = None
+    current_turn_sequence_to: Annotated[int, Field(ge=1)] | None = None
     intent_count: Annotated[int, Field(ge=0, le=3)] | None = None
     read_call_count: Annotated[int, Field(ge=0, le=4)] | None = None
     parallel_read_count: Annotated[int, Field(ge=0, le=4)] | None = None
@@ -114,6 +120,10 @@ class FlowEvent(BaseModel):
     dependency_fingerprint: Annotated[
         str | None,
         StringConstraints(pattern=r"^[a-f0-9]{64}$"),
+    ] = None
+    model_input_mode: Annotated[
+        str | None,
+        StringConstraints(pattern=r"^(legacy|shadow|contextual)$"),
     ] = None
     trace_id: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}$")]
     span_id: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{16}$")]
@@ -161,6 +171,16 @@ class FlowEvent(BaseModel):
             self.lane_sequence,
         ):
             raise ValueError("flow event order_key contradicts its composite ordering fields")
+        if (self.current_turn_sequence_from is None) != (
+            self.current_turn_sequence_to is None
+        ):
+            raise ValueError("current-turn sequence bounds must move together")
+        if (
+            self.current_turn_sequence_from is not None
+            and self.current_turn_sequence_to is not None
+            and self.current_turn_sequence_from > self.current_turn_sequence_to
+        ):
+            raise ValueError("current-turn sequence bounds are reversed")
         return self
 
 

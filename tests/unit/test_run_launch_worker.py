@@ -10,8 +10,17 @@ from intent_platform.application.action_commit import ActionCommitGate
 from intent_platform.application.action_pipeline import (
     ActionPipeline,
     ActionPipelineDisposition,
+    ActionPipelineOutcome,
 )
 from intent_platform.application.action_proposer import ActionProposer
+from intent_platform.application.conversation_model_input import (
+    ConversationHistoryMessage,
+    ConversationMessageRole,
+    ConversationModelInput,
+    ConversationModelInputError,
+    ConversationTurnMessage,
+    build_conversation_model_input,
+)
 from intent_platform.application.default_action_policies import (
     DENY_BY_DEFAULT_POLICY_REF,
     DefaultActingScenarioRepository,
@@ -44,10 +53,13 @@ from intent_platform.application.read_executor import (
     ReadToolRegistry,
     RegisteredReadTool,
 )
-from intent_platform.application.read_only_runtime import ReadOnlyIntentRuntime
+from intent_platform.application.read_only_runtime import (
+    ReadOnlyIntentRuntime,
+    ReadOnlyRuntimeCompleted,
+)
 from intent_platform.application.read_only_verifier import DeterministicReadOnlyVerifier
 from intent_platform.application.read_planner import ReadPlanner, ScenarioResolver
-from intent_platform.application.run_audit import RunAudit
+from intent_platform.application.run_audit import RunAudit, build_run_audit
 from intent_platform.application.run_launch_worker import (
     RunConversation,
     RunLaunchRetryableError,
@@ -62,6 +74,7 @@ from intent_platform.application.turn_run_launcher import (
     RunLaunchError,
     RunSubject,
     TurnRunLauncher,
+    bind_prepared_model_input,
 )
 from intent_platform.application.understanding_runtime import UnderstandingRuntime
 from intent_platform.application.verified_reply_delivery import (
@@ -83,10 +96,12 @@ from intent_platform.domain.enums import (
     VerificationDecision,
 )
 from intent_platform.domain.execution import ActionCommand
+from intent_platform.observability import FlowEvent, FlowRecorder, set_flow_recorder
 from intent_platform.storage.evidence_readers import ScopedEvidenceReader
 from intent_platform.storage.identity import UserRecord
 from pydantic import ValidationError
 
+from tests.unit.factories import context as fixture_context
 from tests.unit.test_action_pipeline import (
     TENANT,
     _Activation,
@@ -255,6 +270,32 @@ class _Conversations:
             language=self._language,
             clarification_episode=self._clarification_episode,
         )
+
+
+class _ModelInputs:
+    def __init__(
+        self,
+        envelope: ConversationModelInput,
+        *,
+        unavailable: bool = False,
+    ) -> None:
+        self._envelope = envelope
+        self._unavailable = unavailable
+        self.calls: list[tuple[str, str, str]] = []
+
+    def model_input_for(
+        self,
+        *,
+        snapshot: TurnSnapshot,
+        subject_id: str,
+        expected_response_language: str,
+    ) -> ConversationModelInput:
+        self.calls.append(
+            (snapshot.conversation_id, subject_id, expected_response_language)
+        )
+        if self._unavailable:
+            raise ConversationModelInputError("context is unavailable")
+        return self._envelope
 
 
 class _LanguageRecordingFactory(_RuntimeFactory):
@@ -495,6 +536,241 @@ def _failing_worker(
 
 
 class RunLaunchWorkerTests(unittest.TestCase):
+    def test_legacy_mode_keeps_plaintext_and_does_not_load_context(self) -> None:
+        snapshot = _snapshot()
+        envelope = build_conversation_model_input(
+            expected_response_language="ru",
+            history=(),
+            current_user_turn=(
+                ConversationTurnMessage(message_id="message-1", text="current"),
+            ),
+        )
+        source = _ModelInputs(envelope)
+        worker = RunLaunchWorker(
+            _Repository(None),
+            launcher=_launcher(_ScriptedRevisions(2)),
+            conversations=_Conversations(),
+            model_inputs=source,
+            model_input_mode="legacy",
+            budgets=_Budgets(),
+            worker_id="worker-1",
+            clock=lambda: NOW,
+            lease_duration=LEASE,
+        )
+
+        selected = worker._model_input_for(  # noqa: SLF001 - rollback contract
+            _Sealed(snapshot),
+            _Conversations().conversation_for(
+                tenant_id=TENANT,
+                conversation_id=CONVERSATION,
+            ),
+        )
+
+        self.assertEqual(snapshot.text, selected)
+        self.assertEqual([], source.calls)
+
+    def test_context_selection_emits_bounded_latency_and_sequence_telemetry(self) -> None:
+        snapshot = _snapshot(sequences=(7, 8))
+        envelope = build_conversation_model_input(
+            expected_response_language="ru",
+            history=(
+                ConversationHistoryMessage(
+                    role=ConversationMessageRole.USER,
+                    text="previous",
+                ),
+            ),
+            current_user_turn=tuple(
+                ConversationTurnMessage(message_id=message_id, text=text)
+                for message_id, text in zip(
+                    snapshot.message_ids,
+                    snapshot.text.split("\n"),
+                    strict=True,
+                )
+            ),
+        )
+        captured: list[FlowEvent] = []
+
+        class _Capture:
+            def export(self, event: FlowEvent) -> None:
+                captured.append(event)
+
+        recorder = FlowRecorder(
+            service="worker",
+            environment="test",
+            exporter=_Capture(),
+        )
+        set_flow_recorder(recorder)
+        self.addCleanup(set_flow_recorder, None)
+        self.addCleanup(recorder.close)
+        worker = RunLaunchWorker(
+            _Repository(None),
+            launcher=_launcher(_ScriptedRevisions(2)),
+            conversations=_Conversations(),
+            model_inputs=_ModelInputs(envelope),
+            model_input_mode="contextual",
+            budgets=_Budgets(),
+            worker_id="worker-1",
+            clock=lambda: NOW,
+            lease_duration=LEASE,
+        )
+
+        worker._model_input_for(  # noqa: SLF001 - observability contract
+            _Sealed(snapshot),
+            _Conversations().conversation_for(
+                tenant_id=TENANT,
+                conversation_id=CONVERSATION,
+            ),
+        )
+
+        context_finished = next(
+            event for event in captured if event.event == "model.input.context.finished"
+        )
+        selected = next(
+            event for event in captured if event.event == "model.input.selected"
+        )
+        self.assertIsNotNone(context_finished.duration_ms)
+        self.assertEqual("contextual", context_finished.model_input_mode)
+        self.assertEqual(7, selected.current_turn_sequence_from)
+        self.assertEqual(8, selected.current_turn_sequence_to)
+        self.assertEqual(1, selected.history_message_count)
+        self.assertNotIn("model_input_fingerprint", selected.model_dump(mode="json"))
+
+    def test_contextual_mode_selects_the_canonical_conversation_envelope(self) -> None:
+        snapshot = _snapshot()
+        envelope = build_conversation_model_input(
+            expected_response_language="ru",
+            history=(
+                ConversationHistoryMessage(
+                    role=ConversationMessageRole.ASSISTANT,
+                    text="Предыдущий подтверждённый ответ.",
+                ),
+            ),
+            current_user_turn=tuple(
+                ConversationTurnMessage(message_id=message_id, text=text)
+                for message_id, text in zip(
+                    snapshot.message_ids,
+                    snapshot.text.split("\n"),
+                    strict=True,
+                )
+            ),
+        )
+        source = _ModelInputs(envelope)
+        worker = RunLaunchWorker(
+            _Repository(None),
+            launcher=_launcher(_ScriptedRevisions(2)),
+            conversations=_Conversations(),
+            model_inputs=source,
+            model_input_mode="contextual",
+            budgets=_Budgets(),
+            worker_id="worker-1",
+            clock=lambda: NOW,
+            lease_duration=LEASE,
+        )
+
+        selected = worker._model_input_for(  # noqa: SLF001 - rollout contract
+            _Sealed(snapshot),
+            _Conversations().conversation_for(
+                tenant_id=TENANT,
+                conversation_id=CONVERSATION,
+            ),
+        )
+
+        self.assertEqual(envelope.canonical_json(), selected)
+        self.assertEqual([(CONVERSATION, "user-1", "ru")], source.calls)
+
+    def test_shadow_mode_builds_context_but_keeps_the_legacy_input(self) -> None:
+        snapshot = _snapshot()
+        envelope = build_conversation_model_input(
+            expected_response_language="ru",
+            history=(),
+            current_user_turn=(
+                ConversationTurnMessage(message_id="message-1", text="current"),
+            ),
+        )
+        source = _ModelInputs(envelope)
+        worker = RunLaunchWorker(
+            _Repository(None),
+            launcher=_launcher(_ScriptedRevisions(2)),
+            conversations=_Conversations(),
+            model_inputs=source,
+            model_input_mode="shadow",
+            budgets=_Budgets(),
+            worker_id="worker-1",
+            clock=lambda: NOW,
+            lease_duration=LEASE,
+        )
+
+        selected = worker._model_input_for(  # noqa: SLF001 - rollout contract
+            _Sealed(snapshot),
+            _Conversations().conversation_for(
+                tenant_id=TENANT,
+                conversation_id=CONVERSATION,
+            ),
+        )
+
+        self.assertEqual(snapshot.text, selected)
+        self.assertEqual(1, len(source.calls))
+
+    def test_context_failure_falls_back_only_in_shadow_mode(self) -> None:
+        snapshot = _snapshot()
+        envelope = build_conversation_model_input(
+            expected_response_language="ru",
+            history=(),
+            current_user_turn=(
+                ConversationTurnMessage(message_id="message-1", text="current"),
+            ),
+        )
+        conversation = _Conversations().conversation_for(
+            tenant_id=TENANT,
+            conversation_id=CONVERSATION,
+        )
+
+        shadow = RunLaunchWorker(
+            _Repository(None),
+            launcher=_launcher(_ScriptedRevisions(2)),
+            conversations=_Conversations(),
+            model_inputs=_ModelInputs(envelope, unavailable=True),
+            model_input_mode="shadow",
+            budgets=_Budgets(),
+            worker_id="worker-1",
+            clock=lambda: NOW,
+            lease_duration=LEASE,
+        )
+        contextual = RunLaunchWorker(
+            _Repository(None),
+            launcher=_launcher(_ScriptedRevisions(2)),
+            conversations=_Conversations(),
+            model_inputs=_ModelInputs(envelope, unavailable=True),
+            model_input_mode="contextual",
+            budgets=_Budgets(),
+            worker_id="worker-1",
+            clock=lambda: NOW,
+            lease_duration=LEASE,
+        )
+
+        self.assertEqual(
+            snapshot.text,
+            shadow._model_input_for(_Sealed(snapshot), conversation),  # noqa: SLF001
+        )
+        with self.assertRaisesRegex(RunLaunchError, "model input is unavailable"):
+            contextual._model_input_for(  # noqa: SLF001 - fail-closed contract
+                _Sealed(snapshot),
+                conversation,
+            )
+
+    def test_contextual_mode_requires_an_explicit_source(self) -> None:
+        with self.assertRaisesRegex(ValueError, "require a model input source"):
+            RunLaunchWorker(
+                _Repository(None),
+                launcher=_launcher(_ScriptedRevisions(2)),
+                conversations=_Conversations(),
+                model_input_mode="contextual",
+                budgets=_Budgets(),
+                worker_id="worker-1",
+                clock=lambda: NOW,
+                lease_duration=LEASE,
+            )
+
     def test_an_empty_queue_is_idle(self) -> None:
         outcome = _worker(_Repository(None)).process_once(NOW)
 
@@ -1145,6 +1421,171 @@ class RunLaunchRetryBudgetTests(unittest.TestCase):
 
 class RunAuditTests(unittest.TestCase):
     """The inspector shows the projection, so the projection must carry the run."""
+
+    def _completed_runtime_and_action(self) -> tuple[
+        RunContext, ReadOnlyRuntimeCompleted, ActionPipelineOutcome
+    ]:
+        snapshot = _snapshot()
+        launcher = _launcher(_ScriptedRevisions(2, 2))
+        prepared = launcher.prepare(
+            snapshot,
+            subject=RunSubject(
+                tenant_id=TENANT,
+                subject_id="user-1",
+                revision=7,
+            ),
+            observed_at=NOW,
+        )
+        prepared = bind_prepared_model_input(
+            prepared,
+            model_input=snapshot.text,
+            mode="contextual",
+        )
+        launch = launcher.launch(
+            prepared,
+            model_input=snapshot.text,
+            language="ru",
+        )
+        runtime = launch.runtime
+        assert isinstance(runtime, ReadOnlyRuntimeCompleted)
+        verified = prepared.fence.model_copy(
+            update={"status": RunStatus.VERIFIED, "run_revision": 3}
+        )
+        action = _pipeline(conversation_revision=2).run(
+            prepared.context,
+            runtime.outcome.verification,
+            (
+                runtime.read_execution.evidence_items
+                if runtime.read_execution is not None
+                else ()
+            ),
+            understanding=runtime.understanding.result,
+            active_run=verified,
+            now=NOW,
+        )
+        return prepared.context, runtime, action
+
+    def test_the_audit_rejects_runtime_outside_context_scope(self) -> None:
+        context, runtime, _ = self._completed_runtime_and_action()
+        foreign = runtime.model_copy(update={"tenant_id": "tenant-other"})
+
+        with self.assertRaises(ValueError):
+            build_run_audit(
+                context=context,
+                current_turn_input="нужен оператор\nнужен оператор",
+                reason_code="intent_owns_a_granted_action",
+                runtime=foreign,
+            )
+
+    def test_the_audit_rejects_action_from_another_scope(self) -> None:
+        context, runtime, action = self._completed_runtime_and_action()
+        foreign = action.model_copy(update={"run_id": "run-other"})
+
+        with self.assertRaises(ValueError):
+            build_run_audit(
+                context=context,
+                current_turn_input="нужен оператор\nнужен оператор",
+                reason_code="intent_owns_a_granted_action",
+                runtime=runtime,
+                action=foreign,
+            )
+
+    def test_the_audit_rejects_action_from_another_same_run_verification(self) -> None:
+        context, runtime, action = self._completed_runtime_and_action()
+        assert action.source_verification_ref is not None
+        foreign = action.model_copy(
+            update={
+                "source_verification_ref": action.source_verification_ref.model_copy(
+                    update={"artifact_id": "verification-other"}
+                )
+            }
+        )
+
+        with self.assertRaises(ValueError):
+            build_run_audit(
+                context=context,
+                current_turn_input="нужен оператор\nнужен оператор",
+                reason_code="intent_owns_a_granted_action",
+                runtime=runtime,
+                action=foreign,
+            )
+
+    def test_the_audit_rejects_forged_proposal_with_correct_source_reference(self) -> None:
+        context, runtime, action = self._completed_runtime_and_action()
+        assert action.proposal is not None
+        forged_evidence = action.proposal.evidence_refs[0].model_copy(
+            update={"artifact_id": "evidence-other"}
+        )
+        forged = action.model_copy(
+            update={
+                "proposal": action.proposal.model_copy(
+                    update={"evidence_refs": (forged_evidence,)}
+                )
+            }
+        )
+
+        with self.assertRaises(ValueError):
+            build_run_audit(
+                context=context,
+                current_turn_input="нужен оператор\nнужен оператор",
+                reason_code="intent_owns_a_granted_action",
+                runtime=runtime,
+                action=forged,
+            )
+
+    def test_the_audit_rejects_forged_store_reply_as_a_business_action(self) -> None:
+        context, runtime, action = self._completed_runtime_and_action()
+        assert action.proposal is not None
+        forged = action.model_copy(
+            update={
+                "proposal": action.proposal.model_copy(
+                    update={"action": ActionName.STORE_REPLY}
+                )
+            }
+        )
+
+        with self.assertRaises(ValueError):
+            build_run_audit(
+                context=context,
+                current_turn_input="нужен оператор\nнужен оператор",
+                reason_code="intent_owns_a_granted_action",
+                runtime=runtime,
+                action=forged,
+            )
+
+    def test_the_audit_accepts_the_complete_maximum_size_current_turn(self) -> None:
+        current_turn = "ж" * 12_000
+
+        audit = build_run_audit(
+            context=fixture_context(model_input=current_turn),
+            current_turn_input=current_turn,
+            reason_code="read_only_runtime_failed_closed",
+            runtime=None,
+        )
+
+        self.assertEqual(current_turn, audit.raw_input)
+
+    def test_the_audit_rejects_input_larger_than_the_turn_ceiling(self) -> None:
+        with self.assertRaises(ValidationError):
+            build_run_audit(
+                context=fixture_context(model_input="ж" * 12_001),
+                current_turn_input="ж" * 12_001,
+                reason_code="read_only_runtime_failed_closed",
+                runtime=None,
+            )
+
+    def test_the_audit_builder_persists_only_the_explicit_current_turn(self) -> None:
+        historical_secret = "historical-message-must-not-enter-the-run-audit"
+
+        audit = build_run_audit(
+            context=fixture_context(model_input="current user turn"),
+            current_turn_input="current user turn",
+            reason_code="read_only_runtime_failed_closed",
+            runtime=None,
+        )
+
+        self.assertEqual("current user turn", audit.raw_input)
+        self.assertNotIn(historical_secret, audit.model_dump_json())
 
     def test_a_completed_run_records_what_it_actually_decided(self) -> None:
         repository = _Repository(_Sealed(_snapshot()))

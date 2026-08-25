@@ -564,6 +564,16 @@ def _build_action_path_processors(
     )
     lease_duration = timedelta(seconds=settings.worker_lease_seconds)
     retry_delay = timedelta(seconds=settings.worker_retry_seconds)
+    canonical_context_target = settings.canonical_context_target(tenant_id)
+    model_input_mode = (
+        "shadow"
+        if settings.shadows_context_for(tenant_id)
+        else canonical_context_target
+    )
+    business_actions_enabled = (
+        canonical_context_target == "legacy"
+        or settings.contextual_actions_enabled_for(tenant_id)
+    )
     return [
         (
             tenant_id,
@@ -578,6 +588,8 @@ def _build_action_path_processors(
                     model_name=settings.openai_model,
                     lease_duration=lease_duration,
                     retry_delay=retry_delay,
+                    model_input_mode=model_input_mode,
+                    business_actions_enabled=business_actions_enabled,
                     clock=clock,
                 ),
             ),

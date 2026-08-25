@@ -2,11 +2,28 @@ from __future__ import annotations
 
 import json
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi.testclient import TestClient
 from intent_platform.api.app import create_app
+from intent_platform.api.models import AdminSimulationRunResponse
 from intent_platform.api.settings import AppSettings, RuntimeEnvironment
+from intent_platform.application.action_commit import (
+    ActionCommitGate,
+    ActivationState,
+)
+from intent_platform.application.action_pipeline import (
+    ActionPipeline,
+    ActionPipelineDisposition,
+    ActionPreviewDisposition,
+)
+from intent_platform.application.action_proposer import ActionProposer
+from intent_platform.application.default_action_policies import (
+    DENY_BY_DEFAULT_POLICY_REF,
+    DefaultActingScenarioRepository,
+    default_action_dependency_lock,
+    default_action_policy_catalog,
+)
 from intent_platform.application.default_read_only_scenario import (
     ACCOUNT_PROFILE_TOOL_REF,
     DEFAULT_POLICY_REF,
@@ -26,6 +43,10 @@ from intent_platform.application.model_gateway import (
     ModelUsageMetadata,
     StructuredModelResponse,
 )
+from intent_platform.application.policy_engine import (
+    DenyByDefaultPolicyEngine,
+    StaticEmergencyDeny,
+)
 from intent_platform.application.read_executor import (
     ReadExecutor,
     ReadReservation,
@@ -38,12 +59,16 @@ from intent_platform.application.read_planner import ReadPlanner, ScenarioResolv
 from intent_platform.application.simulator import (
     InMemorySimulationRunClaims,
     ReadOnlySimulatorService,
+    SimulationRequest,
+    SimulationTurnMessage,
     SimulatorConflictError,
     SimulatorSubject,
     SimulatorUnavailableError,
 )
 from intent_platform.application.understanding_runtime import UnderstandingRuntime
+from intent_platform.domain.assembly import ActiveRunFence
 from intent_platform.domain.context import RunContext
+from intent_platform.domain.enums import RunStatus
 from intent_platform.domain.invariants import reserve_run_usage
 from intent_platform.domain.run import RunUsage
 from intent_platform.storage.evidence_readers import ScopedEvidenceReader
@@ -151,6 +176,35 @@ class _FailingRuntimeFactory:
         raise RuntimeError("raw-provider-secret-must-not-escape")
 
 
+class _ActionPipelines:
+    def __init__(self, pipeline: ActionPipeline) -> None:
+        self.pipeline = pipeline
+
+    def for_tenant(self, tenant_id: str) -> ActionPipeline:
+        if tenant_id != "tenant-a":
+            raise AssertionError("action preview crossed tenant scope")
+        return self.pipeline
+
+
+class _CountingActivation:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def read_activation(self, context: RunContext) -> ActivationState:
+        self.calls += 1
+        return ActivationState(
+            tenant_id=context.tenant_id,
+            conversation_id=context.conversation_id,
+            subject_id=context.subject_id,
+            conversation_revision=context.conversation_revision,
+            subject_revision=context.subject_revision,
+            emergency_deny_epoch=0,
+            scenario_active=True,
+            subject_active=True,
+            observed_at=NOW,
+        )
+
+
 def _structured_response() -> StructuredModelResponse:
     return StructuredModelResponse(
         output_json=json.dumps(
@@ -187,9 +241,43 @@ def _structured_response() -> StructuredModelResponse:
     )
 
 
+def _bonus_request_response() -> StructuredModelResponse:
+    return StructuredModelResponse(
+        output_json=json.dumps(
+            {
+                "language": "ru",
+                "semantic_status": "complete",
+                "intents": [
+                    {
+                        "intent_id": "bonus_request",
+                        "confidence": 0.99,
+                        "explicit_action_requested": True,
+                        "entities": [],
+                        "missing_fields": [],
+                    }
+                ],
+            },
+            separators=(",", ":"),
+        ),
+        usage=ModelUsageMetadata(
+            input_tokens=20,
+            output_tokens=10,
+            total_tokens=30,
+            latency_ms=5,
+            cost_microunits=0,
+            provider_request_id="fake-action-preview",
+        ),
+    )
+
+
 def _service(
     *,
     budget: _BudgetInitializer | None = None,
+    model_response: StructuredModelResponse | None = None,
+    action_pipelines: _ActionPipelines | None = None,
+    action_lane: bool = False,
+    runtime_at: datetime = NOW,
+    decision_at: datetime = NOW,
 ) -> tuple[
     ReadOnlySimulatorService,
     DeterministicFakeModelGateway,
@@ -222,7 +310,7 @@ def _service(
                 ),
                 operation=operation,
                 language="ru",
-                clock=lambda: NOW,
+                clock=lambda: runtime_at,
                 monotonic_clock=lambda: 0,
             ),
         )
@@ -232,22 +320,28 @@ def _service(
         )
     )
     registry = ReadToolRegistry(registrations)
-    gateway = DeterministicFakeModelGateway((_structured_response(),))
+    gateway = DeterministicFakeModelGateway(
+        (model_response if model_response is not None else _structured_response(),)
+    )
     read_reservations = _ReadReservations()
     runtime = ReadOnlyIntentRuntime(
         understanding=UnderstandingRuntime(
             gateway=gateway,
             reservations=InMemoryModelCallReservations(),
-            clock=lambda: NOW,
+            clock=lambda: runtime_at,
         ),
-        resolver=ScenarioResolver(DefaultScenarioRepository()),
+        resolver=ScenarioResolver(
+            DefaultActingScenarioRepository()
+            if action_lane
+            else DefaultScenarioRepository()
+        ),
         planner=ReadPlanner(registry),
         executor=ReadExecutor(registry, read_reservations),
         verifier=DeterministicReadOnlyVerifier(
             verifier_ref=DEFAULT_VERIFIER_REF,
             policy_refs=(DEFAULT_POLICY_REF,),
         ),
-        clock=lambda: NOW,
+        clock=lambda: runtime_at,
     )
     runtime_factory = _RuntimeFactory(runtime)
     service = ReadOnlySimulatorService(
@@ -261,7 +355,11 @@ def _service(
         budgets=_Budgets(budget or _BudgetInitializer()),
         claims=InMemorySimulationRunClaims(),
         runtimes=runtime_factory,
-        dependency_lock_factory=default_dependency_lock,
+        dependency_lock_factory=(
+            default_action_dependency_lock if action_lane else default_dependency_lock
+        ),
+        action_pipelines=action_pipelines,
+        clock=lambda: decision_at,
     )
     return service, gateway, read_reservations, user
 
@@ -332,6 +430,145 @@ class SimulatorPayoutBonusEndToEndTests(unittest.TestCase):
         self.assertIn("Когда моя выплата?", gateway.calls[0].input_text)
         self.assertEqual(before, user.model_dump(mode="python"))
 
+    def test_same_fixture_matches_live_precommit_and_never_crosses_dry_run_fence(
+        self,
+    ) -> None:
+        activation = _CountingActivation()
+        catalog = default_action_policy_catalog("tenant-a")
+        pipeline = ActionPipeline(
+            proposer=ActionProposer(catalog=catalog),
+            engine=DenyByDefaultPolicyEngine(
+                deny_by_default_ref=DENY_BY_DEFAULT_POLICY_REF,
+                catalog=catalog,
+                emergency=StaticEmergencyDeny(),
+            ),
+            gate=ActionCommitGate(activation=activation),
+        )
+        service, _, _, user = _service(
+            model_response=_bonus_request_response(),
+            action_pipelines=_ActionPipelines(pipeline),
+            action_lane=True,
+        )
+        before = user.model_dump(mode="python")
+        request = SimulationRequest(
+            simulation_id="simulation-action-preview",
+            conversation_key="manual-action-preview",
+            turn_messages=(
+                SimulationTurnMessage(
+                    message_id="fragment-action",
+                    text="Chcę otrzymać bonus.",
+                ),
+            ),
+        )
+
+        simulated = service.simulate(
+            request,
+            tenant_id="tenant-a",
+            trusted_email="shared@example.test",
+            source_language="ru",
+            observed_at=NOW,
+        )
+
+        preview = simulated.action_preview
+        self.assertIsNotNone(preview)
+        assert preview is not None
+        self.assertEqual(ActionPreviewDisposition.AUTHORIZED, preview.disposition)
+        self.assertEqual(0, activation.calls)
+        self.assertTrue(preview.dry_run)
+        self.assertFalse(preview.commit_attempted)
+        self.assertFalse(preview.command_prepared)
+        self.assertFalse(preview.receipt_created)
+        self.assertEqual(before, user.model_dump(mode="python"))
+
+        runtime = simulated.runtime
+        assert runtime.status == "completed"
+        live = pipeline.run(
+            simulated.context,
+            runtime.outcome.verification,
+            (
+                runtime.read_execution.evidence_items
+                if runtime.read_execution is not None
+                else ()
+            ),
+            understanding=runtime.understanding.result,
+            active_run=ActiveRunFence(
+                tenant_id=simulated.context.tenant_id,
+                conversation_id=simulated.context.conversation_id,
+                turn_id=simulated.context.turn_id,
+                run_id=simulated.context.run_id,
+                run_revision=4,
+                conversation_revision=simulated.context.conversation_revision,
+                turn_high_watermark=simulated.context.conversation_revision,
+                status=RunStatus.VERIFIED,
+            ),
+            now=NOW,
+        )
+
+        self.assertEqual(ActionPipelineDisposition.ENQUEUED, live.disposition)
+        self.assertEqual(1, activation.calls)
+        self.assertEqual(preview.proposal, live.proposal)
+        self.assertEqual(preview.authorization, live.authorization)
+
+        response = AdminSimulationRunResponse.from_result(simulated)
+        self.assertIsNotNone(response.action_preview)
+        assert response.action_preview is not None
+        self.assertEqual("request_bonus", response.action_preview.action)
+        self.assertFalse(response.action_preview.commit_attempted)
+        self.assertFalse(response.action_preview.command_prepared)
+        self.assertFalse(response.action_preview.receipt_created)
+
+    def test_action_preview_uses_a_post_runtime_clock_floor(self) -> None:
+        request_started_at = NOW
+        runtime_at = NOW + timedelta(seconds=1)
+        decision_at = NOW + timedelta(seconds=2)
+        activation = _CountingActivation()
+        catalog = default_action_policy_catalog("tenant-a")
+        pipeline = ActionPipeline(
+            proposer=ActionProposer(catalog=catalog),
+            engine=DenyByDefaultPolicyEngine(
+                deny_by_default_ref=DENY_BY_DEFAULT_POLICY_REF,
+                catalog=catalog,
+                emergency=StaticEmergencyDeny(),
+            ),
+            gate=ActionCommitGate(activation=activation),
+        )
+        service, _, _, _ = _service(
+            model_response=_bonus_request_response(),
+            action_pipelines=_ActionPipelines(pipeline),
+            action_lane=True,
+            runtime_at=runtime_at,
+            decision_at=decision_at,
+        )
+
+        simulated = service.simulate(
+            SimulationRequest(
+                simulation_id="simulation-post-runtime-clock",
+                conversation_key="post-runtime-clock",
+                turn_messages=(
+                    SimulationTurnMessage(
+                        message_id="fragment-post-runtime-clock",
+                        text="Chcę otrzymać bonus.",
+                    ),
+                ),
+            ),
+            tenant_id="tenant-a",
+            trusted_email="shared@example.test",
+            source_language="ru",
+            observed_at=request_started_at,
+        )
+
+        preview = simulated.action_preview
+        self.assertIsNotNone(preview)
+        assert preview is not None
+        self.assertEqual(ActionPreviewDisposition.AUTHORIZED, preview.disposition)
+        self.assertIsNotNone(preview.proposal)
+        self.assertIsNotNone(preview.authorization)
+        assert preview.proposal is not None
+        assert preview.authorization is not None
+        self.assertEqual(decision_at, preview.proposal.meta.created_at)
+        self.assertEqual(decision_at, preview.authorization.meta.created_at)
+        self.assertEqual(0, activation.calls)
+
     def test_worst_case_unicode_history_and_turn_reach_the_simulator(self) -> None:
         service, gateway, _, _ = _service()
         client = TestClient(
@@ -366,6 +603,33 @@ class SimulatorPayoutBonusEndToEndTests(unittest.TestCase):
         self.assertLess(len(encoded), 393_216)
         self.assertEqual(200, response.status_code, response.text)
         self.assertEqual(1, len(gateway.calls))
+
+    def test_regional_language_is_preserved_like_the_live_conversation(self) -> None:
+        service, gateway, _, _ = _service()
+
+        service.simulate(
+            SimulationRequest(
+                simulation_id="simulation-regional-language",
+                conversation_key="regional-language",
+                turn_messages=(
+                    SimulationTurnMessage(
+                        message_id="fragment-regional",
+                        text="Status wypłaty",
+                    ),
+                ),
+            ),
+            tenant_id="tenant-a",
+            trusted_email="shared@example.test",
+            source_language="pl-PL",
+            observed_at=NOW,
+        )
+
+        self.assertIn(
+            '"expected_response_language":"pl-PL"',
+            gateway.calls[0].input_text,
+        )
+        runtime_factory = service._launcher._runtimes  # noqa: SLF001
+        self.assertEqual(("tenant-a", "pl-PL"), runtime_factory.calls[0])
 
     def test_unexpected_runtime_failure_is_a_sanitized_api_error(self) -> None:
         tenant = deterministic_business_seed().tenants[0]

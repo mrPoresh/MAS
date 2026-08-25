@@ -4,7 +4,7 @@ from typing import Annotated
 
 from pydantic import Field, StringConstraints, model_validator
 
-from .base import ArtifactModel, ArtifactRef, JsonScalar, OpaqueId, VersionedRef
+from .base import ArtifactModel, ArtifactRef, Fingerprint, JsonScalar, OpaqueId, VersionedRef
 from .enums import IntentId, RiskLevel, SemanticStatus
 
 
@@ -32,6 +32,7 @@ class IntentHypothesis(ArtifactModel):
 
 class UnderstandingResult(ArtifactModel):
     turn_fingerprint: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
+    model_input_fingerprint: Fingerprint
     language: Annotated[str, StringConstraints(pattern=r"^[a-z]{2,3}(?:-[A-Z]{2})?$")]
     semantic_status: SemanticStatus
     intents: Annotated[tuple[IntentHypothesis, ...], Field(max_length=3)] = ()
@@ -42,6 +43,8 @@ class UnderstandingResult(ArtifactModel):
 
     @model_validator(mode="after")
     def validate_intents(self) -> UnderstandingResult:
+        if self.meta.schema_version != "2.0":
+            raise ValueError("bound understanding requires schema version 2.0")
         intent_ids = [intent.intent_id for intent in self.intents]
         if len(intent_ids) != len(set(intent_ids)):
             raise ValueError("understanding result cannot repeat an intent")

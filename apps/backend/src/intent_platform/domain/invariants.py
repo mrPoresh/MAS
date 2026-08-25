@@ -87,6 +87,15 @@ def assert_artifact_scope(context: RunContext, *artifacts: object) -> None:
 
 
 def assert_understanding_budget(context: RunContext, result: UnderstandingResult) -> None:
+    _require(
+        context.model_input_mode is not None
+        and context.model_input_fingerprint is not None,
+        "understanding requires a bound model input",
+    )
+    _require(
+        getattr(result.meta, "schema_version", None) == "2.0",
+        "understanding schema does not carry model input binding",
+    )
     assert_artifact_scope(context, result, *result.intents, *result.context_requests)
     _require(
         result.turn_fingerprint == context.turn_fingerprint,
@@ -99,6 +108,11 @@ def assert_understanding_budget(context: RunContext, result: UnderstandingResult
     _require(
         result.prompt_ref == context.dependency_lock.prompt_bundle,
         "understanding uses an unpinned prompt",
+    )
+    _require(
+        getattr(result, "model_input_fingerprint", None)
+        == context.model_input_fingerprint,
+        "understanding uses another model input",
     )
     _require(len(result.intents) <= context.limits.max_intents, "intent budget exceeded")
     _require(

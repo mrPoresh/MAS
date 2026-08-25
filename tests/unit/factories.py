@@ -84,13 +84,19 @@ def artifact_ref(
     )
 
 
-def context(*, tenant_id: str = "tenant-a") -> RunContext:
+def context(
+    *,
+    tenant_id: str = "tenant-a",
+    model_input: str = "text",
+) -> RunContext:
     return RunContext(
         tenant_id=tenant_id,
         subject_id="user-1",
         conversation_id="conversation-1",
         turn_id="turn-1",
         turn_fingerprint=fingerprint_text("turn"),
+        model_input_mode="contextual",
+        model_input_fingerprint=fingerprint_text(model_input),
         run_id="run-1",
         conversation_revision=4,
         subject_revision=7,

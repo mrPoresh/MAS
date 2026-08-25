@@ -53,6 +53,7 @@ from intent_platform.storage.tenant import (
 )
 
 _COMMANDS = "action_commands"
+_CONVERSATIONS = "conversations"
 _RECEIPTS = "execution_receipts"
 _RUNS = "runs"
 _LEGACY_RECONCILIATION_REASON = "legacy_command_requires_reconciliation"
@@ -370,10 +371,21 @@ class MongoActionOutboxRepository:
             raise OutboxLeaseConflict(self._tenant_id, command_id)
         entry, run = self._run_for_entry(self._decode(document), session=session)
         settled_fence = settle_run_from_receipt(run.fence, entry.command, receipt)
+        receipt_visible_from_sequence = None
+        if (
+            receipt.status == ReceiptStatus.COMPLETED
+            and entry.command.action == ActionName.STORE_REPLY
+        ):
+            receipt_visible_from_sequence = self._store_reply_visibility_fence(
+                run,
+                session=session,
+            )
         settled_run = run.model_copy(
             update={
+                "schema_version": "3.0",
                 "fence": settled_fence,
                 "receipt": receipt,
+                "receipt_visible_from_sequence": receipt_visible_from_sequence,
                 "reason_code": receipt.result_code,
             }
         )
@@ -431,6 +443,47 @@ class MongoActionOutboxRepository:
         if completed is None:
             raise OutboxLeaseConflict(self._tenant_id, command_id)
         return self._decode(completed)
+
+    def _store_reply_visibility_fence(
+        self,
+        run: RunRecord,
+        *,
+        session: object,
+    ) -> int:
+        """Serialize receipt visibility with ingress on the conversation row.
+
+        The returned sequence is the first future inbound watermark allowed to
+        observe this proof. Updating the same conversation document that ingress
+        updates gives Mongo transactions a causal order without relying on a
+        caller timestamp captured before commit visibility.
+        """
+
+        conversation = self._database[_CONVERSATIONS].find_one_and_update(
+            tenant_filter(
+                self._tenant_id,
+                {
+                    "conversation_id": run.conversation_id,
+                    "user_id": run.context.subject_id,
+                },
+            ),
+            {"$inc": {"delivery_proof_epoch": 1}},
+            return_document=True,
+            session=session,
+        )
+        if conversation is None:
+            raise MalformedOutboxStorage(
+                "completed StoreReply has no conversation visibility fence"
+            )
+        last_sequence = conversation.get("last_message_sequence")
+        if (
+            not isinstance(last_sequence, int)
+            or isinstance(last_sequence, bool)
+            or last_sequence < 1
+        ):
+            raise MalformedOutboxStorage(
+                "conversation visibility fence has an invalid message sequence"
+            )
+        return last_sequence + 1
 
     def release_for_retry(
         self,
@@ -760,12 +813,13 @@ class MongoActionOutboxRepository:
     ) -> RunRecord:
         payload = run_document_payload(
             updated,
-            # Only a record decoded from the exact legacy BSON projection can
-            # reach this private update path with a non-millisecond JSON mirror.
-            # Keep it operational without allowing new launch writes to bypass
-            # the codec's millisecond fence.
+            # This private transition path must drain already-authoritative v2
+            # queue records after an upgrade. It also preserves the exact legacy
+            # BSON projection when its JSON mirror predates the millisecond
+            # fence. New launch writes still cannot bypass the public v3 codec.
             _allow_legacy_mixed_precision=(
-                not delivery_mirror_is_bson_stable(expected)
+                expected.schema_version == "2.0"
+                or not delivery_mirror_is_bson_stable(expected)
             ),
         )
         document = self._database[_RUNS].find_one_and_update(

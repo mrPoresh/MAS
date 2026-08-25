@@ -62,6 +62,7 @@ from tests.unit.test_action_pipeline import (
     _context,
     _operator_case,
     _pipeline,
+    _understanding,
 )
 from tests.unit.test_run_launch_worker import _Budgets
 from tests.unit.test_turn_run_launcher import (
@@ -282,6 +283,7 @@ def _seed(
             "preferred_language": "ru",
             "revision": sealed.conversation_revision,
             "last_message_sequence": sealed.high_watermark,
+            "delivery_proof_epoch": 0,
             "clarification_episode": ClarificationEpisodeState().model_dump(mode="python"),
             "requires_operator": False,
             "operator_required_at": None,
@@ -341,6 +343,7 @@ def _prepared_action() -> tuple[
         context,
         verification,
         evidence,
+        understanding=_understanding(IntentId.HUMAN_OPERATOR, context=context),
         active_run=_active_run(),
         now=NOW,
     )

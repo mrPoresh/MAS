@@ -12,7 +12,16 @@ from fastapi.testclient import TestClient
 from intent_platform.api.runtime import create_runtime_app
 from intent_platform.api.settings import AppSettings, RuntimeEnvironment
 from intent_platform.application.default_action_policies import default_action_scenario
-from intent_platform.application.default_read_only_scenario import default_scenario
+from intent_platform.application.default_read_only_scenario import (
+    DEFAULT_MODEL_NAME,
+    DEFAULT_PROMPT_REF,
+    DEFAULT_UNDERSTANDING_INSTRUCTIONS,
+    default_scenario,
+    model_profile_ref,
+)
+from intent_platform.application.openai_responses_gateway import (
+    OpenAIResponsesConfiguration,
+)
 from intent_platform.application.scenario_lifecycle import (
     ScenarioLifecycleApplicationService,
     ScenarioLifecycleConflict,
@@ -867,7 +876,7 @@ class MongoScenarioLifecycleTests(unittest.TestCase):
 
 
 class RuntimeScenarioCompositionTests(unittest.TestCase):
-    def test_runtime_app_shares_tenant_read_lane_and_fails_closed(self) -> None:
+    def test_simulator_shares_live_action_lane_and_fails_closed(self) -> None:
         runtime_client = _RuntimeClient()
         settings = AppSettings.model_validate(
             {
@@ -912,26 +921,6 @@ class RuntimeScenarioCompositionTests(unittest.TestCase):
                 now=NOW,
             )
 
-            simulator = application.state.simulator_service
-            launcher = simulator._launcher  # noqa: SLF001 - composition contract test
-            lock_factory = launcher._dependency_lock_factory  # noqa: SLF001
-            lock = lock_factory(tenant_id="tenant-a")
-            self.assertEqual(definition.scenario_ref, lock.scenario)
-            with self.assertRaises(SimulatorUnavailableError):
-                lock_factory(tenant_id="tenant-b")
-
-            runtime = launcher._runtimes.create(  # noqa: SLF001
-                tenant_id="tenant-a",
-                language="pl-PL",
-            )
-            resolver_repository = runtime._resolver._repository  # noqa: SLF001
-            self.assertIsNotNone(
-                resolver_repository.get_pinned(
-                    tenant_id="tenant-a",
-                    scenario_ref=definition.scenario_ref,
-                )
-            )
-
             action_store = MongoScenarioVersionRepository(
                 runtime_client.database,
                 runtime_client,
@@ -964,6 +953,26 @@ class RuntimeScenarioCompositionTests(unittest.TestCase):
                 idempotency_key="composition-action-activate",
                 now=NOW,
             )
+
+            simulator = application.state.simulator_service
+            launcher = simulator._launcher  # noqa: SLF001 - composition contract test
+            lock_factory = launcher._dependency_lock_factory  # noqa: SLF001
+            lock = lock_factory(tenant_id="tenant-a")
+            self.assertEqual(action_definition.scenario_ref, lock.scenario)
+            with self.assertRaises(SimulatorUnavailableError):
+                lock_factory(tenant_id="tenant-b")
+
+            runtime = launcher._runtimes.create(  # noqa: SLF001
+                tenant_id="tenant-a",
+                language="pl-PL",
+            )
+            resolver_repository = runtime._resolver._repository  # noqa: SLF001
+            self.assertIsNotNone(
+                resolver_repository.get_pinned(
+                    tenant_id="tenant-a",
+                    scenario_ref=action_definition.scenario_ref,
+                )
+            )
             read_page = lifecycle.list_versions(
                 principal=tester,
                 after_scenario_ref=None,
@@ -973,12 +982,12 @@ class RuntimeScenarioCompositionTests(unittest.TestCase):
                 (definition.scenario_ref,),
                 tuple(item.scenario_ref for item in read_page.items),
             )
-            self.assertIsNone(resolver_repository.get_version(action_definition.scenario_ref))
+            self.assertIsNone(resolver_repository.get_version(definition.scenario_ref))
 
             assignment = next(
                 item
                 for item in runtime_client.database["scenario_assignments"].documents
-                if item["assignment_key"] == READ_RUNTIME_ASSIGNMENT
+                if item["assignment_key"] == ACTION_RUNTIME_ASSIGNMENT
             )
             assignment["scenario_state_revision"] += 1
             with self.assertRaises(SimulatorUnavailableError):
@@ -988,6 +997,62 @@ class RuntimeScenarioCompositionTests(unittest.TestCase):
 
 
 class ScenarioSeedTests(unittest.TestCase):
+    def test_upgrade_seed_activates_gateway_compatible_defaults_in_both_lanes(
+        self,
+    ) -> None:
+        database = _Database()
+        client = _Client(database)
+        seed_default_scenarios(
+            database,
+            client,
+            tenant_ids=("tenant-a",),
+            model_name="pre-context-model",
+            clock=lambda: NOW,
+        )
+        old_refs = {
+            assignment_key: MongoScenarioVersionRepository(
+                database,
+                client,
+                tenant_id="tenant-a",
+                assignment_key=assignment_key,
+            ).get_active_definition().scenario_ref
+            for assignment_key in (READ_RUNTIME_ASSIGNMENT, ACTION_RUNTIME_ASSIGNMENT)
+        }
+
+        seed_default_scenarios(
+            database,
+            client,
+            tenant_ids=("tenant-a",),
+            model_name=DEFAULT_MODEL_NAME,
+            clock=lambda: NOW + timedelta(seconds=1),
+        )
+
+        expected_model_ref = model_profile_ref(DEFAULT_MODEL_NAME)
+        gateway_configuration = OpenAIResponsesConfiguration(
+            model_profile_ref=expected_model_ref,
+            prompt_ref=DEFAULT_PROMPT_REF,
+            model=DEFAULT_MODEL_NAME,
+            instructions=DEFAULT_UNDERSTANDING_INSTRUCTIONS,
+        )
+        for assignment_key in (READ_RUNTIME_ASSIGNMENT, ACTION_RUNTIME_ASSIGNMENT):
+            active = MongoScenarioVersionRepository(
+                database,
+                client,
+                tenant_id="tenant-a",
+                assignment_key=assignment_key,
+            ).get_active_definition()
+            self.assertIsNotNone(active)
+            assert active is not None
+            self.assertNotEqual(old_refs[assignment_key], active.scenario_ref)
+            self.assertEqual(
+                gateway_configuration.prompt_ref,
+                active.dependency_lock.prompt_bundle,
+            )
+            self.assertEqual(
+                gateway_configuration.model_profile_ref,
+                active.dependency_lock.model_profile,
+            )
+
     def test_code_owned_read_and_action_lanes_are_durable_and_idempotent(self) -> None:
         database = _Database()
         client = _Client(database)
@@ -1139,7 +1204,10 @@ class ScenarioSeedTests(unittest.TestCase):
             equal_clock = records_by_deployment[1][assignment_key]
             older_clock = records_by_deployment[2][assignment_key]
             self.assertGreater(older_clock.created_at, equal_clock.created_at)
-            self.assertLess(
+            # Scenario fingerprints are content hashes and intentionally have no
+            # lexical deployment ordering.  Monotonicity comes from created_at;
+            # the refs only need to distinguish the immutable deployments.
+            self.assertNotEqual(
                 scenario_ref_key(older_clock.scenario_ref),
                 scenario_ref_key(equal_clock.scenario_ref),
             )

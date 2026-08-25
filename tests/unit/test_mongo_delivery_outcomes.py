@@ -410,6 +410,20 @@ class MongoDeliveryOutcomeTests(unittest.TestCase):
             verified_delivery=prepared,
             created_at=prepared.command.meta.created_at,
         )
+        database["conversations"].documents.append(
+            {
+                "tenant_id": context.tenant_id,
+                "conversation_id": context.conversation_id,
+                "user_id": context.subject_id,
+                "preferred_language": "ru",
+                "revision": context.conversation_revision,
+                "last_message_sequence": context.conversation_revision,
+                "delivery_proof_epoch": 0,
+                "requires_operator": False,
+                "created_at": context.deadline_at - timedelta(minutes=1),
+                "updated_at": context.deadline_at - timedelta(seconds=1),
+            }
+        )
         database["runs"].documents.append(run_document_payload(record))
         database["action_commands"].documents.append(
             outbox_document_payload(

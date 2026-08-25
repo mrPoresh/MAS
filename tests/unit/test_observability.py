@@ -119,6 +119,49 @@ class ObservabilityTests(unittest.TestCase):
                 strict=True,
             )
 
+    def test_model_input_telemetry_is_bounded_metadata_without_message_text(self) -> None:
+        event = FlowEvent.model_validate(
+            _event_payload(
+                event="model.input.selected",
+                stage="launch",
+                status="selected",
+                model_input_mode="contextual",
+                history_message_count=4,
+                current_turn_message_count=1,
+                history_character_count=120,
+                current_turn_character_count=18,
+                current_turn_sequence_from=7,
+                current_turn_sequence_to=8,
+            ),
+            strict=True,
+        )
+
+        self.assertEqual("contextual", event.model_input_mode)
+        self.assertEqual(7, event.current_turn_sequence_from)
+        self.assertEqual(8, event.current_turn_sequence_to)
+        self.assertNotIn("message_text", event.model_dump(mode="json"))
+
+        self.assertNotIn("model_input_fingerprint", event.model_dump(mode="json"))
+
+        with self.assertRaises(ValidationError):
+            FlowEvent.model_validate(
+                _event_payload(model_input_fingerprint="a" * 64),
+                strict=True,
+            )
+
+        for sequence_from, sequence_to in ((None, 1), (2, None), (3, 2)):
+            with self.subTest(
+                sequence_from=sequence_from,
+                sequence_to=sequence_to,
+            ), self.assertRaises(ValidationError):
+                FlowEvent.model_validate(
+                    _event_payload(
+                        current_turn_sequence_from=sequence_from,
+                        current_turn_sequence_to=sequence_to,
+                    ),
+                    strict=True,
+                )
+
     def test_recorder_uses_constant_memory_monotonic_service_sequence(self) -> None:
         trace = new_trace(trace_id="a" * 32)
         recorder = FlowRecorder(service="worker", environment="test")

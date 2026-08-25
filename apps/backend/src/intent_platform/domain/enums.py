@@ -4,6 +4,7 @@ from enum import StrEnum
 class IntentId(StrEnum):
     BONUS_ELIGIBILITY = "bonus_eligibility"
     BONUS_REQUEST = "bonus_request"
+    BONUS_REQUEST_STATUS = "bonus_request_status"
     PROMOTIONS = "promotions"
     PAYOUT_STATUS = "payout_status"
     DOCUMENT_STATUS = "document_status"

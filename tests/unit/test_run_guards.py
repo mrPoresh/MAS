@@ -24,8 +24,9 @@ def understanding(*, model_calls_used: int = 1) -> UnderstandingResult:
         risk_hints=(RiskLevel.MEDIUM,),
     )
     return UnderstandingResult(
-        meta=meta("understanding"),
+        meta=meta("understanding").model_copy(update={"schema_version": "2.0"}),
         turn_fingerprint=fingerprint_text("turn"),
+        model_input_fingerprint=fingerprint_text("text"),
         language="ru",
         semantic_status=SemanticStatus.COMPLETE,
         intents=(intent,),

@@ -220,10 +220,47 @@ interface EditableTurnMessage {
             </div>
           </section>
 
+          @if (run.action_preview; as preview) {
+            <section class="card action-preview" aria-labelledby="action-preview-heading">
+              <div class="card-header">
+                <h2 id="action-preview-heading">Business action preview</h2>
+                <span [class]="actionPreviewClass(preview.disposition)">
+                  {{ preview.disposition }}
+                </span>
+              </div>
+              <p class="preview-summary">
+                Dry-run proposal and policy decision for the pinned ACTION lane.
+              </p>
+              <dl class="preview-grid">
+                <dt>Action</dt>
+                <dd>{{ preview.action ?? 'none' }}</dd>
+                <dt>Authorization</dt>
+                <dd>{{ preview.authorization_decision ?? 'not requested' }}</dd>
+                <dt>Reason</dt>
+                <dd class="mono">{{ preview.reason_code }}</dd>
+                <dt>Proposal preview</dt>
+                <dd class="mono">{{ preview.proposal_id ?? 'none' }}</dd>
+                <dt>Authorization preview</dt>
+                <dd class="mono">{{ preview.authorization_id ?? 'none' }}</dd>
+              </dl>
+              <p class="dry-run-fence">
+                No commit, command, receipt, or business mutation occurred. This preview does not
+                indicate whether the Live Chat contextual-action rollout gate is enabled.
+              </p>
+            </section>
+          }
+
           <section class="card">
             <div class="card-header">
               <h2>Safe decision trace</h2>
               <span class="pill">{{ run.understanding.language ?? 'unknown language' }}</span>
+            </div>
+            <div class="scenario-ref" aria-label="Pinned action scenario">
+              <strong>ACTION scenario</strong>
+              <span class="mono">
+                {{ run.scenario_ref.definition_id }}&#64;{{ run.scenario_ref.version }}
+              </span>
+              <small class="mono">{{ run.scenario_ref.fingerprint }}</small>
             </div>
             <div class="usage" aria-label="Run usage">
               <div><strong>{{ run.understanding.usage.total_tokens }}</strong><small>tokens</small></div>
@@ -302,6 +339,13 @@ interface EditableTurnMessage {
     .run-chip { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border: 1px solid var(--line); border-radius: 999px; padding: 8px 11px; background: white; color: var(--muted); font-size: 10px; }
     .response-text { margin: 0; padding: 17px; border-radius: 10px; background: #f5f8f5; white-space: pre-wrap; line-height: 1.65; font-size: 14px; }
     .flags { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 13px; }
+    .preview-summary { margin: 0 0 13px; color: var(--muted); font-size: 11px; line-height: 1.55; }
+    .preview-grid { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 8px 12px; margin: 0; font-size: 10px; }
+    .preview-grid dt { color: var(--muted); }
+    .preview-grid dd { margin: 0; overflow-wrap: anywhere; }
+    .dry-run-fence { margin: 15px 0 0; padding: 12px; border: 1px solid #c9ded2; border-radius: 9px; background: #eff8f2; color: #24573b; font-size: 10px; line-height: 1.6; }
+    .scenario-ref { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 10px; margin-bottom: 14px; padding: 11px; border: 1px solid var(--line); border-radius: 9px; background: #fafbf9; font-size: 10px; }
+    .scenario-ref small { grid-column: 1 / -1; color: var(--muted); overflow-wrap: anywhere; }
     .usage { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 16px; }
     .usage div { padding: 12px; border: 1px solid var(--line); border-radius: 9px; background: #fafbf9; text-align: center; }
     .usage strong, .usage small { display: block; }
@@ -439,6 +483,12 @@ export class SimulatorPage {
   decisionClass(decision: string | null): string {
     const positive = decision === 'approved';
     const warning = decision === 'needs_context' || decision === 'needs_clarification';
+    return `pill ${positive ? 'good' : warning ? 'warn' : 'bad'}`;
+  }
+
+  actionPreviewClass(disposition: string): string {
+    const positive = disposition === 'authorized';
+    const warning = disposition === 'approval_required' || disposition === 'no_action';
     return `pill ${positive ? 'good' : warning ? 'warn' : 'bad'}`;
   }
 

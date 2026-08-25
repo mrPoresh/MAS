@@ -97,6 +97,8 @@ def context() -> RunContext:
         conversation_id="conversation-1",
         turn_id="turn-1",
         turn_fingerprint=fingerprint_text("turn"),
+        model_input_mode="contextual",
+        model_input_fingerprint=fingerprint_text("text"),
         run_id="run-1",
         conversation_revision=1,
         subject_revision=1,
@@ -113,8 +115,9 @@ def understanding() -> UnderstandingResult:
         confidence=0.95,
     )
     return UnderstandingResult(
-        meta=meta("understanding"),
+        meta=meta("understanding").model_copy(update={"schema_version": "2.0"}),
         turn_fingerprint=fingerprint_text("turn"),
+        model_input_fingerprint=fingerprint_text("text"),
         language="ru",
         semantic_status=SemanticStatus.COMPLETE,
         intents=(intent,),

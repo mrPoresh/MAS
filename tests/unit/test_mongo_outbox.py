@@ -318,6 +318,44 @@ class MongoOutboxTransactionBoundaryTests(unittest.TestCase):
 
 
 class MongoOutboxLegacyQuarantineTests(unittest.TestCase):
+    def test_v2_command_ready_run_can_advance_to_executing(self) -> None:
+        database = _FakeDatabase()
+        repository = _enqueued(database)
+        database["runs"].documents[0]["schema_version"] = "2.0"
+
+        claimed = repository.claim_due_command(
+            worker_id="worker-1",
+            now=NOW,
+            lease_until=NOW + LEASE,
+        )
+
+        self.assertIsNotNone(claimed)
+        persisted = run_record_from_document(database["runs"].documents[0])
+        self.assertEqual("2.0", persisted.schema_version)
+        self.assertEqual(RunStatus.EXECUTING, persisted.fence.status)
+
+    def test_v2_executing_run_can_be_dead_lettered(self) -> None:
+        database = _FakeDatabase()
+        repository = _enqueued(database)
+        database["runs"].documents[0]["schema_version"] = "2.0"
+        repository.claim_due_command(
+            worker_id="worker-1",
+            now=NOW,
+            lease_until=NOW + LEASE,
+        )
+
+        dead = repository.dead_letter(
+            command_id=COMMAND.command_id,
+            worker_id="worker-1",
+            now=NOW,
+            reason_code="retry_budget_exhausted",
+        )
+
+        self.assertEqual(OutboxEntryStatus.DEAD_LETTER, dead.status)
+        persisted = run_record_from_document(database["runs"].documents[0])
+        self.assertEqual("2.0", persisted.schema_version)
+        self.assertEqual(RunStatus.DEAD_LETTERED, persisted.fence.status)
+
     def test_exact_legacy_bson_command_uses_the_strict_run_command(self) -> None:
         database = _FakeDatabase()
         repository, record = _legacy_direct_enqueued(database)
@@ -340,6 +378,8 @@ class MongoOutboxLegacyQuarantineTests(unittest.TestCase):
     def test_legacy_direct_delivery_completes_with_exact_reply_provenance(self) -> None:
         database = _FakeDatabase()
         repository, record = _legacy_direct_enqueued(database)
+        database["runs"].documents[0]["schema_version"] = "2.0"
+        record = record.model_copy(update={"schema_version": "2.0"})
         assert record.command is not None
         arguments = record.command.arguments
         assert isinstance(arguments, StoreReplyArgs)
@@ -354,6 +394,7 @@ class MongoOutboxLegacyQuarantineTests(unittest.TestCase):
                 "preferred_language": arguments.language,
                 "revision": record.command.revision_fence.expected_conversation_revision,
                 "last_message_sequence": 1,
+                "delivery_proof_epoch": 0,
                 "requires_operator": False,
                 "created_at": record.created_at - timedelta(minutes=1),
                 "updated_at": record.created_at,
@@ -391,9 +432,15 @@ class MongoOutboxLegacyQuarantineTests(unittest.TestCase):
 
         self.assertEqual(OutboxEntryStatus.COMPLETED, completed.status)
         persisted_run = run_record_from_document(database["runs"].documents[0])
+        self.assertEqual("3.0", persisted_run.schema_version)
         self.assertEqual(RunStatus.COMPLETED, persisted_run.fence.status)
         self.assertEqual(record.command, persisted_run.command)
         self.assertEqual(receipt, persisted_run.receipt)
+        self.assertEqual(3, persisted_run.receipt_visible_from_sequence)
+        self.assertEqual(
+            1,
+            database["conversations"].documents[0]["delivery_proof_epoch"],
+        )
         persisted_receipt = receipt_record_from_document(
             database["execution_receipts"].documents[0]
         )

@@ -53,6 +53,7 @@ _PROFILE_INTENTS = frozenset(
     {
         IntentId.BONUS_ELIGIBILITY,
         IntentId.BONUS_REQUEST,
+        IntentId.BONUS_REQUEST_STATUS,
         IntentId.PROMOTIONS,
         IntentId.PAYOUT_STATUS,
         IntentId.DOCUMENT_STATUS,

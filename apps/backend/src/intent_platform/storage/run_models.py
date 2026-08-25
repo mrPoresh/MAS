@@ -78,7 +78,7 @@ class RunRecord(ContractModel):
     today would decide.
     """
 
-    schema_version: SchemaVersion = "2.0"
+    schema_version: SchemaVersion = "3.0"
     tenant_id: OpaqueId
     run_id: OpaqueId
     conversation_id: OpaqueId
@@ -91,13 +91,14 @@ class RunRecord(ContractModel):
     prepared_delivery: PreparedDeliveryRun | None = None
     verified_delivery: PreparedVerifiedResponseDelivery | None = None
     receipt: ExecutionReceipt | None = None
+    receipt_visible_from_sequence: Annotated[int, Field(ge=1)] | None = None
     audit: RunAudit | None = None
     created_at: UtcDateTime
     trace_context: TraceContext | None = Field(default=None, exclude=True)
 
     @model_validator(mode="after")
     def validate_record(self) -> RunRecord:
-        if self.schema_version not in {"1.0", "2.0"}:
+        if self.schema_version not in {"1.0", "2.0", "3.0"}:
             raise ValueError("run record schema version is unsupported")
         if (
             self.context.tenant_id != self.tenant_id
@@ -113,6 +114,12 @@ class RunRecord(ContractModel):
             or self.fence.turn_id != self.turn_id
         ):
             raise ValueError("run record scope must match its run fence")
+        if self.audit is not None and (
+            self.audit.model_input_mode != self.context.model_input_mode
+            or self.audit.model_input_fingerprint
+            != self.context.model_input_fingerprint
+        ):
+            raise ValueError("run audit contradicts the bound model input")
         self._validate_launch_bundle()
         self._validate_receipt_outcome()
         return self
@@ -131,7 +138,7 @@ class RunRecord(ContractModel):
             if self.schema_version == "1.0":
                 # Version 1 persisted ActionCommitBoundary without the command
                 # and reply plan.  It is intentionally decodable for inspection
-                # and queue quarantine, but all newly written records are v2.
+                # and queue quarantine, but all newly written records are v3.
                 return
             if commit is not None:
                 raise ValueError("an action commit requires its business launch bundle")
@@ -202,6 +209,8 @@ class RunRecord(ContractModel):
         command = self.command
         receipt = self.receipt
         if receipt is None:
+            if self.receipt_visible_from_sequence is not None:
+                raise ValueError("a receipt visibility fence requires its receipt")
             if command is not None and self.fence.status not in {
                 RunStatus.COMMAND_READY,
                 RunStatus.EXECUTING,
@@ -211,6 +220,22 @@ class RunRecord(ContractModel):
             return
         if command is None:
             raise ValueError("a receipt cannot exist without its action command")
+        if self.receipt_visible_from_sequence is not None and not (
+            command.action == ActionName.STORE_REPLY
+            and receipt.status == ReceiptStatus.COMPLETED
+        ):
+            raise ValueError(
+                "a receipt visibility fence belongs only to completed StoreReply"
+            )
+        if (
+            self.schema_version == "3.0"
+            and command.action == ActionName.STORE_REPLY
+            and receipt.status == ReceiptStatus.COMPLETED
+            and self.receipt_visible_from_sequence is None
+        ):
+            raise ValueError(
+                "a v3 completed StoreReply requires its visibility fence"
+            )
         if (
             receipt.meta.tenant_id != self.tenant_id
             or receipt.meta.run_id != self.run_id

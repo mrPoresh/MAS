@@ -220,7 +220,10 @@ persisted environment, stop the workers and drain or explicitly reconcile every 
 action command, or perform an offline backfill from authoritative audit data. Current user roles,
 handoff flags, or outbound messages are not enough to invent exact `action_mutations` provenance,
 so the runtime deliberately fails closed instead of declaring an old crash-window mutation
-completed. New run envelopes use schema `2.0`; schema `1.0` remains readable for inspection only.
+completed. New run envelopes use schema `3.0`; schemas `1.0` and `2.0` remain readable for
+inspection and explicit legacy handling only. Schema `3.0` also carries the transactional sequence
+visibility fence that prevents a late completed `StoreReply` receipt from changing an already
+sealed conversation snapshot.
 If dispatch encounters a legacy, orphaned, or malformed command, it atomically quarantines that
 command in dead letter with an explicit reconciliation reason instead of executing it or repeatedly
 poisoning the queue.
@@ -262,7 +265,9 @@ which remains a deterministic verifier/policy decision. **Live chat** sends real
 and receipts without raw provider payloads. Live chat labels a reply `delivered` only when the
 completed `StoreReply` receipt matches the exact stored outbound message; pending, failed, and
 missing proof remain visibly non-delivered. **Simulator** accepts optional history plus 1–10
-current-turn fragments and renders only the allowlisted understanding/read/verification trace.
+current-turn fragments and renders the allowlisted understanding/read/verification trace plus a
+mutation-free proposal/authorization preview from the same pinned ACTION lane used by Live Chat.
+It never crosses the commit boundary.
 **Scenario Editor** builds a structured draft from tenant-filtered, server-owned
 `intent + tool + purpose` capabilities and compiles it to an immutable `inactive` + `draft`
 scenario. A TESTER or OWNER credential can save that compiled draft through a durable
@@ -277,6 +282,13 @@ experiment; reuse is rejected with `409` until durable result replay is implemen
 The development UI reads `apps/admin-ui/public/runtime-config.json`. Its `/api` base is proxied to
 `http://127.0.0.1:8000`; no backend CORS relaxation is required. The bearer is stored only in the
 current tab's `sessionStorage`.
+
+Live Chat and Simulator now share the same bounded, history-aware model-input contract. Live Chat
+sources tenant/user/conversation-fenced history from stored messages and accepts assistant text
+only when receipt-backed delivery is proven; Simulator accepts the equivalent history explicitly
+and stays read-only. Context may resolve follow-ups but is never Evidence or authorization. See
+[`docs/runbooks/contextual-conversations.md`](docs/runbooks/contextual-conversations.md) for the
+JSON envelope, rollout modes and canary gates, safety rules, and the bonus request -> status test.
 
 All admin writes below require `Idempotency-Key`; catalog state changes also carry the current
 `expected_revision` in the JSON body. Reads are available to a server-authenticated TESTER or

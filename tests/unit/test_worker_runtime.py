@@ -167,6 +167,8 @@ class WorkerSettingsTests(unittest.TestCase):
     def test_csv_environment_is_a_strict_explicit_allowlist(self) -> None:
         environment = {
             "MAS_WORKER_TENANTS": "tenant-a, tenant-b",
+            "MAS_WORKER_CONTEXT_MODE": "shadow",
+            "MAS_WORKER_CONTEXT_TENANTS": "tenant-b",
             "MAS_WORKER_ID": "worker-env-1",
             "MAS_WORKER_POLL_SECONDS": "0.5",
             "MAS_WORKER_LEASE_SECONDS": "30",
@@ -178,6 +180,8 @@ class WorkerSettingsTests(unittest.TestCase):
             settings = WorkerSettings(_env_file=None)
 
         self.assertEqual(("tenant-a", "tenant-b"), settings.worker_tenants)
+        self.assertEqual("shadow", settings.worker_context_mode)
+        self.assertEqual(("tenant-b",), settings.worker_context_tenants)
         self.assertEqual("worker-env-1", settings.worker_id)
         self.assertEqual(0.5, settings.worker_poll_seconds)
         self.assertNotIn(SECRET_URI, repr(settings))
@@ -243,6 +247,99 @@ class WorkerSettingsTests(unittest.TestCase):
             MIN_ACTION_RUN_LEASE.total_seconds(),
             settings.worker_lease_seconds,
         )
+
+    def test_contextual_is_the_default_canonical_target_with_actions_gated(self) -> None:
+        settings = _settings()
+
+        self.assertEqual("contextual", settings.worker_context_mode)
+        self.assertEqual(settings.worker_tenants, settings.effective_context_tenants)
+        self.assertEqual("contextual", settings.canonical_context_target("tenant-a"))
+        self.assertEqual("contextual", settings.canonical_context_target("tenant-b"))
+        self.assertFalse(settings.shadows_context_for("tenant-a"))
+        self.assertFalse(settings.contextual_actions_enabled_for("tenant-a"))
+
+    def test_legacy_is_an_explicit_global_rollback(self) -> None:
+        settings = _settings(worker_context_mode="legacy")
+
+        self.assertEqual((), settings.effective_context_tenants)
+        self.assertEqual("legacy", settings.canonical_context_target("tenant-a"))
+        self.assertEqual("legacy", settings.canonical_context_target("tenant-b"))
+
+        with self.assertRaisesRegex(ValidationError, "must be empty in legacy"):
+            _settings(
+                worker_context_mode="legacy",
+                worker_context_tenants=("tenant-a",),
+            )
+
+    def test_shadow_is_never_canonical_and_respects_the_explicit_canary(self) -> None:
+        settings = _settings(
+            worker_context_mode="shadow",
+            worker_context_tenants=("tenant-a",),
+        )
+
+        self.assertTrue(settings.shadows_context_for("tenant-a"))
+        self.assertFalse(settings.shadows_context_for("tenant-b"))
+        self.assertEqual("legacy", settings.canonical_context_target("tenant-a"))
+        self.assertEqual("legacy", settings.canonical_context_target("tenant-b"))
+
+    def test_contextual_subset_has_one_explicit_canonical_target_per_tenant(self) -> None:
+        settings = _settings(
+            worker_context_mode="contextual",
+            worker_context_tenants=("tenant-a",),
+            worker_action_path_enabled=True,
+            openai_api_key=SecretStr("sk-test-key"),
+            worker_lease_seconds=MIN_ACTION_RUN_LEASE.total_seconds(),
+        )
+
+        self.assertEqual("contextual", settings.canonical_context_target("tenant-a"))
+        self.assertEqual("legacy", settings.canonical_context_target("tenant-b"))
+        # Contextual understanding is a valid first canary while business
+        # actions remain behind their own disabled gate.
+        self.assertFalse(settings.contextual_actions_enabled_for("tenant-a"))
+
+    def test_context_tenant_allowlist_is_strict_and_worker_scoped(self) -> None:
+        invalid_values: tuple[object, ...] = (
+            ("tenant-a", "tenant-a"),
+            ("tenant-c",),
+            ("*",),
+            "tenant-a,,tenant-b",
+        )
+        for tenants in invalid_values:
+            with self.subTest(tenants=tenants), self.assertRaises(ValidationError):
+                _settings(worker_context_tenants=tenants)
+
+        with self.assertRaisesRegex(ValueError, "outside the worker tenant"):
+            _settings().canonical_context_target("tenant-c")
+
+    def test_context_actions_require_both_contextual_and_action_path_gates(self) -> None:
+        for updates in (
+            {
+                "worker_context_mode": "legacy",
+                "worker_context_actions_enabled": True,
+            },
+            {
+                "worker_context_mode": "shadow",
+                "worker_context_actions_enabled": True,
+            },
+            {
+                "worker_context_mode": "contextual",
+                "worker_context_actions_enabled": True,
+            },
+        ):
+            with self.subTest(updates=updates), self.assertRaises(ValidationError):
+                _settings(**updates)
+
+        settings = _settings(
+            tenants=("tenant-a", "tenant-b"),
+            worker_context_mode="contextual",
+            worker_context_tenants=("tenant-a",),
+            worker_context_actions_enabled=True,
+            worker_action_path_enabled=True,
+            openai_api_key=SecretStr("sk-test-key"),
+            worker_lease_seconds=MIN_ACTION_RUN_LEASE.total_seconds(),
+        )
+        self.assertTrue(settings.contextual_actions_enabled_for("tenant-a"))
+        self.assertFalse(settings.contextual_actions_enabled_for("tenant-b"))
 
 
 class WorkerRuntimeTests(unittest.TestCase):

@@ -45,6 +45,8 @@ class SettingsIsolationTests(unittest.TestCase):
 
         self.assertEqual(("tenant-a",), settings.worker_tenants)
         self.assertFalse(settings.worker_action_path_enabled)
+        self.assertEqual("contextual", settings.worker_context_mode)
+        self.assertFalse(settings.worker_context_actions_enabled)
 
 
 if __name__ == "__main__":

@@ -180,6 +180,9 @@ _TEXT = {
         ),
         "bonus_blocked": "The loyalty bonus is not available for your account.",
         "bonus_pending": "Your previous loyalty bonus request is already being reviewed.",
+        "bonus_status_not_submitted": (
+            "No loyalty bonus request is currently recorded for your account."
+        ),
         "bonus_eligible": (
             "You are eligible for the loyalty bonus. A request can be prepared, "
             "but no request has been submitted yet."
@@ -219,6 +222,10 @@ _TEXT = {
         ),
         "bonus_blocked": "Bonus lojalnościowy nie jest dostępny dla Twojego konta.",
         "bonus_pending": "Twój wcześniejszy wniosek o bonus lojalnościowy jest już rozpatrywany.",
+        "bonus_status_not_submitted": (
+            "Na Twoim koncie nie ma obecnie zarejestrowanego wniosku "
+            "o bonus lojalnościowy."
+        ),
         "bonus_eligible": (
             "Możesz otrzymać bonus lojalnościowy. Wniosek może zostać przygotowany, "
             "ale nie został jeszcze wysłany."
@@ -263,6 +270,9 @@ _TEXT = {
         ),
         "bonus_blocked": "Der Treuebonus ist für dein Konto nicht verfügbar.",
         "bonus_pending": "Deine frühere Anfrage zum Treuebonus wird bereits geprüft.",
+        "bonus_status_not_submitted": (
+            "Für dein Konto ist derzeit keine Anfrage zum Treuebonus erfasst."
+        ),
         "bonus_eligible": (
             "Du bist für den Treuebonus berechtigt. Eine Anfrage kann vorbereitet werden, "
             "wurde aber noch nicht eingereicht."
@@ -307,6 +317,10 @@ _TEXT = {
         ),
         "bonus_blocked": "Бонус за лояльность недоступен для вашего аккаунта.",
         "bonus_pending": "Ваша предыдущая заявка на бонус за лояльность уже рассматривается.",
+        "bonus_status_not_submitted": (
+            "Для вашего аккаунта сейчас не зарегистрирована заявка "
+            "на бонус за лояльность."
+        ),
         "bonus_eligible": (
             "Вы можете получить бонус за лояльность. Заявку можно подготовить, "
             "но она ещё не была отправлена."
@@ -1048,6 +1062,7 @@ class DeterministicReadOnlyVerifier:
         if hypothesis.intent_id in {
             IntentId.BONUS_ELIGIBILITY,
             IntentId.BONUS_REQUEST,
+            IntentId.BONUS_REQUEST_STATUS,
         }:
             return self._verify_bonus(hypothesis.intent_id, language, outcomes)
         if hypothesis.intent_id == IntentId.PROMOTIONS:
@@ -1144,6 +1159,13 @@ class DeterministicReadOnlyVerifier:
                 ("bonus.request_in_review",),
                 (item,),
                 _message(language, "bonus_pending"),
+            )
+        if intent_id == IntentId.BONUS_REQUEST_STATUS:
+            return _VerifiedIntent(
+                VerificationDecision.APPROVED,
+                ("bonus.request_not_submitted",),
+                (item,),
+                _message(language, "bonus_status_not_submitted"),
             )
         return _VerifiedIntent(
             VerificationDecision.APPROVED,

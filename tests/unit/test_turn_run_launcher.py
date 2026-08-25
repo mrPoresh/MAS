@@ -38,6 +38,7 @@ from intent_platform.application.turn_run_launcher import (
     RunLaunchError,
     RunSubject,
     TurnRunLauncher,
+    bind_prepared_model_input,
 )
 from intent_platform.application.understanding_runtime import UnderstandingRuntime
 from intent_platform.domain.assembly import (
@@ -352,6 +353,11 @@ class RunLaunchTests(unittest.TestCase):
         runtimes = _RuntimeFactory()
         launcher = _launcher(_ScriptedRevisions(2), runtimes=runtimes)
         prepared = launcher.prepare(_snapshot(), subject=_subject(), observed_at=NOW)
+        prepared = bind_prepared_model_input(
+            prepared,
+            model_input="нужен оператор",
+            mode="contextual",
+        )
 
         launch = launcher.launch(prepared, model_input="нужен оператор", language="ru")
 
@@ -369,6 +375,11 @@ class RunLaunchTests(unittest.TestCase):
         revisions = _ScriptedRevisions(3)
         launcher = _launcher(revisions, runtimes=runtimes)
         prepared = launcher.prepare(_snapshot(), subject=_subject(), observed_at=NOW)
+        prepared = bind_prepared_model_input(
+            prepared,
+            model_input="нужен оператор",
+            mode="contextual",
+        )
 
         launch = launcher.launch(prepared, model_input="нужен оператор", language="ru")
 
@@ -384,6 +395,11 @@ class RunLaunchTests(unittest.TestCase):
         revisions = _ScriptedRevisions(2, 3)
         launcher = _launcher(revisions, runtimes=runtimes)
         prepared = launcher.prepare(_snapshot(), subject=_subject(), observed_at=NOW)
+        prepared = bind_prepared_model_input(
+            prepared,
+            model_input="нужен оператор",
+            mode="contextual",
+        )
 
         launch = launcher.launch(prepared, model_input="нужен оператор", language="ru")
 
