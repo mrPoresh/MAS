@@ -43,6 +43,7 @@ from intent_platform.application.ingress import (
 )
 from intent_platform.application.run_inspection import (
     ConversationDetail,
+    ConversationListSpec,
     ConversationPage,
     RunInspection,
     RunInspectionService,
@@ -61,6 +62,12 @@ from intent_platform.application.simulator import (
     SimulatorSubjectNotFound,
     SimulatorUnavailableError,
 )
+from intent_platform.application.worker_operations import (
+    WorkerOperationsApplicationService,
+    WorkerOperationsSnapshot,
+    WorkerOperationsUnavailable,
+    WorkerOperationsWindow,
+)
 from intent_platform.domain.admin_config_mutations import AdminConfigPrincipal
 from intent_platform.domain.context import InboundEnvelope
 from intent_platform.domain.scenario_authoring import (
@@ -77,7 +84,12 @@ from intent_platform.storage.business_models import (
     BonusRecordPage,
     PromotionRecordPage,
 )
-from intent_platform.storage.identity import UserRecordPage
+from intent_platform.storage.identity import (
+    UserProfileReplacement,
+    UserRecord,
+    UserRecordPage,
+    UserSearchResult,
+)
 
 from .admin_routes import create_admin_router
 from .dependencies import (
@@ -97,6 +109,10 @@ from .routes import router
 from .scenario_editor_models import ScenarioEditorCompiler, ScenarioEditorUnavailable
 from .settings import AppSettings
 from .telemetry import FlowTelemetryMiddleware
+from .worker_operations_routes import (
+    create_worker_operations_router,
+    get_worker_operations_service,
+)
 
 
 class _IngressNotComposed:
@@ -124,10 +140,11 @@ class _AdminInspectionNotComposed:
         self,
         *,
         tenant_id: str,
-        after_conversation_id: str | None,
+        spec: ConversationListSpec,
+        cursor: str | None,
         limit: int,
     ) -> ConversationPage:
-        del tenant_id, after_conversation_id, limit
+        del tenant_id, spec, cursor, limit
         raise RunInspectionUnavailable("no admin inspection service was composed")
 
     def get_conversation(
@@ -254,6 +271,46 @@ class _AdminUsersNotComposed:
         del tenant_id, after_user_id, limit
         raise AdminUsersUnavailable("no admin users service was composed")
 
+    def get_user(self, *, tenant_id: str, user_id: str) -> UserRecord:
+        del tenant_id, user_id
+        raise AdminUsersUnavailable("no admin users service was composed")
+
+    def search_users(
+        self,
+        *,
+        tenant_id: str,
+        email_prefix: str,
+        limit: int,
+    ) -> UserSearchResult:
+        del tenant_id, email_prefix, limit
+        raise AdminUsersUnavailable("no admin users service was composed")
+
+    def replace_user_profile(
+        self,
+        *,
+        principal: AdminConfigPrincipal,
+        user_id: str,
+        profile: UserProfileReplacement,
+        expected_revision: int,
+        idempotency_key: str,
+        now: datetime,
+    ) -> UserMutationOutcome:
+        del principal, user_id, profile, expected_revision, idempotency_key, now
+        raise AdminUsersUnavailable("no admin users service was composed")
+
+    def set_user_active(
+        self,
+        *,
+        principal: AdminConfigPrincipal,
+        user_id: str,
+        active: bool,
+        expected_revision: int,
+        idempotency_key: str,
+        now: datetime,
+    ) -> UserMutationOutcome:
+        del principal, user_id, active, expected_revision, idempotency_key, now
+        raise AdminUsersUnavailable("no admin users service was composed")
+
 
 class _AdminScenarioEditorNotComposed:
     def catalog_for(self, tenant_id: str) -> ScenarioCompilerCatalog:
@@ -269,6 +326,18 @@ class _AdminScenarioEditorNotComposed:
     ) -> ScenarioCompilation:
         del tenant_id, draft, created_at
         raise ScenarioEditorUnavailable("no scenario editor compiler was composed")
+
+
+class _WorkerOperationsNotComposed:
+    def get_snapshot(
+        self,
+        *,
+        tenant_id: str,
+        window: WorkerOperationsWindow,
+        now: datetime,
+    ) -> WorkerOperationsSnapshot:
+        del tenant_id, window, now
+        raise WorkerOperationsUnavailable("no worker operations service was composed")
 
 
 def _scenario_lifecycle_not_composed(
@@ -376,6 +445,7 @@ def create_app(
     admin_audit_replay_service: AuditReplayService | None = None,
     admin_scenario_editor_service: ScenarioEditorCompiler | None = None,
     admin_scenario_lifecycle_service: ScenarioLifecycleService | None = None,
+    worker_operations_service: WorkerOperationsApplicationService | None = None,
     clock: Clock | None = None,
     lifespan: Lifespan[FastAPI] | None = None,
     flow_recorder: FlowRecorder | None = None,
@@ -408,6 +478,9 @@ def create_app(
     application.state.admin_scenario_lifecycle_service = (
         admin_scenario_lifecycle_service or _AdminScenarioLifecycleNotComposed()
     )
+    application.state.worker_operations_service = (
+        worker_operations_service or _WorkerOperationsNotComposed()
+    )
     application.state.clock = clock or _utc_now
     application.add_middleware(
         RequestBodyLimitMiddleware,
@@ -428,6 +501,13 @@ def create_app(
             audit_replay_service_dependency=get_admin_audit_replay_service,
             scenario_editor_service_dependency=get_admin_scenario_editor_service,
             scenario_lifecycle_service_dependency=get_admin_scenario_lifecycle_service,
+        )
+    )
+    application.include_router(
+        create_worker_operations_router(
+            auth_dependency=require_local_admin_context,
+            service_dependency=get_worker_operations_service,
+            clock_dependency=get_clock,
         )
     )
     _register_exception_handlers(application)

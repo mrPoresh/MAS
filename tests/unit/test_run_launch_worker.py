@@ -64,6 +64,9 @@ from intent_platform.application.turn_run_launcher import (
     TurnRunLauncher,
 )
 from intent_platform.application.understanding_runtime import UnderstandingRuntime
+from intent_platform.application.verified_reply_delivery import (
+    PreparedVerifiedResponseDelivery,
+)
 from intent_platform.domain.assembly import (
     ActiveRunFence,
     ClarificationEpisodeState,
@@ -148,6 +151,7 @@ class _Repository:
         self.runs: list[tuple[RunContext, ActiveRunFence, str]] = []
         self.commands: list[ActionCommand | None] = []
         self.reply_plans: list[ReplyPlan | None] = []
+        self.verified_deliveries: list[PreparedVerifiedResponseDelivery | None] = []
         self.record_times: list[datetime] = []
         self.audits: list[RunAudit | None] = []
         self.clarifications: list[ClarificationEpisodeTransition | None] = []
@@ -179,6 +183,7 @@ class _Repository:
         reason_code: str,
         command: ActionCommand | None,
         reply_plan: ReplyPlan | None,
+        verified_delivery: PreparedVerifiedResponseDelivery | None = None,
         audit: RunAudit | None = None,
         clarification: ClarificationEpisodeTransition | None,
         now: datetime,
@@ -188,6 +193,7 @@ class _Repository:
         self.runs.append((context, fence, reason_code))
         self.commands.append(command)
         self.reply_plans.append(reply_plan)
+        self.verified_deliveries.append(verified_delivery)
         self.record_times.append(now)
         self.audits.append(audit)
         self.clarifications.append(clarification)
@@ -516,17 +522,23 @@ class RunLaunchWorkerTests(unittest.TestCase):
         self.assertEqual(7, context.subject_revision)
         self.assertEqual(3, fence.turn_high_watermark)
 
-    def test_a_read_only_run_reaches_verified_without_a_pipeline(self) -> None:
+    def test_a_read_only_run_prepares_verified_store_reply_without_a_business_pipeline(
+        self,
+    ) -> None:
         repository = _Repository(_Sealed(_snapshot()))
 
         outcome = _worker(repository).process_once(NOW)
 
         _, fence, reason = repository.runs[0]
-        self.assertEqual(RunStatus.VERIFIED, fence.status)
+        self.assertEqual(RunStatus.COMMAND_READY, fence.status)
         self.assertEqual("read_only_run_completed", reason)
         self.assertIsNone(outcome.action)
-        self.assertEqual([None], repository.commands)
-        self.assertEqual([None], repository.reply_plans)
+        command = repository.commands[0]
+        self.assertIsNotNone(command)
+        assert command is not None
+        self.assertEqual(ActionName.STORE_REPLY, command.action)
+        self.assertIsNotNone(repository.reply_plans[0])
+        self.assertIsNotNone(repository.verified_deliveries[0])
 
     def test_a_superseded_turn_never_reaches_the_action_path(self) -> None:
         repository = _Repository(_Sealed(_snapshot()))
@@ -549,13 +561,13 @@ class RunLaunchWorkerTests(unittest.TestCase):
         expectations = (
             (
                 0,
-                RunStatus.NEEDS_CLARIFICATION,
+                RunStatus.COMMAND_READY,
                 ClarificationTransitionDisposition.CLARIFICATION_COMMITTED,
                 "clarification_required",
             ),
             (
                 1,
-                RunStatus.NEEDS_CLARIFICATION,
+                RunStatus.COMMAND_READY,
                 ClarificationTransitionDisposition.CLARIFICATION_COMMITTED,
                 "clarification_required",
             ),
@@ -594,6 +606,16 @@ class RunLaunchWorkerTests(unittest.TestCase):
                     transition.after.consecutive_unresolved_turns,
                 )
                 self.assertEqual(revision, transition.counted_revision)
+                if expected_status == RunStatus.COMMAND_READY:
+                    command = repository.commands[0]
+                    delivery = repository.verified_deliveries[0]
+                    assert command is not None and delivery is not None
+                    self.assertEqual(ActionName.STORE_REPLY, command.action)
+                    self.assertEqual(
+                        "Пожалуйста, уточните, с чем вам нужна помощь.",
+                        command.arguments.text,
+                    )
+                    self.assertEqual(command, delivery.command)
 
     def test_a_fourth_unresolved_turn_preserves_the_committed_handoff(self) -> None:
         episode = _episode_after(3)

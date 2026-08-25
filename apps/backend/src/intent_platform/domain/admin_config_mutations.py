@@ -35,6 +35,7 @@ class AdminConfigResourceKind(StrEnum):
 
 class AdminConfigOperation(StrEnum):
     CREATE = "create"
+    REPLACE_PROFILE = "replace_profile"
     SET_ACTIVE = "set_active"
     SET_ENABLED = "set_enabled"
 
@@ -73,6 +74,22 @@ class AdminUserCreatePayloadSource(Protocol):
 
     @property
     def revision(self) -> int: ...
+
+
+class AdminUserProfilePayloadSource(Protocol):
+    """Closed mutable user profile projection; identity and audit fields stay outside it."""
+
+    @property
+    def country(self) -> str: ...
+
+    @property
+    def roles(self) -> tuple[str, ...]: ...
+
+    @property
+    def turnover(self) -> Decimal: ...
+
+    @property
+    def total_deposit(self) -> Decimal: ...
 
 
 class AdminPromotionPresentationPayloadSource(Protocol):
@@ -128,6 +145,15 @@ class _AdminUserCreatePayload(ContractModel):
     revision: Annotated[int, Field(ge=1)]
 
 
+class _AdminUserProfilePayload(ContractModel):
+    resource_kind: AdminConfigResourceKind
+    operation: AdminConfigOperation
+    country: str
+    roles: tuple[str, ...]
+    turnover: Decimal
+    total_deposit: Decimal
+
+
 class _AdminPromotionPresentationPayload(ContractModel):
     language: str
     name: str
@@ -164,6 +190,21 @@ def admin_user_create_payload_fingerprint(
         total_deposit=record.total_deposit,
         is_active=record.is_active,
         revision=record.revision,
+    ).canonical_fingerprint()
+
+
+def admin_user_profile_payload_fingerprint(
+    profile: AdminUserProfilePayloadSource,
+) -> Fingerprint:
+    """Fingerprint only the bounded mutable profile supplied by an owner."""
+
+    return _AdminUserProfilePayload(
+        resource_kind=AdminConfigResourceKind.USER,
+        operation=AdminConfigOperation.REPLACE_PROFILE,
+        country=profile.country,
+        roles=profile.roles,
+        turnover=profile.turnover,
+        total_deposit=profile.total_deposit,
     ).canonical_fingerprint()
 
 
@@ -207,7 +248,11 @@ def resource_allows_operation(
 ) -> bool:
     allowed = {
         AdminConfigResourceKind.USER: frozenset(
-            (AdminConfigOperation.CREATE, AdminConfigOperation.SET_ACTIVE)
+            (
+                AdminConfigOperation.CREATE,
+                AdminConfigOperation.REPLACE_PROFILE,
+                AdminConfigOperation.SET_ACTIVE,
+            )
         ),
         AdminConfigResourceKind.PROMOTION: frozenset(
             (AdminConfigOperation.CREATE, AdminConfigOperation.SET_ENABLED)
@@ -674,6 +719,11 @@ def _validate_target_operation(
     if operation == AdminConfigOperation.CREATE:
         if expected_revision != 0 or desired_state is not None:
             raise ValueError("admin config create must target absent revision zero")
+    elif operation == AdminConfigOperation.REPLACE_PROFILE:
+        if expected_revision < 1 or desired_state is not None:
+            raise ValueError(
+                "admin config profile replacement requires a revision and no boolean state"
+            )
     elif expected_revision < 1 or type(desired_state) is not bool:
         raise ValueError("admin config state change requires revision and boolean state")
 

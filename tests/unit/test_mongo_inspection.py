@@ -18,17 +18,27 @@ from intent_platform.application.run_audit import (
     UnderstandingAudit,
 )
 from intent_platform.application.run_inspection import (
+    ConversationDetail,
+    ConversationListSpec,
     ConversationPage,
+    ConversationSortDirection,
+    ConversationSortField,
     ReplyDeliveryStatus,
     ReplyDeliverySummary,
     RunInspection,
+    RunInspectionApplicationService,
+    RunInspectionRejected,
+    decode_conversation_cursor,
 )
 from intent_platform.application.run_receipt_outcomes import (
     mark_run_executing,
     settle_run_from_receipt,
 )
+from intent_platform.application.verified_reply_delivery import (
+    prepare_verified_response_delivery,
+)
 from intent_platform.domain.assembly import ActiveRunFence
-from intent_platform.domain.base import fingerprint_text
+from intent_platform.domain.base import ArtifactMeta, fingerprint_text
 from intent_platform.domain.context import TurnSnapshot
 from intent_platform.domain.decisions import StoreReplyArgs
 from intent_platform.domain.enums import (
@@ -40,6 +50,7 @@ from intent_platform.domain.enums import (
     RunStatus,
     TurnCloseReason,
 )
+from intent_platform.domain.execution import ExecutionReceipt
 from intent_platform.storage.business_codec import business_document_payload
 from intent_platform.storage.business_models import (
     BusinessMessageRecord,
@@ -52,6 +63,7 @@ from intent_platform.storage.errors import (
     InvalidLookupKey,
     RepositoryContractError,
 )
+from intent_platform.storage.identity import UserRecord, user_document_payload
 from intent_platform.storage.ingress_codec import turn_snapshot_document_payload
 from intent_platform.storage.mongo_inspection import MongoRunInspectionRepository
 from intent_platform.storage.outbox_codec import (
@@ -71,6 +83,15 @@ from tests.unit.test_action_pipeline import _context
 from tests.unit.test_invariants import chain, receipt_for
 from tests.unit.test_mongo_delivery_outcomes import _receipt as _action_receipt
 from tests.unit.test_mongo_runs import _prepared_action
+from tests.unit.test_verified_reply_delivery import (
+    _context as _direct_context,
+)
+from tests.unit.test_verified_reply_delivery import (
+    _outcome as _direct_outcome,
+)
+from tests.unit.test_verified_reply_delivery import (
+    _verified_fence as _direct_verified_fence,
+)
 
 TENANT = "tenant-a"
 CONVERSATION = "conversation-1"
@@ -83,7 +104,13 @@ class _Collection:
         self.find_one_calls = 0
         self.find_calls = 0
 
-    def find_one(self, query: Mapping[str, Any]) -> dict[str, Any] | None:
+    def find_one(
+        self,
+        query: Mapping[str, Any],
+        *args: object,
+        **kwargs: object,
+    ) -> dict[str, Any] | None:
+        del args, kwargs
         self.find_one_calls += 1
         return next((item for item in self.documents if _matches(item, query)), None)
 
@@ -93,7 +120,9 @@ class _Collection:
         *,
         sort: list[tuple[str, int]] | None = None,
         limit: int | None = None,
+        projection: Mapping[str, object] | None = None,
     ) -> list[dict[str, Any]]:
+        del projection
         self.find_calls += 1
         matches = [item for item in self.documents if _matches(item, query)]
         if sort:
@@ -116,10 +145,20 @@ def _sortable(value: object) -> Any:
 
 def _matches(document: Mapping[str, Any], query: Mapping[str, Any]) -> bool:
     for field, expected in query.items():
+        if field == "$and":
+            if not all(_matches(document, item) for item in expected):
+                return False
+            continue
+        if field == "$or":
+            if not any(_matches(document, item) for item in expected):
+                return False
+            continue
         actual = document.get(field)
         if isinstance(expected, Mapping):
             for operator, boundary in expected.items():
                 if operator == "$gt" and not (actual is not None and actual > boundary):
+                    return False
+                if operator == "$lt" and not (actual is not None and actual < boundary):
                     return False
                 if operator == "$in" and actual not in boundary:
                     return False
@@ -131,20 +170,51 @@ def _matches(document: Mapping[str, Any], query: Mapping[str, Any]) -> bool:
 def _conversation(
     conversation_id: str = CONVERSATION,
     *,
+    user_id: str = USER,
+    language: str = "ru",
     requires_operator: bool = False,
     revision: int = 4,
+    updated_delta: timedelta = timedelta(),
 ) -> ConversationRecord:
     return ConversationRecord(
         tenant_id=TENANT,
         conversation_id=conversation_id,
-        user_id=USER,
-        preferred_language="ru",
+        user_id=user_id,
+        preferred_language=language,
         revision=revision,
         last_message_sequence=2,
         requires_operator=requires_operator,
         operator_required_at=NOW if requires_operator else None,
         created_at=NOW - timedelta(minutes=5),
-        updated_at=NOW,
+        updated_at=NOW + updated_delta,
+    )
+
+
+def _user(
+    user_id: str = USER,
+    *,
+    email: str = "user@example.test",
+    tenant_id: str = TENANT,
+) -> UserRecord:
+    return UserRecord(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        email=email,
+        country="PL",
+        created_at=NOW - timedelta(minutes=10),
+        updated_at=NOW - timedelta(minutes=10),
+    )
+
+
+def _add_user(
+    database: _Database,
+    user_id: str = USER,
+    *,
+    email: str = "user@example.test",
+    tenant_id: str = TENANT,
+) -> None:
+    database["users"].documents.append(
+        user_document_payload(_user(user_id, email=email, tenant_id=tenant_id))
     )
 
 
@@ -279,6 +349,7 @@ def _receipt_record(
 
 def _seeded(*, with_action: bool = False) -> _Database:
     database = _Database()
+    _add_user(database)
     database["conversations"].documents.append(
         business_document_payload(_conversation())
     )
@@ -423,6 +494,7 @@ def _delivery_database(
         include_message=include_message,
     )
     database = _Database()
+    _add_user(database)
     database["conversations"].documents.append(
         business_document_payload(_conversation(revision=9))
     )
@@ -434,18 +506,135 @@ def _delivery_database(
     return database
 
 
+def _direct_delivery_database(*, include_message: bool = True) -> _Database:
+    context = _direct_context()
+    verification, response = _direct_outcome(
+        IntentId.GREETING,
+        text="Hello. What would you like to know?",
+        reason="greeting.acknowledged",
+    )
+    prepared = prepare_verified_response_delivery(
+        context,
+        _direct_verified_fence(),
+        verification,
+        response,
+        response.meta.created_at + timedelta(seconds=1),
+    )
+    assert prepared is not None
+    command = prepared.command
+    binding = next(
+        item
+        for item in context.dependency_lock.action_bindings
+        if item.binding_ref == command.action_binding_ref
+    )
+    receipt = ExecutionReceipt(
+        meta=ArtifactMeta(
+            artifact_id="receipt-direct-store-reply",
+            tenant_id=context.tenant_id,
+            run_id=context.run_id,
+            created_at=command.meta.created_at + timedelta(seconds=1),
+        ),
+        receipt_id="receipt-direct-store-reply",
+        command_ref=command.to_ref(),
+        executor_ref=binding.executor_ref,
+        action_binding_ref=binding.binding_ref,
+        idempotency_key=command.idempotency_key,
+        status=ReceiptStatus.COMPLETED,
+        before_subject_revision=command.revision_fence.expected_subject_revision,
+        after_subject_revision=command.revision_fence.expected_subject_revision,
+        before_conversation_revision=(
+            command.revision_fence.expected_conversation_revision
+        ),
+        after_conversation_revision=(
+            command.revision_fence.expected_conversation_revision + 1
+        ),
+        result_code="store_reply_completed",
+        reconciliation_required=False,
+    )
+    settled_fence = settle_run_from_receipt(
+        mark_run_executing(prepared.fence, command),
+        command,
+        receipt,
+    )
+    audit = RunAudit(
+        reason_code="read_only_run_completed",
+        raw_input="hello",
+        understanding=UnderstandingAudit(outcome="succeeded", language="en"),
+        response_text=response.text,
+    )
+    record = RunRecord(
+        tenant_id=context.tenant_id,
+        run_id=context.run_id,
+        conversation_id=context.conversation_id,
+        turn_id=context.turn_id,
+        context=context,
+        fence=settled_fence,
+        reason_code=receipt.result_code,
+        command=command,
+        reply_plan=prepared.reply_plan,
+        verified_delivery=prepared,
+        receipt=receipt,
+        audit=audit,
+        created_at=command.meta.created_at,
+    )
+    database = _Database()
+    _add_user(database)
+    database["conversations"].documents.append(
+        business_document_payload(_conversation(revision=4))
+    )
+    database["runs"].documents.append(run_document_payload(record))
+    if include_message:
+        arguments = command.arguments
+        assert isinstance(arguments, StoreReplyArgs)
+        message = BusinessMessageRecord(
+            tenant_id=context.tenant_id,
+            message_id="message-reply-"
+            + fingerprint_text("\x1f".join((context.tenant_id, command.idempotency_key))),
+            conversation_id=context.conversation_id,
+            user_id=context.subject_id,
+            sequence=3,
+            direction=MessageDirection.OUTBOUND,
+            text=arguments.text,
+            language=arguments.language,
+            delivery_provenance=DeliveryProvenance(
+                idempotency_key=command.idempotency_key,
+                content_fingerprint=reply_content_fingerprint(
+                    language=arguments.language,
+                    text=arguments.text,
+                    command_fingerprint=command.canonical_fingerprint(),
+                    deadline_at=command.deadline_at,
+                ),
+                minimum_conversation_revision=(
+                    command.revision_fence.expected_conversation_revision
+                ),
+                before_conversation_revision=receipt.before_conversation_revision,
+                after_conversation_revision=receipt.after_conversation_revision,
+            ),
+            created_at=receipt.meta.created_at,
+        )
+        database["messages"].documents.append(business_document_payload(message))
+    return database
+
+
 class ConversationListTests(unittest.TestCase):
     def test_a_page_is_keyset_ordered_and_bounded(self) -> None:
         database = _Database()
+        _add_user(database)
         for conversation_id in ("conversation-c", "conversation-a", "conversation-b"):
             database["conversations"].documents.append(
                 business_document_payload(_conversation(conversation_id))
             )
         repository = _repository(database)
+        spec = ConversationListSpec(
+            sort_by=ConversationSortField.CONVERSATION_ID,
+            sort_direction=ConversationSortDirection.ASC,
+        )
 
-        first = repository.list_conversations(after_conversation_id=None, limit=2)
+        first = repository.list_conversations(spec=spec, cursor=None, limit=2)
+        assert first.next_cursor is not None
         second = repository.list_conversations(
-            after_conversation_id=first.next_after_conversation_id,
+            spec=spec,
+            cursor=decode_conversation_cursor(first.next_cursor),
             limit=2,
         )
 
@@ -453,21 +642,171 @@ class ConversationListTests(unittest.TestCase):
             ("conversation-a", "conversation-b"),
             tuple(item.conversation_id for item in first.items),
         )
-        self.assertEqual("conversation-b", first.next_after_conversation_id)
+        self.assertEqual(
+            "conversation-b",
+            decode_conversation_cursor(first.next_cursor).conversation_id,
+        )
         self.assertEqual(
             ("conversation-c",),
             tuple(item.conversation_id for item in second.items),
         )
-        self.assertIsNone(second.next_after_conversation_id)
+        self.assertIsNone(second.next_cursor)
+
+    def test_default_order_is_latest_first_with_a_deterministic_tie_break(self) -> None:
+        database = _Database()
+        _add_user(database)
+        for conversation_id, delta in (
+            ("conversation-old", timedelta(minutes=-2)),
+            ("conversation-z", timedelta(minutes=1)),
+            ("conversation-a", timedelta(minutes=1)),
+        ):
+            database["conversations"].documents.append(
+                business_document_payload(
+                    _conversation(conversation_id, updated_delta=delta)
+                )
+            )
+
+        page = _repository(database).list_conversations(
+            spec=ConversationListSpec(),
+            cursor=None,
+            limit=10,
+        )
+
+        self.assertEqual(
+            ("conversation-z", "conversation-a", "conversation-old"),
+            tuple(item.conversation_id for item in page.items),
+        )
+        self.assertEqual(ConversationSortField.UPDATED_AT, page.sort_by)
+        self.assertEqual(ConversationSortDirection.DESC, page.sort_direction)
+
+    def test_updated_at_keyset_walks_ties_in_both_directions_without_duplicates(
+        self,
+    ) -> None:
+        database = _Database()
+        _add_user(database)
+        for conversation_id, delta in (
+            ("conversation-old", timedelta(minutes=-2)),
+            ("conversation-z", timedelta(minutes=1)),
+            ("conversation-a", timedelta(minutes=1)),
+        ):
+            database["conversations"].documents.append(
+                business_document_payload(
+                    _conversation(conversation_id, updated_delta=delta)
+                )
+            )
+        repository = _repository(database)
+
+        for direction, expected in (
+            (
+                ConversationSortDirection.DESC,
+                ("conversation-z", "conversation-a", "conversation-old"),
+            ),
+            (
+                ConversationSortDirection.ASC,
+                ("conversation-old", "conversation-a", "conversation-z"),
+            ),
+        ):
+            spec = ConversationListSpec(sort_direction=direction)
+            cursor = None
+            observed: list[str] = []
+            while True:
+                page = repository.list_conversations(
+                    spec=spec,
+                    cursor=cursor,
+                    limit=1,
+                )
+                observed.extend(item.conversation_id for item in page.items)
+                if page.next_cursor is None:
+                    break
+                cursor = decode_conversation_cursor(page.next_cursor)
+
+            self.assertEqual(expected, tuple(observed))
+            self.assertEqual(len(observed), len(set(observed)))
+
+    def test_exact_email_resolves_one_tenant_user_and_enriches_the_page(self) -> None:
+        database = _Database()
+        _add_user(database, "user-a", email="Alice@Example.TEST")
+        _add_user(database, "user-b", email="bob@example.test")
+        database["conversations"].documents.extend(
+            (
+                business_document_payload(_conversation(user_id="user-a")),
+                business_document_payload(
+                    _conversation("conversation-b", user_id="user-b")
+                ),
+            )
+        )
+
+        page = _repository(database).list_conversations(
+            spec=ConversationListSpec(email=" alice@example.test "),
+            cursor=None,
+            limit=10,
+        )
+
+        self.assertEqual((CONVERSATION,), tuple(item.conversation_id for item in page.items))
+        self.assertEqual("alice@example.test", page.items[0].user_email)
+        self.assertEqual(1, database["users"].find_calls)
+
+    def test_unknown_email_and_mismatched_email_user_filter_return_empty_pages(self) -> None:
+        database = _seeded()
+        repository = _repository(database)
+
+        unknown = repository.list_conversations(
+            spec=ConversationListSpec(email="nobody@example.test"),
+            cursor=None,
+            limit=10,
+        )
+        mismatched = repository.list_conversations(
+            spec=ConversationListSpec(
+                email="user@example.test",
+                user_id="another-user",
+            ),
+            cursor=None,
+            limit=10,
+        )
+
+        self.assertEqual((), unknown.items)
+        self.assertEqual((), mismatched.items)
+
+    def test_exact_filters_are_combined_inside_the_tenant_fence(self) -> None:
+        database = _Database()
+        _add_user(database)
+        database["conversations"].documents.extend(
+            (
+                business_document_payload(
+                    _conversation(requires_operator=True, language="pl")
+                ),
+                business_document_payload(
+                    _conversation("conversation-language", language="pl")
+                ),
+                business_document_payload(
+                    _conversation("conversation-operator", requires_operator=True)
+                ),
+            )
+        )
+
+        page = _repository(database).list_conversations(
+            spec=ConversationListSpec(
+                user_id=USER,
+                conversation_id=CONVERSATION,
+                requires_operator=True,
+                preferred_language="pl",
+            ),
+            cursor=None,
+            limit=10,
+        )
+
+        self.assertEqual((CONVERSATION,), tuple(item.conversation_id for item in page.items))
 
     def test_the_operator_flag_is_visible_in_the_list(self) -> None:
         database = _Database()
+        _add_user(database)
         database["conversations"].documents.append(
             business_document_payload(_conversation(requires_operator=True))
         )
 
         page = _repository(database).list_conversations(
-            after_conversation_id=None,
+            spec=ConversationListSpec(),
+            cursor=None,
             limit=10,
         )
 
@@ -475,7 +814,8 @@ class ConversationListTests(unittest.TestCase):
 
     def test_another_tenant_sees_nothing(self) -> None:
         page = _repository(_seeded(), tenant_id="tenant-b").list_conversations(
-            after_conversation_id=None,
+            spec=ConversationListSpec(),
+            cursor=None,
             limit=10,
         )
 
@@ -485,9 +825,135 @@ class ConversationListTests(unittest.TestCase):
         for limit in (0, 101, True, "10"):
             with self.subTest(limit=limit), self.assertRaises(InvalidLookupKey):
                 _repository(_Database()).list_conversations(
-                    after_conversation_id=None,
+                    spec=ConversationListSpec(),
+                    cursor=None,
                     limit=limit,  # type: ignore[arg-type]
                 )
+
+    def test_cursor_is_rejected_when_tenant_filters_or_sort_change(self) -> None:
+        database = _Database()
+        _add_user(database)
+        for conversation_id in ("conversation-a", "conversation-b"):
+            database["conversations"].documents.append(
+                business_document_payload(_conversation(conversation_id))
+            )
+        repository = _repository(database)
+        first_spec = ConversationListSpec()
+        first = repository.list_conversations(spec=first_spec, cursor=None, limit=1)
+        assert first.next_cursor is not None
+        cursor = decode_conversation_cursor(first.next_cursor)
+
+        for spec, scoped_repository in (
+            (ConversationListSpec(requires_operator=True), repository),
+            (
+                ConversationListSpec(
+                    sort_by=ConversationSortField.CONVERSATION_ID,
+                    sort_direction=ConversationSortDirection.ASC,
+                ),
+                repository,
+            ),
+            (first_spec, _repository(database, tenant_id="tenant-b")),
+        ):
+            with self.subTest(spec=spec), self.assertRaises(InvalidLookupKey):
+                scoped_repository.list_conversations(
+                    spec=spec,
+                    cursor=cursor,
+                    limit=1,
+                )
+
+    def test_application_decodes_and_binds_the_opaque_cursor_before_storage(self) -> None:
+        database = _Database()
+        _add_user(database)
+        for conversation_id in ("conversation-a", "conversation-b"):
+            database["conversations"].documents.append(
+                business_document_payload(_conversation(conversation_id))
+            )
+        service = RunInspectionApplicationService(
+            repository_factory=lambda tenant_id: _repository(
+                database,
+                tenant_id=tenant_id,
+            )
+        )
+        spec = ConversationListSpec(
+            sort_by=ConversationSortField.CONVERSATION_ID,
+            sort_direction=ConversationSortDirection.ASC,
+        )
+        first = service.list_conversations(
+            tenant_id=TENANT,
+            spec=spec,
+            cursor=None,
+            limit=1,
+        )
+        assert first.next_cursor is not None
+
+        second = service.list_conversations(
+            tenant_id=TENANT,
+            spec=spec,
+            cursor=first.next_cursor,
+            limit=1,
+        )
+
+        self.assertEqual("conversation-b", second.items[0].conversation_id)
+        for tenant_id, changed_spec, token in (
+            ("tenant-b", spec, first.next_cursor),
+            (TENANT, ConversationListSpec(requires_operator=True), first.next_cursor),
+            (TENANT, spec, "not_a_real_cursor"),
+        ):
+            with self.subTest(tenant_id=tenant_id, spec=changed_spec), self.assertRaises(
+                RunInspectionRejected
+            ):
+                service.list_conversations(
+                    tenant_id=tenant_id,
+                    spec=changed_spec,
+                    cursor=token,
+                    limit=1,
+                )
+
+    def test_email_enrichment_is_one_bounded_batch_not_n_plus_one(self) -> None:
+        database = _Database()
+        for index in range(3):
+            user_id = f"user-{index}"
+            _add_user(database, user_id, email=f"user{index}@example.test")
+            database["conversations"].documents.append(
+                business_document_payload(
+                    _conversation(f"conversation-{index}", user_id=user_id)
+                )
+            )
+
+        page = _repository(database).list_conversations(
+            spec=ConversationListSpec(),
+            cursor=None,
+            limit=10,
+        )
+
+        self.assertEqual(3, len(page.items))
+        self.assertEqual(1, database["users"].find_calls)
+
+    def test_a_missing_or_cross_tenant_user_identity_fails_closed(self) -> None:
+        missing = _Database()
+        missing["conversations"].documents.append(
+            business_document_payload(_conversation())
+        )
+        crossed = _Database()
+        crossed["conversations"].documents.append(
+            business_document_payload(_conversation())
+        )
+        # A broken provider double returning another tenant must still be rejected
+        # by the adapter after the tenant-fenced query.
+        crossed["users"].documents.append(
+            user_document_payload(_user(tenant_id="tenant-b"))
+        )
+
+        with self.assertRaises(RepositoryContractError):
+            _repository(missing).list_conversations(
+                spec=ConversationListSpec(), cursor=None, limit=10
+            )
+        # A normal collection will filter the other tenant, producing the same
+        # missing-reference failure without exposing its email.
+        with self.assertRaises(RepositoryContractError):
+            _repository(crossed).list_conversations(
+                spec=ConversationListSpec(), cursor=None, limit=10
+            )
 
 
 class ConversationDetailTests(unittest.TestCase):
@@ -496,6 +962,7 @@ class ConversationDetailTests(unittest.TestCase):
 
         assert detail is not None
         self.assertEqual(CONVERSATION, detail.conversation.conversation_id)
+        self.assertEqual("user@example.test", detail.conversation.user_email)
         self.assertEqual((1, 2), tuple(item.sequence for item in detail.messages))
         self.assertEqual(
             ("inbound", "outbound"),
@@ -506,6 +973,56 @@ class ConversationDetailTests(unittest.TestCase):
             ActionPipelineDisposition.ENQUEUED,
             detail.runs[0].action,
         )
+        self.assertFalse(detail.messages_has_more)
+        self.assertFalse(detail.turns_has_more)
+        self.assertFalse(detail.runs_has_more)
+
+    def test_each_detail_section_reports_its_bounded_50_item_window(self) -> None:
+        database = _Database()
+        _add_user(database)
+        conversation = _conversation().model_copy(
+            update={"last_message_sequence": 51, "revision": 51}
+        )
+        database["conversations"].documents.append(
+            business_document_payload(conversation)
+        )
+        for index in range(1, 52):
+            message_id = f"message-{index}"
+            run_id = f"run-{index:03d}"
+            database["messages"].documents.append(
+                business_document_payload(
+                    _message(index, direction=MessageDirection.INBOUND)
+                )
+            )
+            database["turn_snapshots"].documents.append(
+                _sealed_turn_document(
+                    turn_id=f"turn-{index:03d}",
+                    message_ids=(message_id,),
+                    run_id=run_id,
+                    conversation_revision=index,
+                )
+            )
+            database["runs"].documents.append(
+                run_document_payload(_run_record(run_id=run_id))
+            )
+
+        detail = _repository(database).get_conversation(
+            conversation_id=CONVERSATION
+        )
+
+        assert detail is not None
+        self.assertEqual(50, len(detail.messages))
+        self.assertEqual(50, len(detail.turns))
+        self.assertEqual(50, len(detail.runs))
+        self.assertTrue(detail.messages_has_more)
+        self.assertTrue(detail.turns_has_more)
+        self.assertTrue(detail.runs_has_more)
+        self.assertEqual(50, detail.messages[-1].sequence)
+        self.assertEqual("turn-050", detail.turns[-1].turn_id)
+        self.assertEqual("run-050", detail.runs[-1].run_id)
+        self.assertEqual(1, database["messages"].find_calls)
+        self.assertEqual(1, database["turn_snapshots"].find_calls)
+        self.assertEqual(1, database["runs"].find_calls)
 
     def test_a_run_carries_the_answer_it_composed(self) -> None:
         detail = _repository(_seeded()).get_conversation(conversation_id=CONVERSATION)
@@ -517,6 +1034,7 @@ class ConversationDetailTests(unittest.TestCase):
 
     def test_a_run_without_an_audit_composed_nothing_to_show(self) -> None:
         database = _Database()
+        _add_user(database)
         database["conversations"].documents.append(
             business_document_payload(_conversation())
         )
@@ -542,6 +1060,20 @@ class ConversationDetailTests(unittest.TestCase):
         self.assertIsNotNone(parent.delivery.message_id)
         self.assertEqual(parent.response_text, parent.delivery.text)
         self.assertEqual(3, parent.delivery.message_sequence)
+
+    def test_direct_verified_reply_uses_its_own_run_id_as_exact_delivery_proof(self) -> None:
+        detail = _repository(_direct_delivery_database()).get_conversation(
+            conversation_id=CONVERSATION
+        )
+
+        assert detail is not None
+        self.assertEqual(1, len(detail.runs))
+        run = detail.runs[0]
+        self.assertEqual("delivered", run.delivery.status)
+        self.assertEqual(run.run_id, run.delivery.child_run_id)
+        self.assertEqual("receipt-direct-store-reply", run.delivery.receipt_id)
+        self.assertEqual("Hello. What would you like to know?", run.delivery.text)
+        self.assertEqual(3, run.delivery.message_sequence)
 
     def test_a_completed_receipt_without_the_exact_message_is_missing_not_delivered(
         self,
@@ -610,7 +1142,7 @@ class ConversationDetailTests(unittest.TestCase):
             collection.find_calls + collection.find_one_calls
             for collection in database.collections.values()
         )
-        self.assertEqual(6, total_reads)
+        self.assertEqual(7, total_reads)
 
     def test_a_delivery_child_without_a_receipt_is_pending_even_if_text_was_composed(
         self,
@@ -657,6 +1189,7 @@ class ConversationDetailTests(unittest.TestCase):
 
     def test_two_fragments_inside_one_turn_are_reported_as_one_turn(self) -> None:
         database = _Database()
+        _add_user(database)
         database["conversations"].documents.append(
             business_document_payload(_conversation())
         )
@@ -678,6 +1211,7 @@ class ConversationDetailTests(unittest.TestCase):
 
     def test_a_turn_still_waiting_for_its_run_names_none(self) -> None:
         database = _Database()
+        _add_user(database)
         database["conversations"].documents.append(
             business_document_payload(_conversation())
         )
@@ -693,6 +1227,7 @@ class ConversationDetailTests(unittest.TestCase):
 
     def test_a_retired_turn_says_so_instead_of_waiting_forever(self) -> None:
         database = _Database()
+        _add_user(database)
         database["conversations"].documents.append(
             business_document_payload(_conversation())
         )
@@ -859,7 +1394,11 @@ class InspectionContractTests(unittest.TestCase):
         )
 
         with self.assertRaises(IdentityRepositoryError):
-            repository.list_conversations(after_conversation_id=None, limit=10)
+            repository.list_conversations(
+                spec=ConversationListSpec(),
+                cursor=None,
+                limit=10,
+            )
         with self.assertRaises(IdentityRepositoryError):
             repository.get_run(run_id="run-1")
 
@@ -876,9 +1415,21 @@ class InspectionContractTests(unittest.TestCase):
                 reason_code="reply_stored",
             )
 
+    def test_has_more_cannot_claim_an_incomplete_bounded_window(self) -> None:
+        detail = _repository(_seeded()).get_conversation(
+            conversation_id=CONVERSATION
+        )
+        assert detail is not None
+
+        payload = detail.model_dump(mode="python")
+        payload["messages_has_more"] = True
+        with self.assertRaises(ValidationError):
+            ConversationDetail.model_validate(payload)
+
     def test_a_page_must_stay_ordered_and_single_tenant(self) -> None:
         summaries = _repository(_seeded()).list_conversations(
-            after_conversation_id=None,
+            spec=ConversationListSpec(),
+            cursor=None,
             limit=10,
         )
         first = summaries.items[0]
@@ -887,11 +1438,15 @@ class InspectionContractTests(unittest.TestCase):
             ConversationPage(
                 tenant_id=TENANT,
                 items=(first, first),
+                sort_by=summaries.sort_by,
+                sort_direction=summaries.sort_direction,
             )
         with self.assertRaises(ValidationError):
             ConversationPage(
                 tenant_id="tenant-b",
                 items=(first,),
+                sort_by=summaries.sort_by,
+                sort_direction=summaries.sort_direction,
             )
 
     def test_a_receipt_must_attest_a_command_of_this_run(self) -> None:

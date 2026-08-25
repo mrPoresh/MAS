@@ -11,7 +11,9 @@ export const adminContextInterceptor: HttpInterceptorFn = (request, next) => {
     return next(request);
   }
 
-  const token = session.bearerToken();
+  const token = isIngressRequest(request.url, config.apiBaseUrl)
+    ? session.ingressBearerToken()
+    : session.bearerToken();
   const tenantId = session.tenantId();
   const setHeaders: Record<string, string> = {};
   if (token) {
@@ -25,4 +27,8 @@ export const adminContextInterceptor: HttpInterceptorFn = (request, next) => {
 
 function isApiRequest(requestUrl: string, apiBaseUrl: string): boolean {
   return requestUrl === apiBaseUrl || requestUrl.startsWith(`${apiBaseUrl}/`);
+}
+
+function isIngressRequest(requestUrl: string, apiBaseUrl: string): boolean {
+  return requestUrl.startsWith(`${apiBaseUrl}/v1/ingress/`);
 }

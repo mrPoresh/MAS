@@ -656,7 +656,11 @@ class WorkerCliTests(unittest.TestCase):
         self.assertEqual([True], runtime.once_values)
         settings_factory.assert_called_once_with(_env_file="C:/runtime/worker.env")
         configure_logging.assert_called_once_with(settings.log_level)
-        create_runtime.assert_called_once_with(settings=settings, logger=logger)
+        create_runtime.assert_called_once_with(
+            settings=settings,
+            logger=logger,
+            heartbeat_sink_factory=worker_runtime._build_mongo_heartbeat_sink,
+        )
 
     def test_logging_configuration_failure_closes_optional_exporter(self) -> None:
         settings = _settings(

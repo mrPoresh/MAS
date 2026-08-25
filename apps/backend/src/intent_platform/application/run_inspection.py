@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+import base64
+import binascii
+import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from enum import StrEnum
-from typing import Annotated, Protocol
+from typing import Annotated, Literal, Protocol
 
-from pydantic import Field, StringConstraints, model_validator
+from pydantic import Field, StringConstraints, ValidationError, model_validator
 
 from intent_platform.application.action_pipeline import ActionPipelineDisposition
 from intent_platform.application.outbox import OutboxEntryStatus
 from intent_platform.application.run_audit import RunAudit
 from intent_platform.domain.base import (
     ContractModel,
+    Fingerprint,
     OpaqueId,
     ReasonCode,
     UtcDateTime,
@@ -23,15 +27,106 @@ from intent_platform.domain.enums import (
     TurnCloseReason,
 )
 from intent_platform.storage.errors import IdentityRepositoryError, InvalidLookupKey
+from intent_platform.storage.identity import NormalizedEmail
+from intent_platform.storage.run_models import RunPersistenceError
 
 LanguageCode = Annotated[str, StringConstraints(pattern=r"^[a-z]{2,3}(?:-[A-Z]{2})?$")]
 MessageText = Annotated[str, StringConstraints(min_length=1, max_length=12_000)]
+ConversationCursorToken = Annotated[
+    str,
+    StringConstraints(min_length=1, max_length=1_024, pattern=r"^[A-Za-z0-9_-]+$"),
+]
+
+_CURSOR_TOKEN = re.compile(r"^[A-Za-z0-9_-]{1,1024}$")
+
+
+class ConversationSortField(StrEnum):
+    """Allowlisted persisted fields that support deterministic keyset order."""
+
+    UPDATED_AT = "updated_at"
+    CONVERSATION_ID = "conversation_id"
+
+
+class ConversationSortDirection(StrEnum):
+    ASC = "asc"
+    DESC = "desc"
+
+
+class ConversationListSpec(ContractModel):
+    """Strict filters and order for one tenant-scoped admin listing.
+
+    Email is deliberately an exact normalized identity lookup.  Global email
+    sorting is not part of this contract: email belongs to the mutable user
+    record rather than the conversation and cannot be keyset-ordered safely by
+    the conversation adapter.
+    """
+
+    email: NormalizedEmail | None = None
+    user_id: OpaqueId | None = None
+    conversation_id: OpaqueId | None = None
+    requires_operator: bool | None = None
+    preferred_language: LanguageCode | None = None
+    sort_by: ConversationSortField = ConversationSortField.UPDATED_AT
+    sort_direction: ConversationSortDirection = ConversationSortDirection.DESC
+
+
+class ConversationListCursor(ContractModel):
+    """Versioned keyset position bound to tenant, filters, and sort semantics."""
+
+    schema_version: Literal["1.0"] = "1.0"
+    tenant_id: OpaqueId
+    query_fingerprint: Fingerprint
+    sort_by: ConversationSortField
+    sort_direction: ConversationSortDirection
+    conversation_id: OpaqueId
+    updated_at: UtcDateTime | None = None
+
+    @model_validator(mode="after")
+    def validate_position_shape(self) -> ConversationListCursor:
+        if self.sort_by == ConversationSortField.UPDATED_AT:
+            if self.updated_at is None:
+                raise ValueError("updated_at order requires an updated_at cursor value")
+        elif self.updated_at is not None:
+            raise ValueError("conversation_id order cannot carry an updated_at cursor value")
+        return self
+
+
+def encode_conversation_cursor(cursor: ConversationListCursor) -> str:
+    """Encode a validated cursor without turning it into an authority token."""
+
+    if not isinstance(cursor, ConversationListCursor):
+        raise TypeError("conversation cursor must be a strict cursor")
+    payload = cursor.model_dump_json().encode("utf-8")
+    token = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    if _CURSOR_TOKEN.fullmatch(token) is None:
+        raise ValueError("encoded conversation cursor has an invalid shape")
+    return token
+
+
+def decode_conversation_cursor(token: str) -> ConversationListCursor:
+    """Decode only the bounded canonical cursor shape; never accept raw query data."""
+
+    if type(token) is not str or _CURSOR_TOKEN.fullmatch(token) is None:
+        raise ValueError("conversation cursor token has an invalid shape")
+    padding = "=" * (-len(token) % 4)
+    try:
+        payload = base64.b64decode(
+            token + padding,
+            altchars=b"-_",
+            validate=True,
+        )
+        if len(payload) > 768:
+            raise ValueError("conversation cursor payload is too large")
+        return ConversationListCursor.model_validate_json(payload, strict=True)
+    except (binascii.Error, UnicodeError, ValidationError) as exc:
+        raise ValueError("conversation cursor token is invalid") from exc
 
 
 class ConversationSummary(ContractModel):
     tenant_id: OpaqueId
     conversation_id: OpaqueId
     user_id: OpaqueId
+    user_email: NormalizedEmail
     preferred_language: LanguageCode
     revision: Annotated[int, Field(ge=1)]
     last_message_sequence: Annotated[int, Field(ge=0)]
@@ -41,11 +136,13 @@ class ConversationSummary(ContractModel):
 
 
 class ConversationPage(ContractModel):
-    """One stable, tenant-scoped keyset page of conversations."""
+    """One deterministic tenant-scoped page over the current live records."""
 
     tenant_id: OpaqueId
     items: tuple[ConversationSummary, ...]
-    next_after_conversation_id: OpaqueId | None = None
+    sort_by: ConversationSortField
+    sort_direction: ConversationSortDirection
+    next_cursor: ConversationCursorToken | None = None
 
     @model_validator(mode="after")
     def validate_page(self) -> ConversationPage:
@@ -54,13 +151,48 @@ class ConversationPage(ContractModel):
             raise ValueError("conversation page contains a cross-tenant record")
         if len(conversation_ids) != len(set(conversation_ids)):
             raise ValueError("conversation page contains duplicate conversations")
-        if conversation_ids != tuple(sorted(conversation_ids)):
-            raise ValueError("conversation page must be ordered by conversation_id")
-        if self.next_after_conversation_id is not None and (
-            not self.items
-            or self.next_after_conversation_id != self.items[-1].conversation_id
-        ):
-            raise ValueError("next cursor must identify the last returned conversation")
+        if self.sort_by == ConversationSortField.UPDATED_AT:
+            observed_updated_order = tuple(
+                (item.updated_at, item.conversation_id) for item in self.items
+            )
+            expected_updated_order = tuple(
+                sorted(
+                    observed_updated_order,
+                    reverse=self.sort_direction == ConversationSortDirection.DESC,
+                )
+            )
+            ordered = observed_updated_order == expected_updated_order
+        else:
+            expected_id_order = tuple(
+                sorted(
+                    conversation_ids,
+                    reverse=self.sort_direction == ConversationSortDirection.DESC,
+                )
+            )
+            ordered = conversation_ids == expected_id_order
+        if not ordered:
+            raise ValueError("conversation page does not match its declared order")
+        if self.next_cursor is not None:
+            if not self.items:
+                raise ValueError("an empty conversation page cannot carry a cursor")
+            try:
+                cursor = decode_conversation_cursor(self.next_cursor)
+            except ValueError as exc:
+                raise ValueError("conversation page carries an invalid cursor") from exc
+            final = self.items[-1]
+            if (
+                cursor.tenant_id != self.tenant_id
+                or cursor.sort_by != self.sort_by
+                or cursor.sort_direction != self.sort_direction
+                or cursor.conversation_id != final.conversation_id
+                or cursor.updated_at
+                != (
+                    final.updated_at
+                    if self.sort_by == ConversationSortField.UPDATED_AT
+                    else None
+                )
+            ):
+                raise ValueError("next cursor must identify the last returned conversation")
         return self
 
 
@@ -175,6 +307,9 @@ class ConversationDetail(ContractModel):
     messages: Annotated[tuple[ConversationMessage, ...], Field(max_length=50)] = ()
     turns: Annotated[tuple[TurnSummary, ...], Field(max_length=50)] = ()
     runs: Annotated[tuple[RunSummary, ...], Field(max_length=50)] = ()
+    messages_has_more: bool
+    turns_has_more: bool
+    runs_has_more: bool
 
     @model_validator(mode="after")
     def validate_ordering(self) -> ConversationDetail:
@@ -194,6 +329,15 @@ class ConversationDetail(ContractModel):
         )
         if len(folded) != len(set(folded)):
             raise ValueError("a message cannot belong to two turns")
+        for section, items, has_more in (
+            ("messages", self.messages, self.messages_has_more),
+            ("turns", self.turns, self.turns_has_more),
+            ("runs", self.runs, self.runs_has_more),
+        ):
+            if has_more and len(items) != 50:
+                raise ValueError(
+                    f"{section}_has_more requires the complete 50-item bounded window"
+                )
         return self
 
 
@@ -251,7 +395,8 @@ class RunInspectionRepository(Protocol):
     def list_conversations(
         self,
         *,
-        after_conversation_id: str | None,
+        spec: ConversationListSpec,
+        cursor: ConversationListCursor | None,
         limit: int,
     ) -> ConversationPage: ...
 
@@ -299,7 +444,8 @@ class RunInspectionService(Protocol):
         self,
         *,
         tenant_id: str,
-        after_conversation_id: str | None,
+        spec: ConversationListSpec,
+        cursor: str | None,
         limit: int,
     ) -> ConversationPage: ...
 
@@ -326,18 +472,53 @@ class RunInspectionApplicationService:
         self,
         *,
         tenant_id: str,
-        after_conversation_id: str | None,
+        spec: ConversationListSpec,
+        cursor: str | None,
         limit: int,
     ) -> ConversationPage:
+        if not isinstance(spec, ConversationListSpec):
+            raise RunInspectionRejected("conversation listing spec was rejected")
+        decoded_cursor = None
+        if cursor is not None:
+            try:
+                decoded_cursor = decode_conversation_cursor(cursor)
+            except ValueError as exc:
+                raise RunInspectionRejected("conversation cursor was rejected") from exc
+            if (
+                decoded_cursor.tenant_id != tenant_id
+                or decoded_cursor.query_fingerprint != spec.canonical_fingerprint()
+                or decoded_cursor.sort_by != spec.sort_by
+                or decoded_cursor.sort_direction != spec.sort_direction
+            ):
+                raise RunInspectionRejected(
+                    "conversation cursor does not belong to this tenant and query"
+                )
         with _translated_failures("conversation listing"):
             page = self._scoped(tenant_id).list_conversations(
-                after_conversation_id=after_conversation_id,
+                spec=spec,
+                cursor=decoded_cursor,
                 limit=limit,
             )
-            if not isinstance(page, ConversationPage) or page.tenant_id != tenant_id:
+            if (
+                not isinstance(page, ConversationPage)
+                or page.tenant_id != tenant_id
+                or page.sort_by != spec.sort_by
+                or page.sort_direction != spec.sort_direction
+            ):
                 raise RunInspectionUnavailable(
                     "inspection repository returned a contradictory page scope"
                 )
+            if page.next_cursor is not None:
+                try:
+                    next_cursor = decode_conversation_cursor(page.next_cursor)
+                except ValueError as exc:
+                    raise RunInspectionUnavailable(
+                        "inspection repository returned an invalid page cursor"
+                    ) from exc
+                if next_cursor.query_fingerprint != spec.canonical_fingerprint():
+                    raise RunInspectionUnavailable(
+                        "inspection repository returned another query's cursor"
+                    )
             return page
 
     def get_conversation(
@@ -391,5 +572,5 @@ def _translated_failures(operation: str) -> Iterator[None]:
         raise
     except InvalidLookupKey as exc:
         raise RunInspectionRejected(f"{operation} input was rejected") from exc
-    except IdentityRepositoryError as exc:
+    except (IdentityRepositoryError, RunPersistenceError) as exc:
         raise RunInspectionUnavailable(f"{operation} is unavailable") from exc

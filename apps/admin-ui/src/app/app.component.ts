@@ -36,17 +36,20 @@ import { RUNTIME_CONFIG } from './core/runtime-config';
           <a routerLink="/conversations" routerLinkActive="active">
             <span aria-hidden="true">05</span> Conversations
           </a>
+          <a routerLink="/worker" routerLinkActive="active">
+            <span aria-hidden="true">06</span> Worker operations
+          </a>
           <a routerLink="/chat" routerLinkActive="active">
-            <span aria-hidden="true">06</span> Live chat
+            <span aria-hidden="true">07</span> Live chat
           </a>
           <a routerLink="/simulator" routerLinkActive="active">
-            <span aria-hidden="true">07</span> Simulator
+            <span aria-hidden="true">08</span> Simulator
           </a>
           <a routerLink="/scenario-editor" routerLinkActive="active">
-            <span aria-hidden="true">08</span> Scenario editor
+            <span aria-hidden="true">09</span> Scenario editor
           </a>
           <a routerLink="/scenario-lifecycle" routerLinkActive="active">
-            <span aria-hidden="true">09</span> Scenario versions
+            <span aria-hidden="true">10</span> Scenario versions
           </a>
         </nav>
 

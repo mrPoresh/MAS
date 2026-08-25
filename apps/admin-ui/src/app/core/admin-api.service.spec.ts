@@ -37,6 +37,71 @@ describe('AdminApiService', () => {
     request.flush({ tenant_id: 'tenant-a', items: [], next_after_user_id: null });
   });
 
+  it('uses the bounded indexed email-prefix user search contract', () => {
+    api.searchUsers('customer+', 25).subscribe();
+
+    const request = http.expectOne(
+      '/api/v1/admin/users?limit=25&email_prefix=customer%2B',
+    );
+    expect(request.request.method).toBe('GET');
+    expect(request.request.params.has('after_user_id')).toBe(false);
+    request.flush({ tenant_id: 'tenant-a', items: [], next_after_user_id: null });
+  });
+
+  it('uses bounded user profile and active mutation routes', () => {
+    api.getUser('user/1').subscribe();
+    const get = http.expectOne('/api/v1/admin/users/user%2F1');
+    expect(get.request.method).toBe('GET');
+    get.flush({});
+
+    const profile = {
+      country: 'PL', roles: ['vip'], turnover: '10', total_deposit: '5',
+      expected_revision: 3,
+    };
+    api.replaceUserProfile('user/1', profile, 'profile-key').subscribe();
+    const replace = http.expectOne('/api/v1/admin/users/user%2F1/profile');
+    expect(replace.request.method).toBe('POST');
+    expect(replace.request.body).toEqual(profile);
+    expect(replace.request.headers.get('Idempotency-Key')).toBe('profile-key');
+    replace.flush({ receipt: {}, user: null });
+
+    api.setUserActive('user/1', false, 4, 'active-key').subscribe();
+    const active = http.expectOne('/api/v1/admin/users/user%2F1/active');
+    expect(active.request.method).toBe('POST');
+    expect(active.request.body).toEqual({ active: false, expected_revision: 4 });
+    expect(active.request.headers.get('Idempotency-Key')).toBe('active-key');
+    active.flush({ receipt: {}, user: null });
+  });
+
+  it('sends only allowlisted conversation filters and the opaque cursor', () => {
+    api.listConversations({ cursor: 'opaque', limit: 25,
+      email: 'user@example.test', userId: 'user-1', conversationId: 'conversation-1',
+      requiresOperator: true, preferredLanguage: 'pl',
+      sortBy: 'updated_at', sortDirection: 'desc' }).subscribe();
+
+    const request = http.expectOne((candidate) =>
+      candidate.url === '/api/v1/admin/conversations' &&
+      candidate.params.get('cursor') === 'opaque' &&
+      candidate.params.get('email') === 'user@example.test' &&
+      candidate.params.get('user_id') === 'user-1' &&
+      candidate.params.get('conversation_id') === 'conversation-1' &&
+      candidate.params.get('requires_operator') === 'true' &&
+      candidate.params.get('preferred_language') === 'pl' &&
+      candidate.params.get('sort_by') === 'updated_at' &&
+      candidate.params.get('sort_direction') === 'desc');
+    expect(request.request.method).toBe('GET');
+    expect(request.request.params.has('after_conversation_id')).toBe(false);
+    request.flush({ tenant_id: 'tenant-a', items: [], sort_by: 'updated_at',
+      sort_direction: 'desc', next_cursor: null });
+  });
+
+  it('loads the tenant-scoped worker snapshot with an allowlisted window', () => {
+    api.getWorkerOperations('1h').subscribe();
+    const request = http.expectOne('/api/v1/admin/operations/worker?window=1h');
+    expect(request.request.method).toBe('GET');
+    request.flush({});
+  });
+
   it('uses the backend keyset names for promotion pages', () => {
     api.listPromotions('promo-a', 25).subscribe();
 

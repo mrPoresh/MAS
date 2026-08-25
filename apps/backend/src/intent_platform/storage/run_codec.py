@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from enum import Enum
+
+from pydantic import BaseModel
 
 from intent_platform.application.reply_delivery import PreparedDeliveryRun
 from intent_platform.application.run_audit import RunAudit
+from intent_platform.application.verified_reply_delivery import (
+    PreparedVerifiedResponseDelivery,
+)
 from intent_platform.domain.assembly import ActionCommitBoundary, ActiveRunFence
 from intent_platform.domain.context import (
     ActionBindingLock,
@@ -26,16 +31,24 @@ from intent_platform.observability.context import decode_optional_trace_context
 from intent_platform.storage.run_models import RunRecord, SealedTurnRecord
 
 
-def run_document_payload(record: RunRecord) -> dict[str, object]:
+def run_document_payload(
+    record: RunRecord,
+    *,
+    _allow_legacy_mixed_precision: bool = False,
+) -> dict[str, object]:
     if not isinstance(record, RunRecord):
         raise TypeError("run codec requires a strict RunRecord")
     if record.schema_version != "2.0":
         raise TypeError("legacy run records are read-only inspection artifacts")
+    if not _allow_legacy_mixed_precision:
+        _require_bson_stable_delivery_mirror(record)
     values = record.model_dump(mode="python")
     if record.trace_context is not None:
         values["trace_context"] = record.trace_context.model_dump(mode="python")
     if record.prepared_delivery is not None:
         values["prepared_delivery"] = record.prepared_delivery.model_dump_json()
+    if record.verified_delivery is not None:
+        values["verified_delivery"] = record.verified_delivery.model_dump_json()
     if record.receipt is not None:
         values["receipt"] = record.receipt.model_dump_json()
     payload = _document_value(values)
@@ -111,13 +124,61 @@ def run_record_from_document(payload: Mapping[str, object]) -> RunRecord:
     prepared_delivery = values.get("prepared_delivery")
     if prepared_delivery is not None:
         values["prepared_delivery"] = _prepared_delivery_from_value(prepared_delivery)
+    verified_delivery = values.get("verified_delivery")
+    if verified_delivery is not None:
+        values["verified_delivery"] = _verified_delivery_from_value(verified_delivery)
     receipt = values.get("receipt")
     if receipt is not None:
         values["receipt"] = _receipt_from_value(receipt)
     audit = values.get("audit")
     if audit is not None:
         values["audit"] = _audit_from_value(audit)
+    _repair_legacy_json_delivery_mirror(values)
     return RunRecord.model_validate(values)
+
+
+def ceil_to_bson_millisecond(value: datetime) -> datetime:
+    """Return one UTC clock value that MongoDB can persist without truncation.
+
+    BSON datetimes have millisecond precision.  Rounding a trusted clock forward
+    before artifacts and their fingerprints are created keeps mixed BSON fields
+    and strict JSON delivery bundles byte-for-byte reconstructible while never
+    moving an observed instant backwards.
+    """
+
+    if not isinstance(value, datetime):
+        raise TypeError("MongoDB clock value must be a datetime")
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("MongoDB clock value must be timezone-aware")
+    observed = value.astimezone(UTC)
+    remainder = observed.microsecond % 1_000
+    if remainder == 0:
+        return observed
+    return observed + timedelta(microseconds=1_000 - remainder)
+
+
+def is_bson_projection_of(stored: BaseModel, exact: BaseModel) -> bool:
+    """Return true only for MongoDB's exact millisecond projection of a model."""
+
+    return stored.model_dump(mode="python") == _bson_projection(
+        exact.model_dump(mode="python")
+    )
+
+
+def delivery_mirror_is_bson_stable(record: RunRecord) -> bool:
+    """Report whether BSON can persist every JSON-mirrored launch field exactly."""
+
+    delivery = record.prepared_delivery
+    verified = record.verified_delivery
+    if delivery is None and verified is None:
+        return True
+    commit = record.fence.action_commit
+    if record.command is None or record.reply_plan is None or commit is None:
+        return False
+    return all(
+        _is_bson_stable(item)
+        for item in (record.context, commit, record.command, record.reply_plan)
+    )
 
 
 def _decode_trace(values: dict[str, object]) -> None:
@@ -183,6 +244,102 @@ def _prepared_delivery_from_value(value: object) -> PreparedDeliveryRun:
     if not isinstance(value, str):
         raise TypeError("stored prepared delivery must be strict contract JSON")
     return PreparedDeliveryRun.model_validate_json(value, strict=True)
+
+
+def _verified_delivery_from_value(value: object) -> PreparedVerifiedResponseDelivery:
+    if isinstance(value, PreparedVerifiedResponseDelivery):
+        return value
+    if not isinstance(value, str):
+        raise TypeError("stored verified delivery must be strict contract JSON")
+    return PreparedVerifiedResponseDelivery.model_validate_json(value, strict=True)
+
+
+def _require_bson_stable_delivery_mirror(record: RunRecord) -> None:
+    """Refuse a mixed BSON/JSON bundle whose shared clocks would diverge at rest."""
+
+    if not delivery_mirror_is_bson_stable(record):
+        raise TypeError(
+            "delivery run shared timestamps must use MongoDB millisecond precision"
+        )
+
+
+def _repair_legacy_json_delivery_mirror(values: dict[str, object]) -> None:
+    """Read old mixed-precision records without weakening their exact bundle.
+
+    Older writers put the outer launch fields in BSON but the complete delivery
+    bundle in strict JSON. MongoDB truncated only the BSON side.  The strict JSON
+    bundle remains authoritative only when every mirrored outer value is exactly
+    its BSON-millisecond projection; any other difference is left untouched and
+    the final RunRecord validation fails closed.
+    """
+
+    verified = values.get("verified_delivery")
+    prepared = values.get("prepared_delivery")
+    if isinstance(verified, PreparedVerifiedResponseDelivery):
+        nested_context = verified.context
+        nested_commit = verified.commit
+        nested_command = verified.command
+        nested_plan = verified.reply_plan
+    elif isinstance(prepared, PreparedDeliveryRun):
+        nested_context = prepared.child_context
+        nested_commit = prepared.commit
+        nested_command = prepared.command
+        nested_plan = prepared.reply_plan
+    else:
+        return
+
+    context = values.get("context")
+    fence = values.get("fence")
+    command = values.get("command")
+    plan = values.get("reply_plan")
+    if (
+        not isinstance(context, RunContext)
+        or not isinstance(fence, ActiveRunFence)
+        or fence.action_commit is None
+        or not isinstance(command, ActionCommand)
+        or not isinstance(plan, ReplyPlan)
+    ):
+        return
+    mirrors = (
+        (context, nested_context),
+        (fence.action_commit, nested_commit),
+        (command, nested_command),
+        (plan, nested_plan),
+    )
+    if all(left == right for left, right in mirrors):
+        return
+    if not all(_bson_equivalent(left, right) for left, right in mirrors):
+        return
+
+    values["context"] = nested_context
+    values["fence"] = fence.model_copy(update={"action_commit": nested_commit})
+    values["command"] = nested_command
+    values["reply_plan"] = nested_plan
+
+
+def _is_bson_stable(value: BaseModel) -> bool:
+    dumped = value.model_dump(mode="python")
+    return dumped == _bson_projection(dumped)
+
+
+def _bson_equivalent(left: BaseModel, right: BaseModel) -> bool:
+    # `left` is the BSON projection read from MongoDB; accepting two arbitrary
+    # precise values that merely land in the same millisecond would let a
+    # tampered outer record borrow the nested bundle's provenance.
+    return is_bson_projection_of(left, right)
+
+
+def _bson_projection(value: object) -> object:
+    """Model the exact datetime precision loss performed by BSON encoding."""
+
+    if isinstance(value, datetime):
+        observed = value.astimezone(UTC)
+        return observed.replace(microsecond=observed.microsecond // 1_000 * 1_000)
+    if isinstance(value, Mapping):
+        return {str(key): _bson_projection(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return tuple(_bson_projection(item) for item in value)
+    return value
 
 
 def _receipt_from_value(value: object) -> ExecutionReceipt:

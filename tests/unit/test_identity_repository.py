@@ -80,15 +80,29 @@ class FakeCollection:
         ]
         sort = kwargs.get("sort")
         if sort is not None:
-            if sort != [("user_id", 1)]:
+            if sort not in (
+                [("user_id", 1)],
+                [("email_normalized", 1), ("user_id", 1)],
+            ):
                 raise AssertionError(f"unexpected sort contract: {sort!r}")
-            matches.sort(key=lambda document: str(document["user_id"]))
+            fields = tuple(str(item[0]) for item in sort)
+            matches.sort(
+                key=lambda document: tuple(str(document[field]) for field in fields)
+            )
         return matches[:limit] if limit else matches
 
 
 def _matches_query_value(actual: object, expected: object) -> bool:
     if isinstance(expected, dict):
-        return set(expected) == {"$gt"} and isinstance(actual, str) and actual > expected["$gt"]
+        if not isinstance(actual, str):
+            return False
+        return all(
+            (operator == "$gt" and actual > boundary)
+            or (operator == "$gte" and actual >= boundary)
+            or (operator == "$lt" and actual < boundary)
+            for operator, boundary in expected.items()
+            if isinstance(boundary, str)
+        ) and all(operator in {"$gt", "$gte", "$lt"} for operator in expected)
     return actual == expected
 
 
@@ -240,6 +254,39 @@ class MongoUserIdentityRepositoryTests(unittest.TestCase):
         seed_user(inactive_collection, user(is_active=False))
         with self.assertRaises(InactiveUser):
             inactive_repository.get_active_by_id("user-1")
+        self.assertFalse(inactive_repository.get_by_id("user-1").is_active)
+
+    def test_searches_one_bounded_tenant_email_prefix_with_stable_order(self) -> None:
+        seed_user(self.collection, user(user_id="user-2", email="beta@example.com"))
+        seed_user(self.collection, user(user_id="user-1", email="Alpha@example.com"))
+        seed_user(
+            self.collection,
+            user(
+                tenant_id="tenant-b",
+                user_id="user-3",
+                email="alpine@example.com",
+            ),
+        )
+
+        result = self.repository.search_by_email_prefix(email_prefix=" ALP ", limit=25)
+
+        self.assertEqual("alp", result.email_prefix)
+        self.assertEqual(["user-1"], [item.user_id for item in result.items])
+        self.assertEqual(
+            {
+                "tenant_id": "tenant-a",
+                "email_normalized": {"$gte": "alp", "$lt": "alp\uffff"},
+            },
+            self.collection.find_queries[-1],
+        )
+        for invalid in ("", {"$ne": ""}, "a" * 129):
+            with self.subTest(invalid=invalid), self.assertRaises(InvalidLookupKey):
+                self.repository.search_by_email_prefix(
+                    email_prefix=invalid,  # type: ignore[arg-type]
+                    limit=25,
+                )
+        with self.assertRaises(InvalidLookupKey):
+            self.repository.search_by_email_prefix(email_prefix="a", limit=26)
 
     def test_fails_closed_if_storage_contains_duplicate_email(self) -> None:
         first = user_document_payload(user())

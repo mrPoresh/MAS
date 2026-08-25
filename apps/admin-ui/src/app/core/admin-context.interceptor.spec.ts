@@ -61,6 +61,23 @@ describe('adminContextInterceptor', () => {
     request.flush({ receipt: null, version: null });
   });
 
+  it('uses the dedicated ingress credential only for ingress routes', () => {
+    session.setBearerToken('admin-token');
+    session.setIngressBearerToken('ingress-token');
+    session.setTenant('tenant-a');
+
+    client.post('/api/v1/ingress/messages', {}).subscribe();
+    const ingress = http.expectOne('/api/v1/ingress/messages');
+    expect(ingress.request.headers.get('Authorization')).toBe('Bearer ingress-token');
+    expect(ingress.request.headers.get('X-MAS-Tenant-ID')).toBe('tenant-a');
+    ingress.flush({ disposition: 'accepted' });
+
+    client.get('/api/v1/admin/users').subscribe();
+    const admin = http.expectOne('/api/v1/admin/users');
+    expect(admin.request.headers.get('Authorization')).toBe('Bearer admin-token');
+    admin.flush({ tenant_id: 'tenant-a', items: [], next_after_user_id: null });
+  });
+
   it('does not leak session headers outside the configured API base', () => {
     session.setBearerToken('token-value');
     session.setTenant('tenant-a');

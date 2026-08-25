@@ -29,6 +29,7 @@ from intent_platform.application.run_audit import (
 from intent_platform.application.run_inspection import (
     CommandSummary,
     ConversationDetail,
+    ConversationListSpec,
     ConversationPage,
     ReceiptSummary,
     RunInspection,
@@ -200,10 +201,11 @@ class _InspectionReader:
         self,
         *,
         tenant_id: str,
-        after_conversation_id: str | None,
+        spec: ConversationListSpec,
+        cursor: str | None,
         limit: int,
     ) -> ConversationPage:
-        del tenant_id, after_conversation_id, limit
+        del tenant_id, spec, cursor, limit
         raise AssertionError("audit replay cannot list business conversations")
 
     def get_conversation(

@@ -7,6 +7,10 @@ from contextlib import AbstractContextManager
 from datetime import timedelta
 from typing import Any, Self
 
+from intent_platform.application.default_action_policies import (
+    DefaultActingScenarioRepository,
+    default_action_dependency_lock,
+)
 from intent_platform.application.reply_delivery import build_reply_plan
 from intent_platform.application.run_launch_worker import (
     RunConversation,
@@ -1362,6 +1366,59 @@ class WorkerOverMongoTests(unittest.TestCase):
                 update={"trace_context": stored.trace_context.child()}
             ).canonical_fingerprint(),
         )
+
+    def test_worker_atomically_records_direct_verified_store_reply_and_outbox_command(self) -> None:
+        database = _Database()
+        _seed(database)
+        repository = _repository(database)
+
+        class _Conversations:
+            def conversation_for(
+                self,
+                *,
+                tenant_id: str,
+                conversation_id: str,
+            ) -> RunConversation:
+                return RunConversation(
+                    subject=RunSubject(
+                        tenant_id=tenant_id,
+                        subject_id="user-1",
+                        revision=7,
+                    ),
+                    language="ru",
+                    clarification_episode=ClarificationEpisodeState(),
+                )
+
+        worker = RunLaunchWorker(
+            repository,
+            launcher=TurnRunLauncher(
+                runtimes=_RuntimeFactory(DefaultActingScenarioRepository()),
+                dependency_lock_factory=lambda *, tenant_id: default_action_dependency_lock(
+                    tenant_id=tenant_id
+                ),
+                revisions=_ScriptedRevisions(2),
+            ),
+            conversations=_Conversations(),
+            budgets=_Budgets(),
+            clock=lambda: NOW,
+            worker_id="worker-1",
+            lease_duration=LEASE,
+        )
+
+        outcome = worker.process_once(NOW)
+
+        assert outcome.run_id is not None
+        stored = repository.get_run(run_id=outcome.run_id)
+        assert stored is not None
+        self.assertEqual(RunStatus.COMMAND_READY, stored.fence.status)
+        self.assertIsNotNone(stored.verified_delivery)
+        self.assertIsNone(stored.prepared_delivery)
+        assert stored.command is not None and stored.verified_delivery is not None
+        self.assertEqual(ActionName.STORE_REPLY, stored.command.action)
+        self.assertEqual(stored.command, stored.verified_delivery.command)
+        self.assertEqual(1, len(database["action_commands"].documents))
+        outbox = outbox_entry_from_document(database["action_commands"].documents[0])
+        self.assertEqual(stored.command, outbox.command)
 
 
 def _default_lock(*, tenant_id):  # type: ignore[no-untyped-def]

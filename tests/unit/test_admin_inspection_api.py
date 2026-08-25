@@ -9,8 +9,12 @@ from intent_platform.api.settings import AppSettings, RuntimeEnvironment
 from intent_platform.application.run_audit import RunAudit, UnderstandingAudit
 from intent_platform.application.run_inspection import (
     ConversationDetail,
+    ConversationListCursor,
+    ConversationListSpec,
     ConversationMessage,
     ConversationPage,
+    ConversationSortDirection,
+    ConversationSortField,
     ConversationSummary,
     ReplyDeliveryStatus,
     ReplyDeliverySummary,
@@ -21,6 +25,7 @@ from intent_platform.application.run_inspection import (
     RunInspectionServiceError,
     RunInspectionUnavailable,
     RunSummary,
+    encode_conversation_cursor,
 )
 from intent_platform.domain.enums import RunStatus
 
@@ -34,6 +39,7 @@ def _summary(tenant_id: str = "tenant-a") -> ConversationSummary:
         tenant_id=tenant_id,
         conversation_id=CONVERSATION,
         user_id="user-1",
+        user_email="user@example.test",
         preferred_language="ru",
         revision=4,
         last_message_sequence=2,
@@ -62,25 +68,43 @@ def _inspection(tenant_id: str = "tenant-a") -> RunInspection:
 
 class _InspectionService:
     def __init__(self) -> None:
-        self.list_calls: list[tuple[str, str | None, int]] = []
+        self.list_calls: list[tuple[str, ConversationListSpec, str | None, int]] = []
         self.conversation_calls: list[tuple[str, str]] = []
         self.run_calls: list[tuple[str, str]] = []
         self.error: Exception | None = None
+        self.messages_has_more = False
+        self.turns_has_more = False
+        self.runs_has_more = False
 
     def list_conversations(
         self,
         *,
         tenant_id: str,
-        after_conversation_id: str | None,
+        spec: ConversationListSpec,
+        cursor: str | None,
         limit: int,
     ) -> ConversationPage:
-        self.list_calls.append((tenant_id, after_conversation_id, limit))
+        self.list_calls.append((tenant_id, spec, cursor, limit))
         if self.error is not None:
             raise self.error
+        next_cursor = encode_conversation_cursor(
+            ConversationListCursor(
+                tenant_id=tenant_id,
+                query_fingerprint=spec.canonical_fingerprint(),
+                sort_by=spec.sort_by,
+                sort_direction=spec.sort_direction,
+                conversation_id=CONVERSATION,
+                updated_at=(
+                    NOW if spec.sort_by == ConversationSortField.UPDATED_AT else None
+                ),
+            )
+        )
         return ConversationPage(
             tenant_id=tenant_id,
             items=(_summary(tenant_id),),
-            next_after_conversation_id=CONVERSATION,
+            sort_by=spec.sort_by,
+            sort_direction=spec.sort_direction,
+            next_cursor=next_cursor,
         )
 
     def get_conversation(
@@ -117,6 +141,9 @@ class _InspectionService:
                     created_at=NOW,
                 ),
             ),
+            messages_has_more=self.messages_has_more,
+            turns_has_more=self.turns_has_more,
+            runs_has_more=self.runs_has_more,
         )
 
     def get_run(self, *, tenant_id: str, run_id: str) -> RunInspection:
@@ -152,18 +179,71 @@ class AdminInspectionApiTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.client.close()
 
-    def test_the_list_uses_the_authenticated_tenant_and_keyset_names(self) -> None:
+    def test_the_list_uses_authenticated_scope_strict_filters_and_allowlisted_order(
+        self,
+    ) -> None:
         response = self.client.get(
             "/v1/admin/conversations",
-            params={"limit": 10, "after_conversation_id": "conversation-0"},
+            params={
+                "limit": 10,
+                "cursor": "opaque_cursor_1",
+                "email": " User@Example.TEST ",
+                "user_id": "user-1",
+                "conversation_id": CONVERSATION,
+                "requires_operator": "true",
+                "preferred_language": "ru",
+                "sort_by": "conversation_id",
+                "sort_direction": "asc",
+            },
         )
 
         self.assertEqual(200, response.status_code, response.text)
         body = response.json()
         self.assertEqual("tenant-a", body["tenant_id"])
         self.assertTrue(body["items"][0]["requires_operator"])
-        self.assertEqual(CONVERSATION, body["next_after_conversation_id"])
-        self.assertEqual([("tenant-a", "conversation-0", 10)], self.service.list_calls)
+        self.assertEqual("user@example.test", body["items"][0]["user_email"])
+        self.assertIsInstance(body["next_cursor"], str)
+        tenant_id, spec, cursor, limit = self.service.list_calls[0]
+        self.assertEqual("tenant-a", tenant_id)
+        self.assertEqual("user@example.test", spec.email)
+        self.assertEqual("user-1", spec.user_id)
+        self.assertEqual(CONVERSATION, spec.conversation_id)
+        self.assertTrue(spec.requires_operator)
+        self.assertEqual("ru", spec.preferred_language)
+        self.assertEqual(ConversationSortField.CONVERSATION_ID, spec.sort_by)
+        self.assertEqual(ConversationSortDirection.ASC, spec.sort_direction)
+        self.assertEqual("opaque_cursor_1", cursor)
+        self.assertEqual(10, limit)
+
+    def test_default_list_order_is_latest_first(self) -> None:
+        response = self.client.get("/v1/admin/conversations")
+
+        self.assertEqual(200, response.status_code, response.text)
+        spec = self.service.list_calls[0][1]
+        self.assertEqual(ConversationSortField.UPDATED_AT, spec.sort_by)
+        self.assertEqual(ConversationSortDirection.DESC, spec.sort_direction)
+
+    def test_email_is_exact_only_and_global_email_sort_is_not_accepted(self) -> None:
+        for params in (
+            {"sort_by": "email"},
+            {"email": "not-an-email"},
+            {"after_conversation_id": "legacy-cursor"},
+            {"unknown_filter": "value"},
+        ):
+            with self.subTest(params=params):
+                response = self.client.get("/v1/admin/conversations", params=params)
+                self.assertEqual(422, response.status_code, response.text)
+        self.assertEqual([], self.service.list_calls)
+
+    def test_malformed_or_oversized_cursor_is_rejected_before_the_service(self) -> None:
+        for cursor in ("not+urlsafe", "a" * 1_025):
+            with self.subTest(cursor=cursor[:20]):
+                response = self.client.get(
+                    "/v1/admin/conversations",
+                    params={"cursor": cursor},
+                )
+                self.assertEqual(422, response.status_code, response.text)
+        self.assertEqual([], self.service.list_calls)
 
     def test_an_out_of_range_limit_is_refused_before_the_service(self) -> None:
         for limit in (0, 101):
@@ -185,7 +265,19 @@ class AdminInspectionApiTests(unittest.TestCase):
         self.assertEqual("inbound", body["messages"][0]["direction"])
         self.assertEqual("run-1", body["runs"][0]["run_id"])
         self.assertEqual("missing", body["runs"][0]["delivery"]["status"])
+        self.assertFalse(body["messages_has_more"])
+        self.assertFalse(body["turns_has_more"])
+        self.assertFalse(body["runs_has_more"])
         self.assertEqual([("tenant-a", CONVERSATION)], self.service.conversation_calls)
+
+    def test_openapi_exposes_each_conversation_truncation_field(self) -> None:
+        schema = self.client.get("/openapi.json").json()["components"]["schemas"][
+            "ConversationDetail"
+        ]
+
+        for field in ("messages_has_more", "turns_has_more", "runs_has_more"):
+            self.assertIn(field, schema["properties"])
+            self.assertIn(field, schema["required"])
 
     def test_a_run_exposes_every_stage_the_inspector_must_show(self) -> None:
         response = self.client.get("/v1/admin/runs/run-1")
@@ -218,6 +310,7 @@ class AdminInspectionApiTests(unittest.TestCase):
             RunInspectionRejected(leak): (400, "admin_inspection_rejected"),
             RunInspectionUnavailable(leak): (503, "admin_inspection_unavailable"),
             RunInspectionServiceError(leak): (500, "admin_inspection_failed"),
+            RuntimeError(leak): (500, "admin_inspection_failed"),
         }
         for error, (expected_status, expected_code) in cases.items():
             with self.subTest(error=type(error).__name__):

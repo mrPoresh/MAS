@@ -15,6 +15,7 @@ from .tenant import assert_tenant_scope
 
 _LOCAL_PART = re.compile(r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+$")
 _DOMAIN_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_EMAIL_PREFIX = re.compile(r"^[a-z0-9!#$%&'*+/=?^_`{|}~.@-]{1,128}$")
 
 
 def normalize_email(value: object) -> str:
@@ -53,6 +54,17 @@ def _normalize_country(value: object) -> str:
     return value.strip().upper()
 
 
+def normalize_email_prefix(value: object) -> str:
+    """Normalize a bounded indexed email prefix without accepting Mongo syntax."""
+
+    if not isinstance(value, str):
+        raise ValueError("email prefix must be a string")
+    candidate = unicodedata.normalize("NFKC", value.strip()).casefold()
+    if _EMAIL_PREFIX.fullmatch(candidate) is None:
+        raise ValueError("email prefix has invalid shape")
+    return candidate
+
+
 NormalizedEmail = Annotated[
     str,
     BeforeValidator(normalize_email),
@@ -70,6 +82,11 @@ RoleCode = Annotated[
 NonNegativeAmount = Annotated[
     Decimal,
     Field(ge=Decimal("0"), max_digits=24, decimal_places=8),
+]
+EmailSearchPrefix = Annotated[
+    str,
+    BeforeValidator(normalize_email_prefix),
+    StringConstraints(min_length=1, max_length=128),
 ]
 
 
@@ -94,6 +111,42 @@ class UserRecord(ContractModel):
             raise ValueError("user roles must be unique")
         if self.updated_at < self.created_at:
             raise ValueError("updated_at cannot precede created_at")
+        return self
+
+
+class UserProfileReplacement(ContractModel):
+    """The complete mutable profile; identity, active state, and clocks are immutable here."""
+
+    country: CountryCode
+    roles: Annotated[tuple[RoleCode, ...], Field(max_length=32)] = ()
+    turnover: NonNegativeAmount = Decimal("0")
+    total_deposit: NonNegativeAmount = Decimal("0")
+
+    @model_validator(mode="after")
+    def validate_profile(self) -> UserProfileReplacement:
+        if len(self.roles) != len(set(self.roles)):
+            raise ValueError("user profile roles must be unique")
+        return self
+
+
+class UserSearchResult(ContractModel):
+    """One bounded, tenant-scoped email-prefix result in deterministic order."""
+
+    tenant_id: OpaqueId
+    email_prefix: EmailSearchPrefix
+    items: Annotated[tuple[UserRecord, ...], Field(max_length=25)]
+
+    @model_validator(mode="after")
+    def validate_result(self) -> UserSearchResult:
+        if any(item.tenant_id != self.tenant_id for item in self.items):
+            raise ValueError("user search contains a cross-tenant record")
+        keys = tuple((item.email, item.user_id) for item in self.items)
+        if len(keys) != len(set(keys)):
+            raise ValueError("user search contains duplicate users")
+        if keys != tuple(sorted(keys)):
+            raise ValueError("user search must be ordered by email and user_id")
+        if any(not item.email.startswith(self.email_prefix) for item in self.items):
+            raise ValueError("user search contains an email outside its prefix")
         return self
 
 

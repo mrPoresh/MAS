@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import secrets
 import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -12,6 +13,11 @@ from intent_platform.application.turn_worker import (
     TurnAssemblyRepository,
     TurnAssemblyTickDisposition,
     TurnAssemblyWorker,
+)
+from intent_platform.application.worker_operations import (
+    WorkerHeartbeatSink,
+    WorkerHeartbeatState,
+    WorkerRuntimeHeartbeat,
 )
 from intent_platform.observability import (
     FlowRecorder,
@@ -24,6 +30,7 @@ from intent_platform.observability import (
     set_flow_recorder,
 )
 from intent_platform.storage.mongo_ingress import MongoIngressRepository
+from intent_platform.storage.run_codec import ceil_to_bson_millisecond
 
 from .settings import WorkerSettings
 
@@ -78,12 +85,14 @@ class ProcessorFactory(Protocol):
 
 
 MongoClientFactory = Callable[..., _SharedMongoClient]
+HeartbeatSinkFactory = Callable[[object], WorkerHeartbeatSink]
 _LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
 _PROCESSOR_STAGES = {
     "TurnAssemblyWorker": "assemble",
     "RunLaunchWorker": "launch",
     "ActionOutboxWorker": "execute",
 }
+_HEARTBEAT_TTL = timedelta(hours=24)
 
 
 def _processor_stage(processor: TurnProcessor) -> str:
@@ -105,6 +114,8 @@ class WorkerRuntime:
         sleeper: Sleeper,
         logger: logging.Logger,
         flow_recorder: FlowRecorder | None = None,
+        heartbeat_sink: WorkerHeartbeatSink | None = None,
+        instance_id: str | None = None,
     ) -> None:
         # A tenant may own several ticks (assembly, run launch, dispatch), but no
         # tick may exist outside the allowlist and no allowlisted tenant may be
@@ -121,6 +132,11 @@ class WorkerRuntime:
         self._sleeper = sleeper
         self._logger = logger
         self._flow_recorder = flow_recorder
+        self._heartbeat_sink = heartbeat_sink
+        self._instance_id = instance_id or secrets.token_hex(16)
+        self._heartbeats: dict[str, WorkerRuntimeHeartbeat] = {}
+        self._heartbeat_failure_reported = False
+        self._terminal_heartbeat_recorded = False
         self._closed = False
 
     @property
@@ -131,13 +147,41 @@ class WorkerRuntime:
         if self._closed:
             raise RuntimeError("worker runtime is closed")
         observed_at = self._clock()
+        self._ensure_heartbeats(observed_at)
         outcomes: list[WorkerTick] = []
         for tenant_id, processor in self._processors:
             tick_started = time.monotonic()
-            outcome = processor.process_once(observed_at)
+            processor_stage = _processor_stage(processor)
+            self._heartbeat_tick_started(
+                tenant_id,
+                stage=processor_stage,
+            )
+            try:
+                outcome = processor.process_once(observed_at)
+            except Exception:
+                self._record_terminal_heartbeats(
+                    state=WorkerHeartbeatState.FAILED,
+                    reason_code="worker_cycle_failed",
+                    observed_at=self._safe_heartbeat_now(
+                        self._heartbeat_floor(observed_at)
+                    ),
+                )
+                raise
             if outcome.tenant_id != tenant_id:
+                self._record_terminal_heartbeats(
+                    state=WorkerHeartbeatState.FAILED,
+                    reason_code="worker_cycle_failed",
+                    observed_at=self._safe_heartbeat_now(
+                        self._heartbeat_floor(observed_at)
+                    ),
+                )
                 raise RuntimeError("worker outcome crossed its configured tenant scope")
             outcomes.append(outcome)
+            self._heartbeat_tick_finished(
+                tenant_id,
+                stage=processor_stage,
+                status=outcome.disposition.value,
+            )
             log_tick = (
                 self._logger.debug
                 if outcome.disposition.value == TurnAssemblyTickDisposition.IDLE.value
@@ -149,7 +193,6 @@ class WorkerRuntime:
                 outcome.disposition.value,
             )
             if self._flow_recorder is not None:
-                processor_stage = _processor_stage(processor)
                 self._flow_recorder.emit(
                     event=f"worker.{processor_stage}.tick.finished",
                     stage=processor_stage,
@@ -214,11 +257,188 @@ class WorkerRuntime:
     def close(self) -> None:
         if self._closed:
             return
+        heartbeat_floor = (
+            max(item.updated_at for item in self._heartbeats.values())
+            if self._heartbeats
+            else None
+        )
+        self._record_terminal_heartbeats(
+            state=WorkerHeartbeatState.STOPPED,
+            reason_code="worker_stopped",
+            observed_at=self._safe_heartbeat_now(heartbeat_floor),
+        )
         self._closed = True
         try:
             self._client.close()
         except Exception:
             self._logger.error("worker_client_close_failed")
+
+    def _ensure_heartbeats(self, observed_at: datetime) -> None:
+        if self._heartbeat_sink is None or self._heartbeats:
+            return
+        for tenant_id in self._settings.worker_tenants:
+            try:
+                heartbeat = WorkerRuntimeHeartbeat(
+                    tenant_id=tenant_id,
+                    worker_id=self._settings.worker_id,
+                    instance_id=self._instance_id,
+                    environment=self._settings.env,
+                    state=WorkerHeartbeatState.RUNNING,
+                    started_at=observed_at,
+                    updated_at=observed_at,
+                    expires_at=observed_at + _HEARTBEAT_TTL,
+                    poll_seconds=self._settings.worker_poll_seconds,
+                    lease_seconds=self._settings.worker_lease_seconds,
+                    action_path_enabled=self._settings.worker_action_path_enabled,
+                )
+                self._heartbeats[tenant_id] = heartbeat
+                self._write_heartbeat(heartbeat)
+            except Exception:
+                self._report_heartbeat_failure()
+
+    def _heartbeat_tick_started(
+        self,
+        tenant_id: str,
+        *,
+        stage: str,
+    ) -> None:
+        heartbeat = self._heartbeats.get(tenant_id)
+        if heartbeat is None:
+            return
+        try:
+            if heartbeat.current_stage is not None:
+                raise RuntimeError("worker heartbeat stage changed unexpectedly")
+            observed_at = self._safe_heartbeat_now(heartbeat.updated_at)
+            updated = heartbeat.model_copy(
+                update={
+                    "state": WorkerHeartbeatState.RUNNING,
+                    "updated_at": observed_at,
+                    "expires_at": observed_at + _HEARTBEAT_TTL,
+                    "current_stage": stage,
+                    "last_tick_started_at": observed_at,
+                    "last_tick_finished_at": None,
+                    "reason_code": None,
+                }
+            )
+            updated = WorkerRuntimeHeartbeat.model_validate(
+                updated.model_dump(mode="python"),
+                strict=True,
+            )
+            self._heartbeats[tenant_id] = updated
+            self._write_heartbeat(updated)
+        except Exception:
+            self._report_heartbeat_failure()
+
+    def _heartbeat_tick_finished(
+        self,
+        tenant_id: str,
+        *,
+        stage: str,
+        status: str,
+    ) -> None:
+        heartbeat = self._heartbeats.get(tenant_id)
+        if heartbeat is None:
+            return
+        try:
+            if heartbeat.current_stage != stage:
+                raise RuntimeError("worker heartbeat stage changed unexpectedly")
+            observed_at = self._safe_heartbeat_now(heartbeat.updated_at)
+            updated = heartbeat.model_copy(
+                update={
+                    "state": WorkerHeartbeatState.RUNNING,
+                    "updated_at": observed_at,
+                    "expires_at": observed_at + _HEARTBEAT_TTL,
+                    "current_stage": None,
+                    "last_status": status,
+                    "last_tick_finished_at": observed_at,
+                    "reason_code": None,
+                }
+            )
+            updated = WorkerRuntimeHeartbeat.model_validate(
+                updated.model_dump(mode="python"),
+                strict=True,
+            )
+            self._heartbeats[tenant_id] = updated
+            self._write_heartbeat(updated)
+        except Exception:
+            self._report_heartbeat_failure()
+
+    def _record_terminal_heartbeats(
+        self,
+        *,
+        state: WorkerHeartbeatState,
+        reason_code: str,
+        observed_at: datetime,
+    ) -> None:
+        if (
+            self._heartbeat_sink is None
+            or not self._heartbeats
+            or self._terminal_heartbeat_recorded
+        ):
+            return
+        self._terminal_heartbeat_recorded = True
+        for tenant_id, heartbeat in tuple(self._heartbeats.items()):
+            try:
+                updated = heartbeat.model_copy(
+                    update={
+                        "state": state,
+                        "updated_at": observed_at,
+                        "expires_at": observed_at + _HEARTBEAT_TTL,
+                        "current_stage": None,
+                        "reason_code": reason_code,
+                    }
+                )
+                updated = WorkerRuntimeHeartbeat.model_validate(
+                    updated.model_dump(mode="python"),
+                    strict=True,
+                )
+                self._heartbeats[tenant_id] = updated
+                self._write_heartbeat(updated)
+            except Exception:
+                self._report_heartbeat_failure()
+
+    def _write_heartbeat(self, heartbeat: WorkerRuntimeHeartbeat) -> None:
+        if self._heartbeat_sink is None:
+            return
+        self._heartbeat_sink.write(heartbeat)
+
+    def _safe_heartbeat_now(self, floor: datetime | None) -> datetime:
+        try:
+            observed_at = self._clock()
+            if (
+                not isinstance(observed_at, datetime)
+                or observed_at.tzinfo is None
+                or observed_at.utcoffset() is None
+            ):
+                raise ValueError("heartbeat clock must be timezone-aware")
+            normalized = observed_at.astimezone(UTC)
+            if floor is not None and normalized < floor:
+                return floor
+            return normalized
+        except Exception:
+            if floor is not None:
+                return floor
+            if self._heartbeats:
+                return max(item.updated_at for item in self._heartbeats.values())
+            return datetime.now(UTC)
+
+    def _heartbeat_floor(self, fallback: datetime | None) -> datetime | None:
+        """Return the latest trusted heartbeat instant without trusting a bad clock."""
+
+        candidates = [item.updated_at for item in self._heartbeats.values()]
+        if (
+            isinstance(fallback, datetime)
+            and fallback.tzinfo is not None
+            and fallback.utcoffset() is not None
+        ):
+            candidates.append(fallback.astimezone(UTC))
+        return max(candidates) if candidates else None
+
+    def _report_heartbeat_failure(self) -> None:
+        if self._heartbeat_failure_reported:
+            return
+        self._heartbeat_failure_reported = True
+        self._logger.warning("worker_heartbeat_write_failed status=degraded")
 
 
 def create_worker_runtime(
@@ -231,20 +451,35 @@ def create_worker_runtime(
     sleeper: Sleeper = time.sleep,
     logger: logging.Logger | None = None,
     flow_recorder: FlowRecorder | None = None,
+    heartbeat_sink: WorkerHeartbeatSink | None = None,
+    heartbeat_sink_factory: HeartbeatSinkFactory | None = None,
+    instance_id: str | None = None,
 ) -> WorkerRuntime:
     active_settings = settings or WorkerSettings()
     active_logger = logger or logging.getLogger("intent_platform.worker")
     active_flow_recorder = flow_recorder or get_flow_recorder()
+    # Every durable worker artifact shares this one clock. Canonicalizing before
+    # construction (rather than after IDs and fingerprints exist) prevents BSON
+    # fields and strict JSON delivery bundles from observing different instants.
+    def persistence_clock() -> datetime:
+        return ceil_to_bson_millisecond(clock())
     client_factory = mongo_client_factory or _load_mongo_client_factory()
     build_repository = repository_factory or _build_mongo_repository
     build_processor = processor_factory or _build_processor
     client: _SharedMongoClient | None = None
     try:
+        if heartbeat_sink is not None and heartbeat_sink_factory is not None:
+            raise ValueError("heartbeat sink and factory are mutually exclusive")
         client = client_factory(
             active_settings.mongo_uri.get_secret_value(),
             tz_aware=True,
         )
         database = client[active_settings.mongo_database]
+        active_heartbeat_sink = (
+            heartbeat_sink_factory(database)
+            if heartbeat_sink_factory is not None
+            else heartbeat_sink
+        )
         processors: list[tuple[str, TurnProcessor]] = []
         for tenant_id in active_settings.worker_tenants:
             repository = build_repository(
@@ -268,17 +503,19 @@ def create_worker_runtime(
                         database=database,
                         client=client,
                         tenant_id=tenant_id,
-                        clock=clock,
+                        clock=persistence_clock,
                     )
                 )
         return WorkerRuntime(
             settings=active_settings,
             client=client,
             processors=tuple(processors),
-            clock=clock,
+            clock=persistence_clock,
             sleeper=sleeper,
             logger=active_logger,
             flow_recorder=active_flow_recorder,
+            heartbeat_sink=active_heartbeat_sink,
+            instance_id=instance_id,
         )
     except Exception:
         if client is not None:
@@ -402,6 +639,12 @@ def _load_mongo_client_factory() -> MongoClientFactory:
     return cast(MongoClientFactory, MongoClient)
 
 
+def _build_mongo_heartbeat_sink(database: object) -> WorkerHeartbeatSink:
+    from intent_platform.storage.mongo_worker_operations import MongoWorkerHeartbeatSink
+
+    return MongoWorkerHeartbeatSink(cast(Any, database)["worker_runtime_states"])
+
+
 def _argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run the turn-assembly worker.")
     parser.add_argument(
@@ -492,7 +735,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             exporter.close()
         raise RuntimeError("worker telemetry initialization failed") from None
     try:
-        runtime = create_worker_runtime(settings=settings, logger=logger)
+        runtime = create_worker_runtime(
+            settings=settings,
+            logger=logger,
+            heartbeat_sink_factory=_build_mongo_heartbeat_sink,
+        )
         return runtime.run(once=arguments.once)
     finally:
         set_flow_recorder(None)

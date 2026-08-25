@@ -27,6 +27,7 @@ from intent_platform.application.admin_users import (
     AdminUserEmailConflict,
     AdminUserIdConflict,
     AdminUserMutationConflict,
+    AdminUserNotFound,
     AdminUsersForbidden,
     AdminUsersRejected,
     AdminUsersService,
@@ -75,10 +76,13 @@ from .admin_models import (
     AdminPromotionListQuery,
     AdminPromotionMutationResponse,
     AdminPromotionPageResponse,
+    AdminUserActiveRequest,
     AdminUserCreateRequest,
     AdminUserListQuery,
     AdminUserMutationResponse,
     AdminUserPageResponse,
+    AdminUserProfileReplaceRequest,
+    AdminUserResponse,
 )
 from .models import ApiErrorResponse
 from .scenario_editor_models import (
@@ -139,6 +143,13 @@ def create_admin_router(
         service: Annotated[AdminUsersService, Depends(service_dependency)],
     ) -> AdminUserPageResponse | JSONResponse:
         try:
+            if query.email_prefix is not None:
+                result = service.search_users(
+                    tenant_id=context.tenant_id,
+                    email_prefix=query.email_prefix,
+                    limit=query.limit,
+                )
+                return AdminUserPageResponse.from_search(result)
             page = service.list_users(
                 tenant_id=context.tenant_id,
                 after_user_id=query.after_user_id,
@@ -168,6 +179,84 @@ def create_admin_router(
             outcome = service.create_user(
                 principal=context.admin_config_principal(),
                 draft=payload.to_draft(),
+                idempotency_key=idempotency_key,
+                now=clock(),
+            )
+            return AdminUserMutationResponse.from_outcome(outcome)
+        except Exception as exc:
+            return _admin_error_response(exc)
+
+    @router.get(
+        "/users/{user_id}",
+        response_model=AdminUserResponse,
+        operation_id="get_admin_user",
+        responses=_documented_error_responses(conflicts=False, missing=True),
+    )
+    def get_admin_user(
+        user_id: Annotated[str, Path(min_length=1, max_length=160)],
+        context: Annotated[AdminTenantContext, Depends(auth_dependency)],
+        service: Annotated[AdminUsersService, Depends(service_dependency)],
+    ) -> AdminUserResponse | JSONResponse:
+        try:
+            return AdminUserResponse.from_record(
+                service.get_user(tenant_id=context.tenant_id, user_id=user_id)
+            )
+        except Exception as exc:
+            return _admin_error_response(exc)
+
+    @router.post(
+        "/users/{user_id}/profile",
+        response_model=AdminUserMutationResponse,
+        operation_id="replace_admin_user_profile",
+        responses=_documented_error_responses(conflicts=True, missing=True),
+    )
+    def replace_admin_user_profile(
+        user_id: Annotated[str, Path(min_length=1, max_length=160)],
+        payload: Annotated[AdminUserProfileReplaceRequest, Body()],
+        idempotency_key: Annotated[
+            str,
+            Header(alias="Idempotency-Key", min_length=1, max_length=160),
+        ],
+        context: Annotated[AdminTenantContext, Depends(auth_dependency)],
+        service: Annotated[AdminUsersService, Depends(service_dependency)],
+        clock: Annotated[Clock, Depends(clock_dependency)],
+    ) -> AdminUserMutationResponse | JSONResponse:
+        try:
+            outcome = service.replace_user_profile(
+                principal=context.admin_config_principal(),
+                user_id=user_id,
+                profile=payload.to_profile(),
+                expected_revision=payload.expected_revision,
+                idempotency_key=idempotency_key,
+                now=clock(),
+            )
+            return AdminUserMutationResponse.from_outcome(outcome)
+        except Exception as exc:
+            return _admin_error_response(exc)
+
+    @router.post(
+        "/users/{user_id}/active",
+        response_model=AdminUserMutationResponse,
+        operation_id="set_admin_user_active",
+        responses=_documented_error_responses(conflicts=True, missing=True),
+    )
+    def set_admin_user_active(
+        user_id: Annotated[str, Path(min_length=1, max_length=160)],
+        payload: Annotated[AdminUserActiveRequest, Body()],
+        idempotency_key: Annotated[
+            str,
+            Header(alias="Idempotency-Key", min_length=1, max_length=160),
+        ],
+        context: Annotated[AdminTenantContext, Depends(auth_dependency)],
+        service: Annotated[AdminUsersService, Depends(service_dependency)],
+        clock: Annotated[Clock, Depends(clock_dependency)],
+    ) -> AdminUserMutationResponse | JSONResponse:
+        try:
+            outcome = service.set_user_active(
+                principal=context.admin_config_principal(),
+                user_id=user_id,
+                active=payload.active,
+                expected_revision=payload.expected_revision,
                 idempotency_key=idempotency_key,
                 now=clock(),
             )
@@ -472,11 +561,12 @@ def _add_inspection_routes(
         try:
             return service.list_conversations(
                 tenant_id=context.tenant_id,
-                after_conversation_id=query.after_conversation_id,
+                spec=query.to_spec(),
+                cursor=query.cursor,
                 limit=query.limit,
             )
         except Exception as exc:
-            return _admin_error_response(exc)
+            return _inspection_error_response(exc)
 
     @router.get(
         "/conversations/{conversation_id}",
@@ -495,7 +585,7 @@ def _add_inspection_routes(
                 conversation_id=conversation_id,
             )
         except Exception as exc:
-            return _admin_error_response(exc)
+            return _inspection_error_response(exc)
 
     @router.get(
         "/runs/{run_id}",
@@ -511,7 +601,7 @@ def _add_inspection_routes(
         try:
             return service.get_run(tenant_id=context.tenant_id, run_id=run_id)
         except Exception as exc:
-            return _admin_error_response(exc)
+            return _inspection_error_response(exc)
 
 
 def _add_audit_replay_routes(
@@ -633,7 +723,7 @@ def _documented_error_responses(
     return responses
 
 
-def _admin_error_response(exc: Exception) -> JSONResponse:
+def _inspection_error_response(exc: Exception) -> JSONResponse:
     # Checked before the general case, which it subclasses.
     if isinstance(exc, RunInspectionLost):
         return _error_response(
@@ -669,6 +759,14 @@ def _admin_error_response(exc: Exception) -> JSONResponse:
             code="admin_inspection_failed",
             detail="the admin inspection request failed safely",
         )
+    return _error_response(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        code="admin_inspection_failed",
+        detail="the admin inspection request failed safely",
+    )
+
+
+def _admin_error_response(exc: Exception) -> JSONResponse:
     if isinstance(exc, AdminBonusConflict):
         return _error_response(
             status_code=status.HTTP_409_CONFLICT,
@@ -758,6 +856,12 @@ def _admin_error_response(exc: Exception) -> JSONResponse:
             status_code=status.HTTP_409_CONFLICT,
             code="admin_config_mutation_conflict",
             detail="the admin configuration mutation conflicts with stored state",
+        )
+    if isinstance(exc, AdminUserNotFound):
+        return _error_response(
+            status_code=status.HTTP_404_NOT_FOUND,
+            code="user_not_found",
+            detail="the user does not exist in this tenant",
         )
     if isinstance(exc, AdminUsersRejected):
         return _error_response(

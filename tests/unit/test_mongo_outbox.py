@@ -5,6 +5,12 @@ from contextlib import AbstractContextManager
 from datetime import datetime, timedelta
 from typing import Self
 
+from bson import BSON
+from bson.codec_options import CodecOptions
+from intent_platform.application.action_executors import (
+    StoreReplyExecutor,
+    reply_content_fingerprint,
+)
 from intent_platform.application.outbox import (
     ActionOutboxWorker,
     OutboxEntryStatus,
@@ -12,14 +18,18 @@ from intent_platform.application.outbox import (
     OutboxTickDisposition,
 )
 from intent_platform.domain.base import ArtifactMeta
-from intent_platform.domain.enums import ReceiptStatus
+from intent_platform.domain.decisions import StoreReplyArgs
+from intent_platform.domain.enums import ReceiptStatus, RunStatus
 from intent_platform.domain.execution import ActionCommand, ExecutionReceipt
+from intent_platform.storage.business_codec import message_from_document
 from intent_platform.storage.errors import RepositoryContractError
+from intent_platform.storage.mongo_mutations import MongoReplyStore
 from intent_platform.storage.mongo_outbox import MongoActionOutboxRepository
 from intent_platform.storage.outbox_codec import (
     outbox_document_payload,
     outbox_entry_from_document,
     receipt_document_payload,
+    receipt_record_from_document,
 )
 from intent_platform.storage.outbox_models import (
     ActionOutboxEntry,
@@ -27,12 +37,20 @@ from intent_platform.storage.outbox_models import (
     OutboxLeaseConflict,
     OutboxReceiptConflict,
 )
-from intent_platform.storage.run_codec import run_document_payload, run_record_from_document
+from intent_platform.storage.run_codec import (
+    ceil_to_bson_millisecond,
+    run_document_payload,
+    run_record_from_document,
+)
 from intent_platform.storage.run_models import RunRecord
 
 from tests.unit.factories import NOW
 from tests.unit.test_mongo_ingress import _UNIQUE_KEYS, _FakeClient, _FakeDatabase
 from tests.unit.test_mongo_runs import _prepared_action
+from tests.unit.test_verified_reply_delivery import (
+    _legacy_bson_document,
+    _legacy_microsecond_run_record,
+)
 
 # The durable outbox reuses the shared fake Mongo harness; these are the unique
 # indexes the real deployment declares in infra/mongo/index-manifest.json.
@@ -138,6 +156,34 @@ def _receipt(status: ReceiptStatus = ReceiptStatus.COMPLETED) -> ExecutionReceip
         result_code="result",
         reconciliation_required=status == ReceiptStatus.AMBIGUOUS,
     )
+
+
+def _legacy_direct_enqueued(
+    database: _FakeDatabase,
+) -> tuple[MongoActionOutboxRepository, RunRecord]:
+    record = _legacy_microsecond_run_record()
+    run_document = _legacy_bson_document(record)
+    run_document["_id"] = {"tenant_id": record.tenant_id, "run_id": record.run_id}
+    database["runs"].insert_one(run_document)
+    assert record.command is not None
+    command_document = outbox_document_payload(
+        ActionOutboxEntry(
+            tenant_id=record.tenant_id,
+            run_id=record.run_id,
+            command_id=record.command.command_id,
+            idempotency_key=record.command.idempotency_key,
+            command=record.command,
+            available_at=record.created_at,
+            created_at=record.created_at,
+            updated_at=record.created_at,
+        )
+    )
+    stored_command = BSON.encode(command_document).decode(
+        codec_options=CodecOptions(tz_aware=True)
+    )
+    stored_command["_id"] = "legacy-direct-command-row"
+    database["action_commands"].insert_one(stored_command)
+    return _repository(database), record
 
 
 class _Executor:
@@ -272,6 +318,139 @@ class MongoOutboxTransactionBoundaryTests(unittest.TestCase):
 
 
 class MongoOutboxLegacyQuarantineTests(unittest.TestCase):
+    def test_exact_legacy_bson_command_uses_the_strict_run_command(self) -> None:
+        database = _FakeDatabase()
+        repository, record = _legacy_direct_enqueued(database)
+
+        claimed = repository.claim_due_command(
+            worker_id="worker-1",
+            now=record.created_at + timedelta(seconds=1),
+            lease_until=record.created_at + timedelta(seconds=1) + LEASE,
+        )
+
+        assert claimed is not None and record.command is not None
+        self.assertEqual(record.command, claimed.command)
+        self.assertEqual(
+            OutboxEntryStatus.LEASED.value,
+            database["action_commands"].documents[0]["status"],
+        )
+        persisted = run_record_from_document(database["runs"].documents[0])
+        self.assertEqual(record.command, persisted.command)
+
+    def test_legacy_direct_delivery_completes_with_exact_reply_provenance(self) -> None:
+        database = _FakeDatabase()
+        repository, record = _legacy_direct_enqueued(database)
+        assert record.command is not None
+        arguments = record.command.arguments
+        assert isinstance(arguments, StoreReplyArgs)
+        execution_at = ceil_to_bson_millisecond(
+            record.created_at + timedelta(seconds=1)
+        )
+        database["conversations"].insert_one(
+            {
+                "tenant_id": record.tenant_id,
+                "conversation_id": record.conversation_id,
+                "user_id": record.context.subject_id,
+                "preferred_language": arguments.language,
+                "revision": record.command.revision_fence.expected_conversation_revision,
+                "last_message_sequence": 1,
+                "requires_operator": False,
+                "created_at": record.created_at - timedelta(minutes=1),
+                "updated_at": record.created_at,
+            }
+        )
+
+        claimed = repository.claim_due_command(
+            worker_id="worker-1",
+            now=execution_at,
+            lease_until=execution_at + LEASE,
+        )
+
+        assert claimed is not None
+        self.assertEqual(record.command, claimed.command)
+        binding = next(
+            item
+            for item in record.context.dependency_lock.action_bindings
+            if item.binding_ref == claimed.command.action_binding_ref
+        )
+        receipt = StoreReplyExecutor(
+            replies=MongoReplyStore(
+                _FakeClient(database),  # type: ignore[arg-type]
+                database,  # type: ignore[arg-type]
+                tenant_id=record.tenant_id,
+                clock=lambda: execution_at,
+            ),
+            binding=binding,
+        ).execute(claimed.command, now=execution_at)
+        completed = repository.complete_with_receipt(
+            command_id=claimed.command_id,
+            worker_id="worker-1",
+            receipt=receipt,
+            completed_at=receipt.meta.created_at,
+        )
+
+        self.assertEqual(OutboxEntryStatus.COMPLETED, completed.status)
+        persisted_run = run_record_from_document(database["runs"].documents[0])
+        self.assertEqual(RunStatus.COMPLETED, persisted_run.fence.status)
+        self.assertEqual(record.command, persisted_run.command)
+        self.assertEqual(receipt, persisted_run.receipt)
+        persisted_receipt = receipt_record_from_document(
+            database["execution_receipts"].documents[0]
+        )
+        self.assertEqual(receipt, persisted_receipt.receipt)
+
+        message = message_from_document(database["messages"].documents[0])
+        self.assertEqual(arguments.text, message.text)
+        self.assertEqual(arguments.language, message.language)
+        assert message.delivery_provenance is not None
+        self.assertEqual(
+            claimed.command.idempotency_key,
+            message.delivery_provenance.idempotency_key,
+        )
+        self.assertEqual(
+            reply_content_fingerprint(
+                language=arguments.language,
+                text=arguments.text,
+                command_fingerprint=claimed.command.canonical_fingerprint(),
+                deadline_at=claimed.command.deadline_at,
+            ),
+            message.delivery_provenance.content_fingerprint,
+        )
+        self.assertEqual(
+            claimed.command.revision_fence.expected_conversation_revision,
+            message.delivery_provenance.minimum_conversation_revision,
+        )
+        self.assertEqual(
+            receipt.before_conversation_revision,
+            message.delivery_provenance.before_conversation_revision,
+        )
+        self.assertEqual(
+            receipt.after_conversation_revision,
+            message.delivery_provenance.after_conversation_revision,
+        )
+
+    def test_non_bson_same_millisecond_command_is_quarantined(self) -> None:
+        database = _FakeDatabase()
+        repository, record = _legacy_direct_enqueued(database)
+        assert record.command is not None
+        command = database["action_commands"].documents[0]["command"]
+        assert isinstance(command, dict)
+        meta = command["meta"]
+        assert isinstance(meta, dict)
+        meta["created_at"] = record.command.meta.created_at.replace(microsecond=249_456)
+
+        self.assertIsNone(
+            repository.claim_due_command(
+                worker_id="worker-1",
+                now=record.created_at + timedelta(seconds=1),
+                lease_until=record.created_at + timedelta(seconds=1) + LEASE,
+            )
+        )
+        self.assertEqual(
+            OutboxEntryStatus.DEAD_LETTER.value,
+            database["action_commands"].documents[0]["status"],
+        )
+
     def test_v1_action_run_is_readable_but_its_command_is_quarantined(self) -> None:
         database = _FakeDatabase()
         repository = _enqueued(database)

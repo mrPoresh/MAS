@@ -36,6 +36,7 @@ class MongoInfrastructureTests(unittest.TestCase):
             "scenario_assignments",
             "scenario_lifecycle_receipts",
             "admin_config_mutation_receipts",
+            "worker_runtime_states",
             "idempotency_records",
         }
         self.assertEqual(set(self.manifest), expected)
@@ -146,8 +147,10 @@ class MongoInfrastructureTests(unittest.TestCase):
         # dropped first - and the name it is dropped under must be gone from the
         # manifest, or bootstrap would drop what it just created.
         self.assertIn("ix_turn_snapshots_tenant_launch_lease", bootstrap)
+        self.assertIn("ix_conversations_tenant_user_updated", bootstrap)
         self.assertIn("dropIndex", bootstrap)
         self.assertNotIn("ix_turn_snapshots_tenant_launch_lease", declared)
+        self.assertNotIn("ix_conversations_tenant_user_updated", declared)
 
     def test_unique_indexes_are_tenant_scoped(self) -> None:
         for collection, specs in self.manifest.items():
@@ -178,7 +181,88 @@ class MongoInfrastructureTests(unittest.TestCase):
         self.assertEqual(expiry["key"], {"expires_at": 1})
         self.assertEqual(expiry["options"]["expireAfterSeconds"], 0)
 
+    def test_worker_operations_indexes_cover_bounded_history_and_heartbeat(self) -> None:
+        worker = {
+            spec["options"]["name"]: spec
+            for spec in self.manifest["worker_runtime_states"]
+        }
+        self.assertEqual(
+            {"tenant_id": 1, "worker_id": 1, "instance_id": 1},
+            worker["uq_worker_runtime_tenant_worker_instance"]["key"],
+        )
+        self.assertTrue(
+            worker["uq_worker_runtime_tenant_worker_instance"]["options"]["unique"]
+        )
+        self.assertEqual(
+            {"tenant_id": 1, "updated_at": -1, "worker_id": 1, "instance_id": 1},
+            worker["ix_worker_runtime_tenant_updated"]["key"],
+        )
+        self.assertEqual(
+            0,
+            worker["ttl_worker_runtime_expiry"]["options"]["expireAfterSeconds"],
+        )
+
+        expected = {
+            "assembly_events": "ix_assembly_events_tenant_created",
+            "turn_snapshots": "ix_turn_snapshots_tenant_closed",
+            "runs": "ix_runs_tenant_created",
+            "action_commands": "ix_commands_tenant_status_updated",
+            "execution_receipts": "ix_receipts_tenant_created",
+        }
+        for collection, name in expected.items():
+            with self.subTest(collection=collection):
+                names = {spec["options"]["name"] for spec in self.manifest[collection]}
+                self.assertIn(name, names)
+
     def test_business_indexes_match_the_persisted_contracts(self) -> None:
+        conversation_indexes = {
+            spec["options"]["name"]: spec["key"]
+            for spec in self.manifest["conversations"]
+        }
+        self.assertEqual(
+            conversation_indexes["ix_conversations_tenant_updated_order"],
+            {"tenant_id": 1, "updated_at": -1, "conversation_id": -1},
+        )
+        self.assertEqual(
+            conversation_indexes["ix_conversations_tenant_user_updated_order"],
+            {
+                "tenant_id": 1,
+                "user_id": 1,
+                "updated_at": -1,
+                "conversation_id": -1,
+            },
+        )
+        self.assertEqual(
+            conversation_indexes["ix_conversations_tenant_user_id_order"],
+            {"tenant_id": 1, "user_id": 1, "conversation_id": 1},
+        )
+        self.assertEqual(
+            conversation_indexes["ix_conversations_tenant_operator_updated_order"],
+            {
+                "tenant_id": 1,
+                "requires_operator": 1,
+                "updated_at": -1,
+                "conversation_id": -1,
+            },
+        )
+        self.assertEqual(
+            conversation_indexes["ix_conversations_tenant_operator_id_order"],
+            {"tenant_id": 1, "requires_operator": 1, "conversation_id": 1},
+        )
+        self.assertEqual(
+            conversation_indexes["ix_conversations_tenant_language_updated_order"],
+            {
+                "tenant_id": 1,
+                "preferred_language": 1,
+                "updated_at": -1,
+                "conversation_id": -1,
+            },
+        )
+        self.assertEqual(
+            conversation_indexes["ix_conversations_tenant_language_id_order"],
+            {"tenant_id": 1, "preferred_language": 1, "conversation_id": 1},
+        )
+
         promotion_indexes = {
             spec["options"]["name"]: spec["key"]
             for spec in self.manifest["promotions"]

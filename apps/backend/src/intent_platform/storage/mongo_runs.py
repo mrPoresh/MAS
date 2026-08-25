@@ -9,6 +9,9 @@ from pydantic import ValidationError
 
 from intent_platform.application.run_audit import RunAudit
 from intent_platform.application.run_launch_worker import RunLaunchRetryableError
+from intent_platform.application.verified_reply_delivery import (
+    PreparedVerifiedResponseDelivery,
+)
 from intent_platform.domain.assembly import (
     ActiveRunFence,
     ClarificationEpisodeState,
@@ -186,6 +189,7 @@ class MongoSealedTurnRepository:
         reason_code: str,
         command: ActionCommand | None = None,
         reply_plan: ReplyPlan | None = None,
+        verified_delivery: PreparedVerifiedResponseDelivery | None = None,
         audit: RunAudit | None = None,
         clarification: ClarificationEpisodeTransition | None = None,
         now: datetime,
@@ -200,7 +204,13 @@ class MongoSealedTurnRepository:
         if context.turn_id != safe_turn_id:
             raise RepositoryContractError("run context belongs to another sealed turn")
         self._validate_run_fence(context, fence)
-        self._validate_launch_bundle(context, fence, command, reply_plan)
+        self._validate_launch_bundle(
+            context,
+            fence,
+            command,
+            reply_plan,
+            verified_delivery,
+        )
         self._validate_clarification(context, clarification)
 
         record = RunRecord(
@@ -213,6 +223,7 @@ class MongoSealedTurnRepository:
             reason_code=_require_reason_code(reason_code),
             command=command,
             reply_plan=reply_plan,
+            verified_delivery=verified_delivery,
             audit=audit,
             created_at=observed_at,
             trace_context=current_trace(),
@@ -575,6 +586,7 @@ class MongoSealedTurnRepository:
         fence: ActiveRunFence,
         command: ActionCommand | None,
         reply_plan: ReplyPlan | None,
+        verified_delivery: PreparedVerifiedResponseDelivery | None,
     ) -> None:
         commit = fence.action_commit
         if (command is None) != (reply_plan is None):
@@ -582,6 +594,10 @@ class MongoSealedTurnRepository:
                 "business command and reply plan must be recorded together"
             )
         if command is None:
+            if verified_delivery is not None:
+                raise RepositoryContractError(
+                    "a verified delivery bundle requires its StoreReply command"
+                )
             if commit is not None:
                 raise RepositoryContractError(
                     "a committed run fence requires its business launch bundle"
@@ -597,7 +613,20 @@ class MongoSealedTurnRepository:
                 "run command does not match the action commit boundary"
             )
         if command.action == ActionName.STORE_REPLY:
-            raise RepositoryContractError("StoreReply cannot be a parent launch command")
+            if (
+                verified_delivery is None
+                or verified_delivery.context != context
+                or verified_delivery.fence != fence
+                or verified_delivery.command != command
+                or verified_delivery.reply_plan != reply_plan
+            ):
+                raise RepositoryContractError(
+                    "direct StoreReply requires its exact verified-response bundle"
+                )
+        elif verified_delivery is not None:
+            raise RepositoryContractError(
+                "a business command cannot carry verified-response delivery authority"
+            )
         if (
             command.meta.tenant_id != context.tenant_id
             or command.meta.run_id != context.run_id
@@ -626,7 +655,7 @@ class MongoSealedTurnRepository:
             or reply_plan.meta.created_at != commit.committed_at
         ):
             raise RepositoryContractError(
-                "business command and reply plan must be fixed at commit time"
+                "command and reply plan must be fixed at commit time"
             )
 
     def _validate_clarification(

@@ -28,6 +28,10 @@ from intent_platform.application.turn_run_launcher import (
     RunSubject,
     TurnRunLauncher,
 )
+from intent_platform.application.verified_reply_delivery import (
+    PreparedVerifiedResponseDelivery,
+    prepare_verified_response_delivery,
+)
 from intent_platform.domain.assembly import (
     ActiveRunFence,
     ClarificationEpisodeState,
@@ -167,6 +171,7 @@ class SealedTurnRepository(Protocol):
         reason_code: str,
         command: ActionCommand | None,
         reply_plan: ReplyPlan | None,
+        verified_delivery: PreparedVerifiedResponseDelivery | None = None,
         audit: RunAudit | None,
         clarification: ClarificationEpisodeTransition | None,
         now: datetime,
@@ -542,6 +547,35 @@ class RunLaunchWorker:
                         action=handoff_action,
                     ),
                 )
+            if clarification_decision.target_status == RunStatus.NEEDS_CLARIFICATION:
+                try:
+                    clarification_delivery = prepare_verified_response_delivery(
+                        prepared.context,
+                        verified,
+                        verification,
+                        runtime.outcome.response,
+                        decision_at,
+                    )
+                except (TypeError, ValueError):
+                    clarification_delivery = None
+                if clarification_delivery is not None:
+                    return self._record(
+                        sealed,
+                        prepared.context,
+                        clarification_delivery.fence,
+                        disposition=RunLaunchTickDisposition.RUN_COMPLETED,
+                        reason=reason,
+                        observed_at=decision_at,
+                        clarification=clarification,
+                        command=clarification_delivery.command,
+                        reply_plan=clarification_delivery.reply_plan,
+                        verified_delivery=clarification_delivery,
+                        audit=build_run_audit(
+                            raw_input=sealed.snapshot.text,
+                            reason_code=reason,
+                            runtime=runtime,
+                        ),
+                    )
             return self._record(
                 sealed,
                 prepared.context,
@@ -590,11 +624,35 @@ class RunLaunchWorker:
                 command.action,
                 decision_at,
             )
+        verified_delivery: PreparedVerifiedResponseDelivery | None = None
+        delivery_failure: ReasonCode | None = None
+        if action is None or action.disposition != ActionPipelineDisposition.ENQUEUED:
+            try:
+                verified_delivery = prepare_verified_response_delivery(
+                    prepared.context,
+                    verified,
+                    verification,
+                    runtime.outcome.response,
+                    decision_at,
+                )
+            except (TypeError, ValueError):
+                # A partially pinned or contradictory delivery authority must
+                # never turn composed text into an outbound message.
+                delivery_failure = "verified_reply_delivery_rejected"
+            if verified_delivery is not None:
+                command = verified_delivery.command
+                reply_plan = verified_delivery.reply_plan
         reason = action.reason_code if action is not None else "read_only_run_completed"
+        if delivery_failure is not None:
+            reason = delivery_failure
         return self._record(
             sealed,
             prepared.context,
-            action.run_fence if action is not None else verified,
+            (
+                verified_delivery.fence
+                if verified_delivery is not None
+                else (action.run_fence if action is not None else verified)
+            ),
             disposition=RunLaunchTickDisposition.RUN_COMPLETED,
             reason=reason,
             observed_at=decision_at,
@@ -602,6 +660,7 @@ class RunLaunchWorker:
             action=action.disposition if action is not None else None,
             command=command,
             reply_plan=reply_plan,
+            verified_delivery=verified_delivery,
             audit=build_run_audit(
                 raw_input=sealed.snapshot.text,
                 reason_code=reason,
@@ -664,28 +723,46 @@ class RunLaunchWorker:
         action: ActionPipelineDisposition | None = None,
         command: ActionCommand | None = None,
         reply_plan: ReplyPlan | None = None,
+        verified_delivery: PreparedVerifiedResponseDelivery | None = None,
         audit: RunAudit | None = None,
     ) -> RunLaunchTickOutcome:
-        prepared_action = action == ActionPipelineDisposition.ENQUEUED
-        if prepared_action != (command is not None) or prepared_action != (
+        prepared_business_action = action == ActionPipelineDisposition.ENQUEUED
+        prepared_direct_delivery = verified_delivery is not None
+        if prepared_business_action and prepared_direct_delivery:
+            raise RunLaunchWorkerContractError(
+                "one run cannot commit a business action and direct StoreReply"
+            )
+        prepared_command = prepared_business_action or prepared_direct_delivery
+        if prepared_command != (command is not None) or prepared_command != (
             reply_plan is not None
         ):
             raise RunLaunchWorkerContractError(
-                "only an enqueued action may commit a business command and reply plan"
+                "only one authorized delivery or business action may commit a command"
+            )
+        if verified_delivery is not None and (
+            command != verified_delivery.command
+            or reply_plan != verified_delivery.reply_plan
+            or fence != verified_delivery.fence
+        ):
+            raise RunLaunchWorkerContractError(
+                "direct StoreReply contradicts its verified delivery bundle"
             )
         try:
-            self._repository.record_run(
-                turn_id=sealed.turn_id,
-                worker_id=self._worker_id,
-                context=context,
-                fence=fence,
-                reason_code=reason,
-                command=command,
-                reply_plan=reply_plan,
-                audit=audit,
-                clarification=clarification,
-                now=observed_at,
-            )
+            record_kwargs: dict[str, object] = {
+                "turn_id": sealed.turn_id,
+                "worker_id": self._worker_id,
+                "context": context,
+                "fence": fence,
+                "reason_code": reason,
+                "command": command,
+                "reply_plan": reply_plan,
+                "audit": audit,
+                "clarification": clarification,
+                "now": observed_at,
+            }
+            if verified_delivery is not None:
+                record_kwargs["verified_delivery"] = verified_delivery
+            self._repository.record_run(**record_kwargs)  # type: ignore[arg-type]
         except RunLaunchRetryableError:
             return self._retry(sealed, observed_at=observed_at, reason="run_write_conflict")
         return RunLaunchTickOutcome(

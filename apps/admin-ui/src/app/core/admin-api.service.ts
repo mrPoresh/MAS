@@ -7,6 +7,7 @@ import {
   AdminBonusMutationResponse,
   AdminBonusPage,
   AdminConversationDetail,
+  AdminConversationListQuery,
   AdminConversationPage,
   AdminPromotion,
   AdminPromotionMutationResponse,
@@ -19,6 +20,8 @@ import {
   AdminUser,
   AdminUserMutationResponse,
   AdminUserPage,
+  AdminWorkerOperationsSnapshot,
+  AdminWorkerWindow,
   CreateAdminBonusRequest,
   CreateAdminPromotionRequest,
   CreateAdminUserRequest,
@@ -27,12 +30,14 @@ import {
   IngressMessageRequest,
   IngressMessageResponse,
   PublicConfigResponse,
+  ReplaceAdminUserProfileRequest,
   ScenarioCompilationResponse,
   ScenarioCompilerCatalog,
   ScenarioDraft,
   ScenarioLifecycleOperation,
   SetAdminBonusActiveRequest,
   SetAdminPromotionEnabledRequest,
+  SetAdminUserActiveRequest,
   SimulatorRunResponse,
   VersionedReference,
 } from './api.models';
@@ -61,12 +66,56 @@ export class AdminApiService {
     });
   }
 
+  searchUsers(emailPrefix: string, limit = 25): Observable<AdminUserPage> {
+    const params = new HttpParams()
+      .set('limit', limit)
+      .set('email_prefix', emailPrefix);
+    return this.http.get<AdminUserPage>(`${this.baseUrl}/v1/admin/users`, {
+      params,
+    });
+  }
+
+  getUser(userId: string): Observable<AdminUser> {
+    return this.http.get<AdminUser>(
+      `${this.baseUrl}/v1/admin/users/${encodeURIComponent(userId)}`,
+    );
+  }
+
   createUser(
     payload: CreateAdminUserRequest,
     idempotencyKey: string,
   ): Observable<AdminUserMutationResponse> {
     return this.http.post<AdminUserMutationResponse>(
       `${this.baseUrl}/v1/admin/users`,
+      payload,
+      { headers: new HttpHeaders({ 'Idempotency-Key': idempotencyKey }) },
+    );
+  }
+
+  replaceUserProfile(
+    userId: string,
+    payload: ReplaceAdminUserProfileRequest,
+    idempotencyKey: string,
+  ): Observable<AdminUserMutationResponse> {
+    return this.http.post<AdminUserMutationResponse>(
+      `${this.baseUrl}/v1/admin/users/${encodeURIComponent(userId)}/profile`,
+      payload,
+      { headers: new HttpHeaders({ 'Idempotency-Key': idempotencyKey }) },
+    );
+  }
+
+  setUserActive(
+    userId: string,
+    active: boolean,
+    expectedRevision: number,
+    idempotencyKey: string,
+  ): Observable<AdminUserMutationResponse> {
+    const payload: SetAdminUserActiveRequest = {
+      active,
+      expected_revision: expectedRevision,
+    };
+    return this.http.post<AdminUserMutationResponse>(
+      `${this.baseUrl}/v1/admin/users/${encodeURIComponent(userId)}/active`,
       payload,
       { headers: new HttpHeaders({ 'Idempotency-Key': idempotencyKey }) },
     );
@@ -151,16 +200,41 @@ export class AdminApiService {
     );
   }
 
-  listConversations(
-    afterConversationId: string | null,
-    limit = 25,
-  ): Observable<AdminConversationPage> {
-    let params = new HttpParams().set('limit', limit);
-    if (afterConversationId) {
-      params = params.set('after_conversation_id', afterConversationId);
+  listConversations(query: AdminConversationListQuery): Observable<AdminConversationPage> {
+    let params = new HttpParams()
+      .set('limit', query.limit ?? 25)
+      .set('sort_by', query.sortBy)
+      .set('sort_direction', query.sortDirection);
+    if (query.cursor) {
+      params = params.set('cursor', query.cursor);
+    }
+    if (query.email) {
+      params = params.set('email', query.email);
+    }
+    if (query.userId) {
+      params = params.set('user_id', query.userId);
+    }
+    if (query.conversationId) {
+      params = params.set('conversation_id', query.conversationId);
+    }
+    if (query.requiresOperator !== undefined) {
+      params = params.set('requires_operator', query.requiresOperator);
+    }
+    if (query.preferredLanguage) {
+      params = params.set('preferred_language', query.preferredLanguage);
     }
     return this.http.get<AdminConversationPage>(
       `${this.baseUrl}/v1/admin/conversations`,
+      { params },
+    );
+  }
+
+  getWorkerOperations(
+    window: AdminWorkerWindow,
+  ): Observable<AdminWorkerOperationsSnapshot> {
+    const params = new HttpParams().set('window', window);
+    return this.http.get<AdminWorkerOperationsSnapshot>(
+      `${this.baseUrl}/v1/admin/operations/worker`,
       { params },
     );
   }

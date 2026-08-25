@@ -20,6 +20,8 @@ from intent_platform.domain.admin_config_mutations import (
     AdminConfigResourceKind,
     AdminConfigTargetRef,
     admin_user_create_payload_fingerprint,
+    admin_user_profile_payload_fingerprint,
+    state_payload_fingerprint,
 )
 from intent_platform.domain.base import ContractModel, fingerprint_text
 from intent_platform.domain.enums import ReceiptStatus
@@ -31,6 +33,7 @@ from intent_platform.storage.errors import (
     AdminConfigIdempotencyConflict,
     IdentityRepositoryError,
     InvalidLookupKey,
+    UserNotFound,
 )
 from intent_platform.storage.errors import (
     AdminConfigMutationConflict as AdminConfigStorageConflict,
@@ -40,8 +43,10 @@ from intent_platform.storage.identity import (
     NonNegativeAmount,
     NormalizedEmail,
     RoleCode,
+    UserProfileReplacement,
     UserRecord,
     UserRecordPage,
+    UserSearchResult,
 )
 
 
@@ -64,9 +69,19 @@ class AdminUserRepository(Protocol):
         self,
         execution: AdminConfigExecution,
         *,
-        create_record: UserRecord,
+        create_record: UserRecord | None = None,
+        profile: UserProfileReplacement | None = None,
         completed_at: datetime,
     ) -> UserMutationOutcome: ...
+
+    def get_by_id(self, user_id: str) -> UserRecord: ...
+
+    def search_by_email_prefix(
+        self,
+        *,
+        email_prefix: str,
+        limit: int,
+    ) -> UserSearchResult: ...
 
     def list_page(
         self,
@@ -97,6 +112,38 @@ class AdminUsersService(Protocol):
         limit: int,
     ) -> UserRecordPage: ...
 
+    def get_user(self, *, tenant_id: str, user_id: str) -> UserRecord: ...
+
+    def search_users(
+        self,
+        *,
+        tenant_id: str,
+        email_prefix: str,
+        limit: int,
+    ) -> UserSearchResult: ...
+
+    def replace_user_profile(
+        self,
+        *,
+        principal: AdminConfigPrincipal,
+        user_id: str,
+        profile: UserProfileReplacement,
+        expected_revision: int,
+        idempotency_key: str,
+        now: datetime,
+    ) -> UserMutationOutcome: ...
+
+    def set_user_active(
+        self,
+        *,
+        principal: AdminConfigPrincipal,
+        user_id: str,
+        active: bool,
+        expected_revision: int,
+        idempotency_key: str,
+        now: datetime,
+    ) -> UserMutationOutcome: ...
+
 
 class AdminUsersServiceError(RuntimeError):
     """Base safe error for the local test-user administration use case."""
@@ -124,6 +171,10 @@ class AdminUsersUnavailable(AdminUsersServiceError):
 
 class AdminUsersForbidden(AdminUsersServiceError):
     """The authenticated admin principal is not permitted to create users."""
+
+
+class AdminUserNotFound(AdminUsersServiceError):
+    """The requested user does not exist in the authenticated tenant."""
 
 
 def deterministic_admin_user_id(*, tenant_id: str, idempotency_key: str) -> str:
@@ -212,6 +263,127 @@ class AdminUsersApplicationService:
         except IdentityRepositoryError as exc:
             raise AdminUsersUnavailable("user repository is unavailable") from exc
 
+    def replace_user_profile(
+        self,
+        *,
+        principal: AdminConfigPrincipal,
+        user_id: str,
+        profile: UserProfileReplacement,
+        expected_revision: int,
+        idempotency_key: str,
+        now: datetime,
+    ) -> UserMutationOutcome:
+        if not isinstance(profile, UserProfileReplacement):
+            raise AdminUsersRejected("profile replacement requires a strict profile")
+        if not isinstance(principal, AdminConfigPrincipal):
+            raise AdminUsersRejected("profile replacement requires an authenticated principal")
+        try:
+            execution = build_admin_config_execution(
+                principal=principal,
+                operation=AdminConfigOperation.REPLACE_PROFILE,
+                target=AdminConfigTargetRef(
+                    tenant_id=principal.tenant_id,
+                    resource_kind=AdminConfigResourceKind.USER,
+                    resource_id=user_id,
+                ),
+                expected_revision=expected_revision,
+                desired_state=None,
+                payload_fingerprint=admin_user_profile_payload_fingerprint(profile),
+                idempotency_key=idempotency_key,
+                now=now,
+            )
+            repository = self._scoped_repository(principal.tenant_id)
+            outcome = repository.execute_mutation(
+                execution,
+                create_record=None,
+                profile=profile,
+                completed_at=now,
+            )
+            outcome.validate_for(execution)
+            if outcome.receipt.status == ReceiptStatus.COMPLETED:
+                self._validate_completed_profile(outcome.user, profile=profile)
+            return outcome
+        except AdminConfigMutationForbidden as exc:
+            raise AdminUsersForbidden(str(exc)) from exc
+        except AdminConfigMutationRejected as exc:
+            raise AdminUsersRejected(str(exc)) from exc
+        except AdminConfigMutationUnavailable as exc:
+            raise AdminUsersUnavailable(str(exc)) from exc
+        except AdminCatalogMutationContractError as exc:
+            raise AdminUsersUnavailable(str(exc)) from exc
+        except (AdminConfigIdempotencyConflict, AdminConfigStorageConflict) as exc:
+            raise AdminUserMutationConflict("user mutation conflicts with stored state") from exc
+        except AdminUsersServiceError:
+            raise
+        except (ValidationError, InvalidLookupKey) as exc:
+            raise AdminUsersRejected("user input was rejected") from exc
+        except IdentityRepositoryError as exc:
+            raise AdminUsersUnavailable("user repository is unavailable") from exc
+
+    def set_user_active(
+        self,
+        *,
+        principal: AdminConfigPrincipal,
+        user_id: str,
+        active: bool,
+        expected_revision: int,
+        idempotency_key: str,
+        now: datetime,
+    ) -> UserMutationOutcome:
+        if type(active) is not bool:
+            raise AdminUsersRejected("active must be a boolean")
+        if not isinstance(principal, AdminConfigPrincipal):
+            raise AdminUsersRejected("active switch requires an authenticated principal")
+        try:
+            execution = build_admin_config_execution(
+                principal=principal,
+                operation=AdminConfigOperation.SET_ACTIVE,
+                target=AdminConfigTargetRef(
+                    tenant_id=principal.tenant_id,
+                    resource_kind=AdminConfigResourceKind.USER,
+                    resource_id=user_id,
+                ),
+                expected_revision=expected_revision,
+                desired_state=active,
+                payload_fingerprint=state_payload_fingerprint(
+                    operation=AdminConfigOperation.SET_ACTIVE,
+                    state=active,
+                ),
+                idempotency_key=idempotency_key,
+                now=now,
+            )
+            repository = self._scoped_repository(principal.tenant_id)
+            outcome = repository.execute_mutation(
+                execution,
+                create_record=None,
+                profile=None,
+                completed_at=now,
+            )
+            outcome.validate_for(execution)
+            if outcome.receipt.status == ReceiptStatus.COMPLETED and (
+                outcome.user is None or outcome.user.is_active is not active
+            ):
+                raise AdminUsersUnavailable(
+                    "completed user mutation contradicts the requested active state"
+                )
+            return outcome
+        except AdminConfigMutationForbidden as exc:
+            raise AdminUsersForbidden(str(exc)) from exc
+        except AdminConfigMutationRejected as exc:
+            raise AdminUsersRejected(str(exc)) from exc
+        except AdminConfigMutationUnavailable as exc:
+            raise AdminUsersUnavailable(str(exc)) from exc
+        except AdminCatalogMutationContractError as exc:
+            raise AdminUsersUnavailable(str(exc)) from exc
+        except (AdminConfigIdempotencyConflict, AdminConfigStorageConflict) as exc:
+            raise AdminUserMutationConflict("user mutation conflicts with stored state") from exc
+        except AdminUsersServiceError:
+            raise
+        except InvalidLookupKey as exc:
+            raise AdminUsersRejected("user input was rejected") from exc
+        except IdentityRepositoryError as exc:
+            raise AdminUsersUnavailable("user repository is unavailable") from exc
+
     def list_users(
         self,
         *,
@@ -232,6 +404,43 @@ class AdminUsersApplicationService:
             raise
         except InvalidLookupKey as exc:
             raise AdminUsersRejected("pagination input was rejected") from exc
+        except IdentityRepositoryError as exc:
+            raise AdminUsersUnavailable("user repository is unavailable") from exc
+
+    def get_user(self, *, tenant_id: str, user_id: str) -> UserRecord:
+        try:
+            record = self._scoped_repository(tenant_id).get_by_id(user_id)
+            if record.tenant_id != tenant_id or record.user_id != user_id:
+                raise AdminUsersUnavailable("user repository returned a contradictory record")
+            return record
+        except AdminUsersServiceError:
+            raise
+        except UserNotFound as exc:
+            raise AdminUserNotFound("user does not exist") from exc
+        except InvalidLookupKey as exc:
+            raise AdminUsersRejected("user lookup was rejected") from exc
+        except IdentityRepositoryError as exc:
+            raise AdminUsersUnavailable("user repository is unavailable") from exc
+
+    def search_users(
+        self,
+        *,
+        tenant_id: str,
+        email_prefix: str,
+        limit: int,
+    ) -> UserSearchResult:
+        try:
+            result = self._scoped_repository(tenant_id).search_by_email_prefix(
+                email_prefix=email_prefix,
+                limit=limit,
+            )
+            if result.tenant_id != tenant_id:
+                raise AdminUsersUnavailable("user repository returned a contradictory search")
+            return result
+        except AdminUsersServiceError:
+            raise
+        except InvalidLookupKey as exc:
+            raise AdminUsersRejected("user search was rejected") from exc
         except IdentityRepositoryError as exc:
             raise AdminUsersUnavailable("user repository is unavailable") from exc
 
@@ -256,3 +465,19 @@ class AdminUsersApplicationService:
             or record.is_active is not draft.is_active
         ):
             raise AdminUsersUnavailable("completed user mutation contradicts the requested payload")
+
+    @staticmethod
+    def _validate_completed_profile(
+        record: UserRecord | None,
+        *,
+        profile: UserProfileReplacement,
+    ) -> None:
+        if record is None or (
+            record.country != profile.country
+            or record.roles != profile.roles
+            or record.turnover != profile.turnover
+            or record.total_deposit != profile.total_deposit
+        ):
+            raise AdminUsersUnavailable(
+                "completed user mutation contradicts the requested profile"
+            )

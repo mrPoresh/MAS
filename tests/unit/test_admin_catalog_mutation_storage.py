@@ -5,6 +5,7 @@ import unittest
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 from intent_platform.application.admin_config_mutations import build_admin_config_execution
@@ -38,7 +39,7 @@ from intent_platform.storage.business_models import (
     PromotionRecord,
 )
 from intent_platform.storage.errors import RepositoryContractError
-from intent_platform.storage.identity import UserRecord
+from intent_platform.storage.identity import UserProfileReplacement, UserRecord
 from intent_platform.storage.mongo_identity import MongoUserIdentityRepository
 from intent_platform.storage.mongo_promotions import MongoPromotionCatalogRepository
 
@@ -459,6 +460,118 @@ class AdminUserMutationStorageTests(unittest.TestCase):
         assert first.user is not None and second.user is not None
         self.assertNotEqual(first.user.user_id, second.user.user_id)
         self.assertEqual(2, len(self.users.documents))
+        self.assertEqual(2, len(self.ledger.documents))
+
+    def test_profile_and_active_updates_use_exact_cas_receipts_and_preserve_identity(self) -> None:
+        created = self.service.create_user(
+            principal=_principal(),
+            draft=_user_draft(),
+            idempotency_key="create-profile-user",
+            now=NOW,
+        )
+        assert created.user is not None
+        immutable = (
+            created.user.tenant_id,
+            created.user.user_id,
+            created.user.email,
+            created.user.created_at,
+        )
+        profile = UserProfileReplacement(
+            country="DE",
+            roles=("vip", "support.test"),
+            turnover=Decimal("2500.25"),
+            total_deposit=Decimal("700.50"),
+        )
+        replaced = self.service.replace_user_profile(
+            principal=_principal(authenticated_at=NOW + timedelta(seconds=1)),
+            user_id=created.user.user_id,
+            profile=profile,
+            expected_revision=1,
+            idempotency_key="replace-profile-user",
+            now=NOW + timedelta(seconds=1),
+        )
+        replay = self.service.replace_user_profile(
+            principal=_principal(authenticated_at=NOW + timedelta(seconds=2)),
+            user_id=created.user.user_id,
+            profile=profile,
+            expected_revision=1,
+            idempotency_key="replace-profile-user",
+            now=NOW + timedelta(seconds=2),
+        )
+        deactivated = self.service.set_user_active(
+            principal=_principal(authenticated_at=NOW + timedelta(seconds=3)),
+            user_id=created.user.user_id,
+            active=False,
+            expected_revision=2,
+            idempotency_key="deactivate-profile-user",
+            now=NOW + timedelta(seconds=3),
+        )
+        stale = self.service.replace_user_profile(
+            principal=_principal(authenticated_at=NOW + timedelta(seconds=4)),
+            user_id=created.user.user_id,
+            profile=UserProfileReplacement(
+                country="PL",
+                roles=("vip",),
+                turnover=Decimal("1"),
+                total_deposit=Decimal("1"),
+            ),
+            expected_revision=2,
+            idempotency_key="stale-profile-user",
+            now=NOW + timedelta(seconds=4),
+        )
+
+        self.assertEqual(replaced, replay)
+        self.assertEqual(ReceiptStatus.COMPLETED, replaced.receipt.status)
+        self.assertEqual(ReceiptStatus.COMPLETED, deactivated.receipt.status)
+        self.assertEqual(ReceiptStatus.REJECTED_STALE, stale.receipt.status)
+        assert replaced.user is not None and deactivated.user is not None
+        self.assertEqual(immutable, (
+            replaced.user.tenant_id,
+            replaced.user.user_id,
+            replaced.user.email,
+            replaced.user.created_at,
+        ))
+        self.assertEqual(profile.country, replaced.user.country)
+        self.assertEqual(profile.roles, replaced.user.roles)
+        self.assertTrue(replaced.user.is_active)
+        self.assertFalse(deactivated.user.is_active)
+        self.assertEqual(3, deactivated.user.revision)
+        self.assertEqual(
+            deactivated.user.canonical_fingerprint(),
+            deactivated.receipt.result_fingerprint,
+        )
+        self.assertEqual(1, len(self.users.documents))
+        self.assertEqual(4, len(self.ledger.documents))
+
+    def test_profile_idempotency_key_cannot_authorize_another_payload(self) -> None:
+        created = self.service.create_user(
+            principal=_principal(),
+            draft=_user_draft(),
+            idempotency_key="create-profile-conflict",
+            now=NOW,
+        )
+        assert created.user is not None
+        first = UserProfileReplacement(country="DE", roles=("vip",))
+        self.service.replace_user_profile(
+            principal=_principal(authenticated_at=NOW + timedelta(seconds=1)),
+            user_id=created.user.user_id,
+            profile=first,
+            expected_revision=1,
+            idempotency_key="same-profile-key",
+            now=NOW + timedelta(seconds=1),
+        )
+        self.ledger.hide_transactional_idempotency_replay = True
+
+        with self.assertRaises(AdminUserMutationConflict):
+            self.service.replace_user_profile(
+                principal=_principal(authenticated_at=NOW + timedelta(seconds=2)),
+                user_id=created.user.user_id,
+                profile=UserProfileReplacement(country="FR", roles=("vip",)),
+                expected_revision=1,
+                idempotency_key="same-profile-key",
+                now=NOW + timedelta(seconds=2),
+            )
+        self.assertEqual("DE", self.users.documents[0]["country"])
         self.assertEqual(2, len(self.ledger.documents))
 
 

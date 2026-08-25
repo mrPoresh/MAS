@@ -12,11 +12,19 @@ from pydantic import (
     StringConstraints,
     TypeAdapter,
     field_validator,
+    model_validator,
 )
 
 from intent_platform.application.admin_bonuses import BonusMutationOutcome, NewBonus
 from intent_platform.application.admin_promotions import NewPromotion
 from intent_platform.application.admin_users import NewTestUser
+from intent_platform.application.run_inspection import (
+    ConversationCursorToken,
+    ConversationListSpec,
+    ConversationSortDirection,
+    ConversationSortField,
+    LanguageCode,
+)
 from intent_platform.domain.admin_config_mutations import (
     AdminConfigArtifactRef,
     AdminConfigOperation,
@@ -44,11 +52,14 @@ from intent_platform.storage.business_models import (
 )
 from intent_platform.storage.identity import (
     CountryCode,
+    EmailSearchPrefix,
     NonNegativeAmount,
     NormalizedEmail,
     RoleCode,
+    UserProfileReplacement,
     UserRecord,
     UserRecordPage,
+    UserSearchResult,
 )
 
 from .models import StrictApiModel
@@ -193,12 +204,22 @@ class AdminBonusMutationResponse(StrictApiModel):
 
 
 class AdminUserListQuery(BaseModel):
-    """HTTP query values are text, but unknown and out-of-range values fail closed."""
+    """Choose either the stable user-id page or one bounded email-prefix search."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     limit: Annotated[int, Field(ge=1, le=100)] = 50
     after_user_id: AdminResourceId | None = None
+    email_prefix: EmailSearchPrefix | None = None
+
+    @model_validator(mode="after")
+    def validate_listing_mode(self) -> AdminUserListQuery:
+        if self.email_prefix is not None:
+            if self.after_user_id is not None:
+                raise ValueError("email_prefix cannot be combined with after_user_id")
+            if self.limit > 25:
+                raise ValueError("email-prefix search limit cannot exceed 25")
+        return self
 
 
 class AdminUserCreateRequest(StrictApiModel):
@@ -231,6 +252,42 @@ class AdminUserCreateRequest(StrictApiModel):
             total_deposit=Decimal(self.total_deposit),
             is_active=self.is_active,
         )
+
+
+class AdminUserProfileReplaceRequest(StrictApiModel):
+    """Replace only the mutable profile; identity and lifecycle fields are absent."""
+
+    country: CountryCode
+    roles: AdminCreateRoles = ()
+    turnover: DecimalAmountText = "0"
+    total_deposit: DecimalAmountText = "0"
+    expected_revision: Annotated[int, Field(ge=1)]
+
+    @field_validator("roles")
+    @classmethod
+    def validate_unique_roles(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if len(value) != len(set(value)):
+            raise ValueError("roles must be unique")
+        return value
+
+    @field_validator("turnover", "total_deposit")
+    @classmethod
+    def validate_decimal_contract(cls, value: str) -> str:
+        amount = _AMOUNT_ADAPTER.validate_python(Decimal(value), strict=True)
+        return format(amount, "f")
+
+    def to_profile(self) -> UserProfileReplacement:
+        return UserProfileReplacement(
+            country=self.country,
+            roles=self.roles,
+            turnover=Decimal(self.turnover),
+            total_deposit=Decimal(self.total_deposit),
+        )
+
+
+class AdminUserActiveRequest(StrictApiModel):
+    active: bool
+    expected_revision: Annotated[int, Field(ge=1)]
 
 
 class AdminUserResponse(StrictApiModel):
@@ -290,6 +347,16 @@ class AdminUserPageResponse(StrictApiModel):
             next_after_user_id=page.next_after_user_id,
         )
 
+    @classmethod
+    def from_search(cls, result: UserSearchResult) -> AdminUserPageResponse:
+        """Expose a bounded search without inventing a user-id pagination cursor."""
+
+        return cls(
+            tenant_id=result.tenant_id,
+            items=tuple(AdminUserResponse.from_record(item) for item in result.items),
+            next_after_user_id=None,
+        )
+
 
 IsoDateTimeText = Annotated[
     str,
@@ -333,12 +400,30 @@ class AdminPromotionListQuery(BaseModel):
 
 
 class AdminConversationListQuery(BaseModel):
-    """HTTP query values are text, but unknown and out-of-range values fail closed."""
+    """Bounded filters and keyset order for the authenticated tenant."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     limit: Annotated[int, Field(ge=1, le=100)] = 50
-    after_conversation_id: AdminResourceId | None = None
+    cursor: ConversationCursorToken | None = None
+    email: NormalizedEmail | None = None
+    user_id: AdminResourceId | None = None
+    conversation_id: AdminResourceId | None = None
+    requires_operator: bool | None = None
+    preferred_language: LanguageCode | None = None
+    sort_by: ConversationSortField = ConversationSortField.UPDATED_AT
+    sort_direction: ConversationSortDirection = ConversationSortDirection.DESC
+
+    def to_spec(self) -> ConversationListSpec:
+        return ConversationListSpec(
+            email=self.email,
+            user_id=self.user_id,
+            conversation_id=self.conversation_id,
+            requires_operator=self.requires_operator,
+            preferred_language=self.preferred_language,
+            sort_by=self.sort_by,
+            sort_direction=self.sort_direction,
+        )
 
 
 class AdminPromotionPresentation(StrictApiModel):

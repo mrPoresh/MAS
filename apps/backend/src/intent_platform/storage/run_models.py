@@ -7,6 +7,9 @@ from pydantic import Field, model_validator
 from intent_platform.application.reply_delivery import PreparedDeliveryRun
 from intent_platform.application.run_audit import RunAudit
 from intent_platform.application.run_launch_worker import RunLaunchRetryableError
+from intent_platform.application.verified_reply_delivery import (
+    PreparedVerifiedResponseDelivery,
+)
 from intent_platform.domain.assembly import ActiveRunFence
 from intent_platform.domain.base import (
     ContractModel,
@@ -86,6 +89,7 @@ class RunRecord(ContractModel):
     command: ActionCommand | None = None
     reply_plan: ReplyPlan | None = None
     prepared_delivery: PreparedDeliveryRun | None = None
+    verified_delivery: PreparedVerifiedResponseDelivery | None = None
     receipt: ExecutionReceipt | None = None
     audit: RunAudit | None = None
     created_at: UtcDateTime
@@ -117,11 +121,12 @@ class RunRecord(ContractModel):
         command = self.command
         plan = self.reply_plan
         delivery = self.prepared_delivery
+        verified_delivery = self.verified_delivery
         commit = self.fence.action_commit
         if (command is None) != (plan is None):
             raise ValueError("action command and reply plan must be persisted together")
         if command is None:
-            if delivery is not None:
+            if delivery is not None or verified_delivery is not None:
                 raise ValueError("a delivery bundle requires its StoreReply command")
             if self.schema_version == "1.0":
                 # Version 1 persisted ActionCommitBoundary without the command
@@ -149,21 +154,34 @@ class RunRecord(ContractModel):
             raise ValueError("action command must be fixed at commit time")
 
         if command.action == ActionName.STORE_REPLY:
-            if delivery is None:
-                raise ValueError("StoreReply requires its receipt-backed delivery bundle")
-            if (
-                delivery.child_context != self.context
-                or delivery.child_fence.action_commit != commit
-                or delivery.command != command
-                or delivery.reply_plan != plan
-                or delivery.child_context.tenant_id != self.tenant_id
-                or delivery.child_context.run_id != self.run_id
-            ):
-                raise ValueError("StoreReply record contradicts its prepared delivery")
+            if (delivery is None) == (verified_delivery is None):
+                raise ValueError("StoreReply requires exactly one discriminated delivery bundle")
+            if delivery is not None:
+                if (
+                    delivery.child_context != self.context
+                    or delivery.child_fence.action_commit != commit
+                    or delivery.command != command
+                    or delivery.reply_plan != plan
+                    or delivery.child_context.tenant_id != self.tenant_id
+                    or delivery.child_context.run_id != self.run_id
+                ):
+                    raise ValueError("StoreReply record contradicts its receipt-backed delivery")
+            else:
+                assert verified_delivery is not None
+                if (
+                    verified_delivery.context != self.context
+                    or verified_delivery.fence.action_commit != commit
+                    or verified_delivery.commit != commit
+                    or verified_delivery.command != command
+                    or verified_delivery.reply_plan != plan
+                    or verified_delivery.context.tenant_id != self.tenant_id
+                    or verified_delivery.context.run_id != self.run_id
+                ):
+                    raise ValueError("StoreReply record contradicts its verified delivery")
             return
 
-        if delivery is not None:
-            raise ValueError("a business parent cannot carry a delivery child bundle")
+        if delivery is not None or verified_delivery is not None:
+            raise ValueError("a business parent cannot carry a delivery bundle")
         if command.action not in {
             ActionName.REQUEST_BONUS,
             ActionName.MARK_OPERATOR_REQUIRED,

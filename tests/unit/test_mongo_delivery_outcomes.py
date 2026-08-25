@@ -12,15 +12,39 @@ from intent_platform.application.reply_delivery import (
     DELIVERY_DEADLINE_SECONDS,
     DeliveryProjectionNotReadyError,
 )
+from intent_platform.application.verified_reply_delivery import (
+    prepare_verified_response_delivery,
+)
 from intent_platform.domain.base import ArtifactMeta, fingerprint_text
-from intent_platform.domain.enums import ActionName, ReceiptStatus, RunStatus
+from intent_platform.domain.enums import (
+    ActionName,
+    IntentId,
+    ReceiptStatus,
+    RunStatus,
+    VerificationDecision,
+)
 from intent_platform.domain.execution import ActionCommand, ExecutionReceipt
 from intent_platform.storage.mongo_outbox import MongoActionOutboxRepository
 from intent_platform.storage.mongo_runs import MongoSealedTurnRepository
-from intent_platform.storage.outbox_models import OutboxLeaseConflict
+from intent_platform.storage.outbox_codec import (
+    outbox_document_payload,
+    receipt_record_from_document,
+)
+from intent_platform.storage.outbox_models import ActionOutboxEntry, OutboxLeaseConflict
+from intent_platform.storage.run_codec import run_document_payload, run_record_from_document
+from intent_platform.storage.run_models import RunRecord
 
 from tests.unit.test_mongo_ingress import _UNIQUE_KEYS, _FakeClient, _FakeDatabase
 from tests.unit.test_mongo_runs import LEASE, NOW, _prepared_action, _seed
+from tests.unit.test_verified_reply_delivery import (
+    _context as _direct_context,
+)
+from tests.unit.test_verified_reply_delivery import (
+    _outcome as _direct_outcome,
+)
+from tests.unit.test_verified_reply_delivery import (
+    _verified_fence as _direct_verified_fence,
+)
 
 _UNIQUE_KEYS["runs"] = (
     ("tenant_id", "run_id"),
@@ -354,6 +378,124 @@ class MongoDeliveryOutcomeTests(unittest.TestCase):
         self.assertEqual(2, len(database["runs"].documents))
         self.assertEqual(2, len(database["action_commands"].documents))
         self.assertEqual(2, len(database["execution_receipts"].documents))
+
+    def test_direct_safe_clarification_completes_once_with_its_exact_receipt(self) -> None:
+        database = _FakeDatabase()
+        client = _FakeClient(database)
+        context = _direct_context()
+        verification, response = _direct_outcome(
+            IntentId.UNKNOWN,
+            text="This source wording must be replaced.",
+            reason="intent.unknown",
+            decision=VerificationDecision.NEEDS_CLARIFICATION,
+        )
+        prepared = prepare_verified_response_delivery(
+            context,
+            _direct_verified_fence(),
+            verification,
+            response,
+            response.meta.created_at + timedelta(seconds=1),
+        )
+        assert prepared is not None
+        record = RunRecord(
+            tenant_id=context.tenant_id,
+            run_id=context.run_id,
+            conversation_id=context.conversation_id,
+            turn_id=context.turn_id,
+            context=context,
+            fence=prepared.fence,
+            reason_code="clarification_required",
+            command=prepared.command,
+            reply_plan=prepared.reply_plan,
+            verified_delivery=prepared,
+            created_at=prepared.command.meta.created_at,
+        )
+        database["runs"].documents.append(run_document_payload(record))
+        database["action_commands"].documents.append(
+            outbox_document_payload(
+                ActionOutboxEntry(
+                    tenant_id=context.tenant_id,
+                    run_id=context.run_id,
+                    command_id=prepared.command.command_id,
+                    idempotency_key=prepared.command.idempotency_key,
+                    command=prepared.command,
+                    available_at=prepared.command.meta.created_at,
+                    created_at=prepared.command.meta.created_at,
+                    updated_at=prepared.command.meta.created_at,
+                )
+            )
+        )
+        outbox = MongoActionOutboxRepository(  # type: ignore[arg-type]
+            database,
+            client,
+            tenant_id=context.tenant_id,
+        )
+        claimed = outbox.claim_due_command(
+            worker_id="direct-delivery-worker",
+            now=prepared.command.meta.created_at,
+            lease_until=prepared.command.deadline_at,
+        )
+        assert claimed is not None
+        self.assertEqual(prepared.command, claimed.command)
+        binding = next(
+            item
+            for item in context.dependency_lock.action_bindings
+            if item.binding_ref == prepared.command.action_binding_ref
+        )
+        receipt = ExecutionReceipt(
+            meta=ArtifactMeta(
+                artifact_id="receipt-direct-clarification",
+                tenant_id=context.tenant_id,
+                run_id=context.run_id,
+                created_at=prepared.command.meta.created_at + timedelta(seconds=1),
+            ),
+            receipt_id="receipt-direct-clarification",
+            command_ref=prepared.command.to_ref(),
+            executor_ref=binding.executor_ref,
+            action_binding_ref=binding.binding_ref,
+            idempotency_key=prepared.command.idempotency_key,
+            status=ReceiptStatus.COMPLETED,
+            before_subject_revision=(
+                prepared.command.revision_fence.expected_subject_revision
+            ),
+            after_subject_revision=(
+                prepared.command.revision_fence.expected_subject_revision
+            ),
+            before_conversation_revision=(
+                prepared.command.revision_fence.expected_conversation_revision
+            ),
+            after_conversation_revision=(
+                prepared.command.revision_fence.expected_conversation_revision + 1
+            ),
+            result_code="store_reply_completed",
+            reconciliation_required=False,
+        )
+
+        completed = outbox.complete_with_receipt(
+            command_id=prepared.command.command_id,
+            worker_id="direct-delivery-worker",
+            receipt=receipt,
+            completed_at=receipt.meta.created_at,
+        )
+
+        self.assertEqual(OutboxEntryStatus.COMPLETED, completed.status)
+        self.assertEqual(1, len(database["runs"].documents))
+        self.assertEqual(1, len(database["action_commands"].documents))
+        self.assertEqual(1, len(database["execution_receipts"].documents))
+        stored = run_record_from_document(database["runs"].documents[0])
+        self.assertEqual(RunStatus.COMPLETED, stored.fence.status)
+        self.assertEqual(receipt, stored.receipt)
+        stored_receipt = receipt_record_from_document(
+            database["execution_receipts"].documents[0]
+        )
+        self.assertEqual(receipt, stored_receipt.receipt)
+        self.assertIsNone(
+            outbox.claim_due_command(
+                worker_id="another-worker",
+                now=receipt.meta.created_at,
+                lease_until=receipt.meta.created_at + LEASE,
+            )
+        )
 
     def test_noncompleted_business_receipts_never_create_delivery(self) -> None:
         expected = {

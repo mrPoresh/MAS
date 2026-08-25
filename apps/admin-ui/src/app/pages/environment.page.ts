@@ -18,8 +18,8 @@ import { RUNTIME_CONFIG } from '../core/runtime-config';
         <p class="eyebrow">Runtime boundary</p>
         <h1>Environment & health</h1>
         <p class="subtitle">
-          Configure the local admin credential and inspect only the backend's public,
-          non-secret runtime state.
+          Configure separate local Admin and ingress credentials, then inspect only the
+          backend's public, non-secret runtime state.
         </p>
       </div>
       <button class="btn" type="button" (click)="refresh()" [disabled]="loading()">
@@ -31,8 +31,8 @@ import { RUNTIME_CONFIG } from '../core/runtime-config';
       <section class="card" aria-labelledby="session-heading">
         <div class="card-header">
           <h2 id="session-heading">Admin session</h2>
-          <span class="pill" [class.good]="session.configured()">
-            {{ session.configured() ? 'configured' : 'not configured' }}
+          <span class="pill" [class.good]="session.liveChatConfigured()">
+            {{ session.liveChatConfigured() ? 'admin + ingress ready' : (session.configured() ? 'admin only' : 'not configured') }}
           </span>
         </div>
         <form class="form-grid" (ngSubmit)="saveSession()">
@@ -48,13 +48,25 @@ import { RUNTIME_CONFIG } from '../core/runtime-config';
             />
           </label>
           <label class="wide" for="session-token">
-            Local bearer token
+            Admin bearer token
             <input
               id="session-token"
               name="token"
               type="password"
               autocomplete="off"
               [(ngModel)]="bearerToken"
+              placeholder="Paste MAS_LOCAL_ADMIN_OWNER_TOKEN or MAS_LOCAL_ADMIN_TESTER_TOKEN"
+              required
+            />
+          </label>
+          <label class="wide" for="session-ingress-token">
+            Ingress bearer token
+            <input
+              id="session-ingress-token"
+              name="ingressToken"
+              type="password"
+              autocomplete="off"
+              [(ngModel)]="ingressBearerToken"
               placeholder="Paste MAS_LOCAL_INGRESS_TOKEN"
               required
             />
@@ -67,8 +79,9 @@ import { RUNTIME_CONFIG } from '../core/runtime-config';
           </div>
         </form>
         <p class="notice">
-          The token is stored only in <code>sessionStorage</code>; closing the tab removes the
-          browser session. It is never placed in a URL or persisted in local storage.
+          Both tokens are stored only in <code>sessionStorage</code>; closing the tab removes the
+          browser session. The ingress credential is sent only to <code>/v1/ingress/*</code>;
+          the Admin credential is used for Admin API requests.
         </p>
         @if (sessionMessage()) {
           <p class="success" role="status">{{ sessionMessage() }}</p>
@@ -127,6 +140,7 @@ export class EnvironmentPage implements OnInit {
   readonly sessionError = signal('');
   tenantId = this.session.tenantId();
   bearerToken = '';
+  ingressBearerToken = '';
 
   ngOnInit(): void {
     this.refresh();
@@ -162,11 +176,15 @@ export class EnvironmentPage implements OnInit {
     this.sessionError.set('');
     this.sessionMessage.set('');
     try {
+      if (!this.bearerToken.trim()) throw new Error('Admin bearer token is required');
+      if (!this.ingressBearerToken.trim()) throw new Error('Ingress bearer token is required');
       this.session.setTenant(this.tenantId);
       this.session.setBearerToken(this.bearerToken);
+      this.session.setIngressBearerToken(this.ingressBearerToken);
       this.bearerToken = '';
+      this.ingressBearerToken = '';
       this.tenantId = this.session.tenantId();
-      this.sessionMessage.set('Tenant and bearer token saved for this tab.');
+      this.sessionMessage.set('Tenant, Admin token and ingress token saved for this tab.');
     } catch (error: unknown) {
       this.sessionError.set(
         error instanceof Error ? error.message : 'Unable to configure the session',
@@ -178,6 +196,7 @@ export class EnvironmentPage implements OnInit {
     this.session.clear();
     this.tenantId = '';
     this.bearerToken = '';
+    this.ingressBearerToken = '';
     this.sessionError.set('');
     this.sessionMessage.set('Browser-tab session cleared.');
   }

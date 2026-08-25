@@ -59,11 +59,12 @@ def expected_reply_plan_id(
 
 
 class ReplyPlan(ArtifactModel):
-    """A deterministic message authorized before a receipt can release it.
+    """A deterministic message fixed before StoreReply can persist it.
 
-    The source response is not authority for the business claim.  The versioned
-    template identifies the deterministic transformer that produced ``text``;
-    the completed business receipt remains the authority that may release it.
+    The versioned template identifies the deterministic transformer that
+    produced ``text``. Business-success plans still require a completed
+    business receipt; informational plans may be authorized directly only by
+    the separate verified-response delivery contract.
     """
 
     plan_id: OpaqueId
@@ -281,6 +282,132 @@ class ReceiptBackedDeliveryProposal(ArtifactModel):
         if self.proposal_id != expected_id:
             raise ValueError("delivery proposal id is not deterministic")
         return self
+
+
+def expected_verified_delivery_proposal_id(
+    *,
+    tenant_id: str,
+    run_id: str,
+    verification_ref: ArtifactRef,
+    response_ref: ArtifactRef,
+    reply_plan_ref: ArtifactRef,
+    arguments_fingerprint: str,
+) -> str:
+    """Derive one direct StoreReply proposal from its exact verified response."""
+
+    return "verified-delivery-proposal-" + fingerprint_text(
+        "\x1f".join(
+            (
+                tenant_id,
+                run_id,
+                verification_ref.canonical_fingerprint(),
+                response_ref.canonical_fingerprint(),
+                reply_plan_ref.canonical_fingerprint(),
+                arguments_fingerprint,
+            )
+        )
+    )
+
+
+class VerifiedResponseDeliveryProposal(ArtifactModel):
+    """Propose StoreReply directly from one deterministic safe verified response."""
+
+    proposal_id: OpaqueId
+    action: Literal[ActionName.STORE_REPLY] = ActionName.STORE_REPLY
+    action_ref: VersionedRef
+    arguments: StoreReplyArgs
+    verification_ref: ArtifactRef
+    response_ref: ArtifactRef
+    reply_plan_ref: ArtifactRef
+    revision_fence: RevisionFence
+    idempotency_scope: OpaqueId
+    arguments_fingerprint: Fingerprint
+
+    @model_validator(mode="after")
+    def validate_proposal(self) -> VerifiedResponseDeliveryProposal:
+        if self.proposal_id != self.meta.artifact_id:
+            raise ValueError("verified delivery proposal id must match its artifact id")
+        if self.action_ref.kind != "action":
+            raise ValueError("verified delivery proposal requires a published action")
+        if self.verification_ref.artifact_kind != "verification_result":
+            raise ValueError("verified delivery proposal requires a verification result")
+        if self.response_ref.artifact_kind != "combined_read_only_response":
+            raise ValueError("verified delivery proposal requires a combined response")
+        if self.reply_plan_ref.artifact_kind != "reply_plan":
+            raise ValueError("verified delivery proposal requires a reply plan")
+        refs = (self.verification_ref, self.response_ref, self.reply_plan_ref)
+        if any(
+            ref.tenant_id != self.meta.tenant_id or ref.run_id != self.meta.run_id
+            for ref in refs
+        ):
+            raise ValueError("verified delivery proposal crossed its run scope")
+        if self.arguments.canonical_fingerprint() != self.arguments_fingerprint:
+            raise ValueError("verified delivery arguments fingerprint mismatch")
+        if not arguments_match_fence(self.action, self.arguments, self.revision_fence):
+            raise ValueError("verified delivery arguments do not match their revision fence")
+        expected_id = expected_verified_delivery_proposal_id(
+            tenant_id=self.meta.tenant_id,
+            run_id=self.meta.run_id,
+            verification_ref=self.verification_ref,
+            response_ref=self.response_ref,
+            reply_plan_ref=self.reply_plan_ref,
+            arguments_fingerprint=self.arguments_fingerprint,
+        )
+        if self.proposal_id != expected_id:
+            raise ValueError("verified delivery proposal id is not deterministic")
+        return self
+
+
+def expected_verified_delivery_idempotency_scope(
+    context: RunContext,
+    response_ref: ArtifactRef,
+) -> str:
+    return fingerprint_text(
+        "\x1f".join(
+            (
+                context.tenant_id,
+                context.turn_id,
+                ActionName.STORE_REPLY.value,
+                response_ref.fingerprint,
+            )
+        )
+    )
+
+
+def expected_verified_delivery_idempotency_key(
+    context: RunContext,
+    proposal: VerifiedResponseDeliveryProposal,
+) -> str:
+    return fingerprint_text(
+        "\x1f".join(
+            (
+                context.tenant_id,
+                proposal.action.value,
+                proposal.action_ref.canonical_fingerprint(),
+                proposal.idempotency_scope,
+                proposal.arguments_fingerprint,
+                proposal.verification_ref.fingerprint,
+                proposal.response_ref.fingerprint,
+                proposal.reply_plan_ref.fingerprint,
+            )
+        )
+    )
+
+
+def expected_verified_delivery_command_id(
+    context: RunContext,
+    proposal: VerifiedResponseDeliveryProposal,
+) -> str:
+    return "verified-delivery-command-" + fingerprint_text(
+        "\x1f".join(
+            (
+                context.tenant_id,
+                context.run_id,
+                proposal.proposal_id,
+                proposal.canonical_fingerprint(),
+            )
+        )
+    )
 
 
 def expected_delivery_idempotency_scope(

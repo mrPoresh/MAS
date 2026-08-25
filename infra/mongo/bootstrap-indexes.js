@@ -12,6 +12,7 @@ if (!/^[A-Za-z0-9_-]+$/.test(databaseName)) {
 // refuses to redefine a name with a different key, so the superseded definition
 // is dropped first. A fresh deployment simply has nothing to drop.
 const supersededIndexes = {
+  conversations: ["ix_conversations_tenant_user_updated"],
   turn_snapshots: ["ix_turn_snapshots_tenant_launch_lease"],
   scenario_versions: [
     "uq_scenario_versions_tenant_key",

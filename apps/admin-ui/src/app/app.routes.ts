@@ -33,6 +33,14 @@ export const routes: Routes = [
       import('./pages/conversations.page').then((module) => module.ConversationsPage),
   },
   {
+    path: 'worker',
+    title: 'Worker operations · Intent Platform Lab',
+    loadComponent: () =>
+      import('./pages/worker-operations.page').then(
+        (module) => module.WorkerOperationsPage,
+      ),
+  },
+  {
     path: 'runs/:runId',
     title: 'Run inspector · Intent Platform Lab',
     loadComponent: () =>

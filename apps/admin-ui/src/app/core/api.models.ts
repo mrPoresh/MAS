@@ -46,6 +46,19 @@ export interface CreateAdminUserRequest {
   readonly is_active: boolean;
 }
 
+export interface ReplaceAdminUserProfileRequest {
+  readonly country: string;
+  readonly roles: readonly string[];
+  readonly turnover: string;
+  readonly total_deposit: string;
+  readonly expected_revision: number;
+}
+
+export interface SetAdminUserActiveRequest {
+  readonly active: boolean;
+  readonly expected_revision: number;
+}
+
 export interface AdminPromotionPresentation {
   readonly language: string;
   readonly name: string;
@@ -112,7 +125,11 @@ export interface SetAdminBonusActiveRequest {
 }
 
 export type AdminConfigResourceKind = 'user' | 'promotion' | 'bonus';
-export type AdminConfigOperation = 'create' | 'set_active' | 'set_enabled';
+export type AdminConfigOperation =
+  | 'create'
+  | 'replace_profile'
+  | 'set_active'
+  | 'set_enabled';
 export type AdminConfigReceiptStatus =
   | 'completed'
   | 'failed'
@@ -174,6 +191,7 @@ export interface AdminConversationSummary {
   readonly tenant_id: string;
   readonly conversation_id: string;
   readonly user_id: string;
+  readonly user_email: string;
   readonly preferred_language: string;
   readonly revision: number;
   readonly last_message_sequence: number;
@@ -185,7 +203,24 @@ export interface AdminConversationSummary {
 export interface AdminConversationPage {
   readonly tenant_id: string;
   readonly items: readonly AdminConversationSummary[];
-  readonly next_after_conversation_id: string | null;
+  readonly sort_by: AdminConversationSortField;
+  readonly sort_direction: AdminSortDirection;
+  readonly next_cursor: string | null;
+}
+
+export type AdminConversationSortField = 'updated_at' | 'conversation_id';
+export type AdminSortDirection = 'asc' | 'desc';
+
+export interface AdminConversationListQuery {
+  readonly cursor: string | null;
+  readonly limit?: number;
+  readonly email?: string;
+  readonly userId?: string;
+  readonly conversationId?: string;
+  readonly requiresOperator?: boolean;
+  readonly preferredLanguage?: string;
+  readonly sortBy: AdminConversationSortField;
+  readonly sortDirection: AdminSortDirection;
 }
 
 export interface AdminConversationMessage {
@@ -254,6 +289,127 @@ export interface AdminConversationDetail {
   readonly messages: readonly AdminConversationMessage[];
   readonly turns: readonly AdminTurnSummary[];
   readonly runs: readonly AdminRunSummary[];
+  readonly messages_has_more: boolean;
+  readonly turns_has_more: boolean;
+  readonly runs_has_more: boolean;
+}
+
+export type AdminWorkerWindow = '15m' | '1h' | '24h';
+export type AdminWorkerRuntimeState =
+  | 'online'
+  | 'busy'
+  | 'stale'
+  | 'stopped'
+  | 'failed'
+  | 'unknown'
+  | 'instance_conflict';
+
+export interface AdminWorkerCoverage {
+  readonly scan_cap: number;
+  readonly scanned_runs: number;
+  readonly complete: boolean;
+}
+
+export interface AdminWorkerRuntimeStatus {
+  readonly authority: 'diagnostic';
+  readonly state: AdminWorkerRuntimeState;
+  readonly worker_id: string | null;
+  readonly instance_id: string | null;
+  readonly started_at: string | null;
+  readonly last_tick_started_at: string | null;
+  readonly last_tick_finished_at: string | null;
+  readonly current_stage: string | null;
+  readonly last_status: string | null;
+  readonly poll_seconds: number | null;
+  readonly lease_seconds: number | null;
+  readonly action_path_enabled: boolean | null;
+  readonly active_instances: number;
+}
+
+export interface AdminWorkerQueueLane {
+  readonly authority: 'durable';
+  readonly ready: number;
+  readonly scheduled: number;
+  readonly leased_live: number;
+  readonly expired_leases: number;
+  readonly retries: number;
+  readonly dead_letters: number;
+  readonly oldest_due_at: string | null;
+  readonly oldest_due_age_ms: number | null;
+  readonly truncated: boolean;
+}
+
+export interface AdminWorkerQueues {
+  readonly assembly_events: AdminWorkerQueueLane;
+  readonly turn_candidates: AdminWorkerQueueLane;
+  readonly run_launch: AdminWorkerQueueLane;
+  readonly action_outbox: AdminWorkerQueueLane;
+}
+
+export interface AdminWorkerActivity {
+  readonly authority: 'durable';
+  readonly ingress_accepted: number;
+  readonly turns_sealed: number;
+  readonly runs_recorded: number;
+  readonly commands_completed: number;
+  readonly replies_delivered: number;
+  readonly complete: boolean;
+}
+
+export interface AdminWorkerUsage {
+  readonly authority: 'durable';
+  readonly runs_with_usage: number;
+  readonly model_calls: number;
+  readonly model_call_ceiling: number;
+  readonly max_model_calls_observed: number;
+  readonly model_call_ceiling_violations: number;
+  readonly input_tokens: number;
+  readonly output_tokens: number;
+  readonly total_tokens: number;
+  readonly cached_input_tokens: number | null;
+  readonly cost_microunits: number;
+  readonly model_latency_ms: number;
+  readonly read_calls: number;
+  readonly max_parallel_reads: number;
+  readonly complete: boolean;
+}
+
+export interface AdminWorkerFailure {
+  readonly stage: string;
+  readonly reason_code: string;
+  readonly observed_at: string;
+  readonly run_id: string | null;
+  readonly command_id: string | null;
+}
+
+export interface AdminWorkerFailures {
+  readonly authority: 'durable';
+  readonly retries: number;
+  readonly dead_letters: number;
+  readonly reconciliation_required: number;
+  readonly recent: readonly AdminWorkerFailure[];
+  readonly complete: boolean;
+}
+
+export interface AdminWorkerTelemetry {
+  readonly authority: 'diagnostic';
+  readonly available: boolean;
+  readonly grafana_url: string | null;
+  readonly logs_url: string | null;
+  readonly traces_url: string | null;
+}
+
+export interface AdminWorkerOperationsSnapshot {
+  readonly tenant_id: string;
+  readonly generated_at: string;
+  readonly window: AdminWorkerWindow;
+  readonly coverage: AdminWorkerCoverage;
+  readonly runtime: AdminWorkerRuntimeStatus;
+  readonly queues: AdminWorkerQueues;
+  readonly activity: AdminWorkerActivity;
+  readonly usage: AdminWorkerUsage;
+  readonly failures: AdminWorkerFailures;
+  readonly telemetry: AdminWorkerTelemetry;
 }
 
 export interface IngressMessageRequest {

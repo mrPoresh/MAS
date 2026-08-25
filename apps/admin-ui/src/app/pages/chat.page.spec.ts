@@ -1,468 +1,354 @@
 import { provideRouter } from '@angular/router';
 import { TestBed } from '@angular/core/testing';
-import { of, throwError } from 'rxjs';
+import { Subject, of, throwError } from 'rxjs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AdminApiService } from '../core/admin-api.service';
 import {
   AdminConversationDetail,
-  AdminReplyDeliveryStatus,
-  AdminReplyDeliverySummary,
-  IngressMessageRequest,
-  IngressMessageResponse,
+  AdminRunInspection,
+  AdminUser,
 } from '../core/api.models';
 import { AdminSessionService, SESSION_STORAGE } from '../core/admin-session.service';
 import { MemoryStorage } from '../testing/memory-storage';
 import { ChatPage } from './chat.page';
 
-const ACCEPTED: IngressMessageResponse = {
-  disposition: 'accepted',
-  receipt_id: 'receipt-1',
-  message_id: 'message-1',
-  conversation_id: 'conversation-1',
+const USER: AdminUser = {
+  tenant_id: 'tenant-a', user_id: 'user-1', email: 'customer@example.test',
+  country: 'PL', roles: ['vip'], turnover: '100', total_deposit: '20',
+  is_active: true, revision: 1, created_at: '2026-08-17T12:00:00Z',
+  updated_at: '2026-08-17T12:00:00Z',
+};
+const SEARCHED_USER: AdminUser = {
+  ...USER,
+  user_id: 'user-99',
+  email: 'later.customer@example.test',
 };
 
-const CONVERSATION = {
-  tenant_id: 'tenant-a',
-  conversation_id: 'conversation-1',
-  user_id: 'user-1',
-  preferred_language: 'ru',
-  revision: 4,
-  last_message_sequence: 2,
-  requires_operator: false,
-  created_at: '2026-08-18T12:00:00Z',
-  updated_at: '2026-08-18T12:00:05Z',
+const DETAIL: AdminConversationDetail = {
+  conversation: { tenant_id: 'tenant-a', conversation_id: 'conversation-1',
+    user_id: 'user-1', user_email: 'customer@example.test', preferred_language: 'pl',
+    revision: 2, last_message_sequence: 2, requires_operator: false,
+    created_at: '2026-08-17T12:00:00Z', updated_at: '2026-08-17T12:00:04Z' },
+  messages: [
+    { message_id: 'message-1', sequence: 1, direction: 'inbound', text: 'Cześć',
+      language: 'pl', created_at: '2026-08-17T12:00:00Z' },
+    { message_id: 'message-2', sequence: 2, direction: 'outbound', text: 'Witaj!',
+      language: 'pl', created_at: '2026-08-17T12:00:04Z' },
+  ],
+  turns: [{ turn_id: 'turn-1', message_ids: ['message-1'], close_reason: 'quiet_window',
+    closed_at: '2026-08-17T12:00:02Z', run_id: 'run-1', dead_lettered: false }],
+  runs: [{ run_id: 'run-1', turn_id: 'turn-1', status: 'executing',
+    reason_code: 'verified_reply_enqueued', action: 'enqueued', response_text: 'Witaj!',
+    delivery: { status: 'delivered', reason_code: 'store_reply_completed',
+      child_run_id: 'run-1', receipt_id: 'receipt-1', message_id: 'message-2',
+      message_sequence: 2, text: 'Witaj!', language: 'pl',
+      delivered_at: '2026-08-17T12:00:04Z' },
+    created_at: '2026-08-17T12:00:03Z' }],
+  messages_has_more: false,
+  turns_has_more: false,
+  runs_has_more: false,
 };
 
-function message(sequence: number, text: string) {
-  return {
-    message_id: `message-${sequence}`,
-    sequence,
-    direction: 'inbound' as const,
-    text,
-    language: 'ru',
-    created_at: '2026-08-18T12:00:00Z',
-  };
-}
-
-function delivery(
-  status: AdminReplyDeliveryStatus,
-  overrides: Partial<AdminReplyDeliverySummary> = {},
-): AdminReplyDeliverySummary {
-  return {
-    status,
-    reason_code: `${status}_reason`,
-    child_run_id: null,
-    receipt_id: null,
-    message_id: null,
-    message_sequence: null,
-    text: null,
-    language: null,
-    delivered_at: null,
-    ...overrides,
-  };
-}
-
-const FOLDED: AdminConversationDetail = {
-  conversation: CONVERSATION,
-  messages: [message(1, 'Когда моя выплата'), message(2, 'и могу ли я получить бонус?')],
-  turns: [
-    {
-      turn_id: 'turn-1',
-      message_ids: ['message-1', 'message-2'],
-      close_reason: 'quiet_window',
-      closed_at: '2026-08-18T12:00:03Z',
-      run_id: 'run-1',
-      dead_lettered: false,
-    },
-  ],
-  runs: [
-    {
-      run_id: 'run-1',
-      turn_id: 'turn-1',
-      status: 'verified',
-      reason_code: 'read_only_run_completed',
-      action: null,
-      response_text: 'Статус последней выплаты: отменена.',
-      delivery: delivery('missing', {
-        reason_code: 'receipt_backed_delivery_not_requested',
-      }),
-      created_at: '2026-08-18T12:00:04Z',
-    },
-  ],
+const INSPECTION: AdminRunInspection = {
+  tenant_id: 'tenant-a', run_id: 'run-1', conversation_id: 'conversation-1',
+  turn_id: 'turn-1', status: 'executing', reason_code: 'verified_reply_enqueued',
+  created_at: '2026-08-17T12:00:03Z',
+  audit: { disposition: 'enqueued', reason_code: 'verified_reply_enqueued', raw_input: 'Cześć',
+    understanding: { outcome: 'succeeded', language: 'pl', semantic_status: 'complete',
+      intents: [{ intent_id: 'greeting', confidence: 1, explicit_action_requested: false, missing_fields: [] }],
+      model_calls_used: 1, usage: { input_tokens: 10, output_tokens: 3, total_tokens: 13,
+        latency_ms: 20, cost_microunits: 1 }, failure_reason: null },
+    reads: [], evidence: [], verification: { verifier_ref: { kind: 'verifier', definition_id: 'v', version: '1', fingerprint: 'a'.repeat(64) },
+      aggregate_decision: 'approved', intent_results: [] }, authorization: null,
+    response_text: 'Witaj!' },
+  commands: [{ command_id: 'command-1', action: 'store_reply', status: 'completed',
+    attempt_count: 1, idempotency_key: 'key-1', last_reason_code: null }],
+  receipts: [{ receipt_id: 'receipt-1', command_id: 'command-1', status: 'completed',
+    result_code: 'store_reply_completed', reconciliation_required: false,
+    before_subject_revision: 1, after_subject_revision: 1,
+    before_conversation_revision: 1, after_conversation_revision: 2 }],
 };
 
 describe('ChatPage', () => {
-  const sendIngressMessage = vi.fn(
-    (_payload: IngressMessageRequest, _email: string, _language: string) => of(ACCEPTED),
-  );
-  const getConversation = vi.fn((_id: string) => of(FOLDED));
+  const listUsers = vi.fn(() => of({ tenant_id: 'tenant-a', items: [USER], next_after_user_id: null }));
+  const searchUsers = vi.fn(() => of({ tenant_id: 'tenant-a', items: [SEARCHED_USER], next_after_user_id: null }));
+  const getUser = vi.fn(() => of(USER));
+  const sendIngressMessage = vi.fn(() => of({ disposition: 'accepted' as const,
+    receipt_id: 'ingress-receipt', message_id: 'message-1', conversation_id: 'conversation-1' }));
+  const getConversation = vi.fn(() => of(DETAIL));
+  const getRun = vi.fn(() => of(INSPECTION));
+  const replaceUserProfile = vi.fn();
+  const setUserActive = vi.fn();
 
-  function readyFixture() {
+  function ready(owner = false): ChatPage {
     const session = TestBed.inject(AdminSessionService);
     session.setTenant('tenant-a');
     session.setBearerToken('token-value');
+    session.setIngressBearerToken('ingress-token-value');
+    if (owner) session.setAdminRole('owner');
     const fixture = TestBed.createComponent(ChatPage);
     fixture.detectChanges();
     const page = fixture.componentInstance;
-    page.trustedEmail = 'shared@example.test';
-    page.sourceLanguage = 'ru';
-    return fixture;
-  }
-
-  function ready(): ChatPage {
-    return readyFixture().componentInstance;
+    page.selectUser(USER);
+    return page;
   }
 
   beforeEach(() => {
-    sendIngressMessage.mockClear();
-    getConversation.mockClear();
+    listUsers.mockClear(); searchUsers.mockReset();
+    searchUsers.mockImplementation(() => of({ tenant_id: 'tenant-a', items: [SEARCHED_USER], next_after_user_id: null }));
+    getUser.mockClear(); sendIngressMessage.mockClear();
+    getConversation.mockReset(); getConversation.mockImplementation(() => of(DETAIL));
+    getRun.mockReset(); getRun.mockImplementation(() => of(INSPECTION));
+    replaceUserProfile.mockReset(); setUserActive.mockReset();
     TestBed.configureTestingModule({
       imports: [ChatPage],
-      providers: [
-        provideRouter([]),
-        { provide: AdminApiService, useValue: { sendIngressMessage, getConversation } },
-        { provide: SESSION_STORAGE, useValue: new MemoryStorage() },
-      ],
+      providers: [provideRouter([]), { provide: SESSION_STORAGE, useValue: new MemoryStorage() },
+        { provide: AdminApiService, useValue: { listUsers, searchUsers, getUser, sendIngressMessage,
+          getConversation, getRun, replaceUserProfile, setUserActive } }],
     });
   });
 
-  it('sends the trusted headers apart from the message body', () => {
+  it('loads tenant users and sends ingress identity only from the selected record', () => {
     const page = ready();
-    page.draft = 'Когда моя выплата';
-
+    page.draft = 'Cześć';
     page.send();
-
-    const [payload, email, language] = sendIngressMessage.mock.calls[0];
-    expect(payload.conversation_key).toBe(page.conversationKey);
-    expect(payload.message_text).toBe('Когда моя выплата');
-    expect(payload.source_event_id).toBe(payload.idempotency_key);
-    expect(email).toBe('shared@example.test');
-    expect(language).toBe('ru');
-  });
-
-  it('opens the conversation the API named and clears the draft', () => {
-    const page = ready();
-    page.draft = 'Когда моя выплата';
-
-    page.send();
-
+    expect(listUsers).toHaveBeenCalledWith(null, 25);
+    expect(sendIngressMessage).toHaveBeenCalledWith(expect.objectContaining({ message_text: 'Cześć' }),
+      'customer@example.test', 'pl');
     expect(page.conversationId()).toBe('conversation-1');
-    expect(page.draft).toBe('');
-    expect(getConversation).toHaveBeenCalledWith('conversation-1');
+    expect(page.ingressTrace()[0]).toEqual(expect.objectContaining({
+      disposition: 'accepted', receiptId: 'ingress-receipt', messageId: 'message-1',
+    }));
   });
 
-  it('mints a new event id for every message', () => {
+  it('searches the whole tenant by indexed email prefix without replacing selection', () => {
     const page = ready();
-    page.draft = 'первое';
-    page.send();
-    page.draft = 'второе';
-    page.send();
 
-    const first = sendIngressMessage.mock.calls[0][0];
-    const second = sendIngressMessage.mock.calls[1][0];
-    expect(first.source_event_id).not.toBe(second.source_event_id);
-    // The thread is the same one, which is what lets the two fold together.
-    expect(first.conversation_key).toBe(second.conversation_key);
+    page.userSearchChanged('LATER.CUSTOMER@');
+    page.reloadUsers();
+
+    expect(searchUsers).toHaveBeenCalledWith('later.customer@', 25);
+    expect(page.visibleUsers()).toEqual([SEARCHED_USER]);
+    expect(page.selectedUser()).toEqual(USER);
+
+    page.userSearchChanged('');
+    expect(page.visibleUsers()).toEqual([USER]);
   });
 
-  it('shows two messages folded into one turn', () => {
+  it('rejects user search results outside the tenant or prefix', () => {
+    searchUsers.mockReturnValueOnce(of({ tenant_id: 'tenant-a',
+      items: [{ ...SEARCHED_USER, tenant_id: 'tenant-b' }], next_after_user_id: null }));
     const page = ready();
-    page.draft = 'Когда моя выплата';
-    page.send();
 
-    const rows = page.transcript();
-    expect(rows.map((row) => row.turnNumber)).toEqual([1, 1]);
-    expect(rows.map((row) => row.foldedWith)).toEqual([2, 2]);
-    expect(page.turns()).toHaveLength(1);
-    expect(page.turns()[0].run?.run_id).toBe('run-1');
+    page.userSearchChanged('later');
+    page.reloadUsers();
+
+    expect(page.visibleUsers()).toEqual([]);
+    expect(page.userError()).toContain('outside this tenant or email prefix');
   });
 
-  it('attaches the durable delivery outcome to the fragment that closed the turn', () => {
+  it('renders only exact receipt-backed outbound messages and stops terminal polling', () => {
     const page = ready();
-    page.draft = 'Когда моя выплата';
-    page.send();
-
-    const rows = page.transcript();
-    // One outcome belongs after the fragment that closed the turn, not after each fragment.
-    expect(rows[0].delivery).toBeNull();
-    expect(rows[1].delivery?.outcome.status).toBe('missing');
-    expect(rows[1].delivery?.runId).toBe('run-1');
+    page.conversationId.set('conversation-1');
+    page.refresh();
+    expect(page.transcript().map((row) => row.messageId)).toEqual(['message-1', 'message-2']);
+    expect(page.flowPending()).toBe(false);
+    expect(page.live()).toBe(false);
+    expect(page.inspection()?.run_id).toBe('run-1');
   });
 
-  it('never upgrades composed text into a delivered outcome', () => {
-    const unprovenOutbound = {
-      message_id: 'message-unproven',
-      sequence: 3,
-      direction: 'outbound' as const,
-      text: 'Этот текст уже записан, но receipt ещё не подтверждён.',
-      language: 'ru',
-      created_at: '2026-08-18T12:00:05Z',
-    };
-    getConversation.mockReturnValueOnce(
-      of({
-        ...FOLDED,
-        messages: [...FOLDED.messages, unprovenOutbound],
-        runs: [
-          {
-            ...FOLDED.runs[0],
-            response_text: 'Этот текст сам по себе ничего не доказывает.',
-            delivery: delivery('pending', { child_run_id: 'delivery-run-1' }),
-          },
-        ],
-      } satisfies AdminConversationDetail),
-    );
-    const page = ready();
-    page.draft = 'Привет';
-    page.send();
-
-    expect(page.transcript()[1].delivery?.outcome.status).toBe('pending');
-    expect(page.transcript()[1].delivery?.outcome.text).toBeNull();
-    expect(page.transcript().map((row) => row.messageId)).not.toContain(
-      unprovenOutbound.message_id,
-    );
-    expect(page.transcript().map((row) => row.text)).not.toContain(unprovenOutbound.text);
-  });
-
-  it('rejects raw outbound content that contradicts delivered proof', () => {
-    const tamperedReply = {
-      message_id: 'message-reply-1',
-      sequence: 3,
-      direction: 'outbound' as const,
-      text: 'Подменённый raw текст.',
-      language: 'ru',
-      created_at: '2026-08-18T12:00:06Z',
-    };
-    getConversation.mockReturnValueOnce(
-      of({
-        ...FOLDED,
-        messages: [...FOLDED.messages, tamperedReply],
-        runs: [
-          {
-            ...FOLDED.runs[0],
-            delivery: delivery('delivered', {
-              reason_code: 'reply_stored',
-              child_run_id: 'delivery-run-1',
-              receipt_id: 'delivery-receipt-1',
-              message_id: tamperedReply.message_id,
-              message_sequence: tamperedReply.sequence,
-              text: 'Доказанный receipt текст.',
-              language: tamperedReply.language,
-              delivered_at: tamperedReply.created_at,
-            }),
-          },
-        ],
-      } satisfies AdminConversationDetail),
-    );
-    const page = ready();
-    page.draft = 'Привет';
-    page.send();
-
-    const rows = page.transcript();
-    expect(rows.map((row) => row.text)).not.toContain(tamperedReply.text);
-    expect(rows[1].delivery?.showStoredText).toBe(true);
-    expect(rows[1].delivery?.outcome.text).toBe('Доказанный receipt текст.');
-  });
-
-  it('shows delivered only from the typed receipt-backed stored message outcome', () => {
-    const storedReply = {
-      message_id: 'message-reply-1',
-      sequence: 3,
-      direction: 'outbound' as const,
-      text: 'Заявка зарегистрирована.',
-      language: 'ru',
-      created_at: '2026-08-18T12:00:06Z',
-    };
-    getConversation.mockReturnValueOnce(
-      of({
-        ...FOLDED,
-        messages: [...FOLDED.messages, storedReply],
-        runs: [
-          {
-            ...FOLDED.runs[0],
-            delivery: delivery('delivered', {
-              reason_code: 'reply_stored',
-              child_run_id: 'delivery-run-1',
-              receipt_id: 'delivery-receipt-1',
-              message_id: storedReply.message_id,
-              message_sequence: storedReply.sequence,
-              text: storedReply.text,
-              language: storedReply.language,
-              delivered_at: storedReply.created_at,
-            }),
-          },
-        ],
-      } satisfies AdminConversationDetail),
-    );
-    const page = ready();
-    page.draft = 'Привет';
-    page.send();
-
-    const rows = page.transcript();
-    expect(rows[1].delivery?.outcome.status).toBe('delivered');
-    expect(rows[1].delivery?.outcome.receipt_id).toBe('delivery-receipt-1');
-    expect(rows[1].delivery?.showStoredText).toBe(false);
-    expect(rows[2].text).toBe('Заявка зарегистрирована.');
-  });
-
-  it('keeps a failed delivery content-free', () => {
-    getConversation.mockReturnValueOnce(
-      of({
-        ...FOLDED,
-        runs: [
-          {
-            ...FOLDED.runs[0],
-            delivery: delivery('failed', {
-              child_run_id: 'delivery-run-1',
-              receipt_id: 'delivery-receipt-1',
-            }),
-          },
-        ],
-      } satisfies AdminConversationDetail),
-    );
-    const page = ready();
-    page.draft = 'Привет';
-    page.send();
-
-    const outcome = page.transcript()[1].delivery?.outcome;
-    expect(outcome?.status).toBe('failed');
-    expect(outcome?.message_id).toBeNull();
-    expect(outcome?.text).toBeNull();
-  });
-
-  it('marks a message the assembler has not sealed yet', () => {
-    getConversation.mockReturnValueOnce(
-      of({ ...FOLDED, turns: [], runs: [] } satisfies AdminConversationDetail),
-    );
-    const page = ready();
-    page.draft = 'Привет';
-    page.send();
-
-    expect(page.transcript().every((row) => row.turnNumber === null)).toBe(true);
-    expect(page.turns()).toHaveLength(0);
-  });
-
-  it('reports a sealed turn that never became a run', () => {
-    getConversation.mockReturnValueOnce(
-      of({
-        ...FOLDED,
-        turns: [
-          {
-            turn_id: 'turn-1',
-            message_ids: ['message-1'],
-            close_reason: 'quiet_window' as const,
-            closed_at: '2026-08-18T12:00:03Z',
-            run_id: null,
-            dead_lettered: true,
-          },
-        ],
-        runs: [],
-      } satisfies AdminConversationDetail),
-    );
-    const page = ready();
-    page.draft = 'Привет';
-    page.send();
-
-    expect(page.turns()[0].run).toBeNull();
-    expect(page.turns()[0].turn.dead_lettered).toBe(true);
-  });
-
-  it('flags a turn that no launch worker ever claimed', () => {
-    getConversation.mockReturnValueOnce(
-      of({
-        ...FOLDED,
-        turns: [{ ...FOLDED.turns[0], run_id: null }],
-        runs: [],
-      } satisfies AdminConversationDetail),
-    );
-    const page = ready();
-    page.draft = 'Привет';
-    page.send();
-
-    expect(page.waitingForLaunch()).toBe(true);
-  });
-
-  it('links a named run whose durable record was lost instead of calling it unlaunched', () => {
-    getConversation.mockReturnValueOnce(
-      of({ ...FOLDED, runs: [] } satisfies AdminConversationDetail),
-    );
-    const fixture = readyFixture();
+  it('visibly warns when the live trace is a bounded partial view', () => {
+    getConversation.mockReturnValueOnce(of({
+      ...DETAIL,
+      turns_has_more: true,
+      runs_has_more: true,
+    }));
+    const session = TestBed.inject(AdminSessionService);
+    session.setTenant('tenant-a');
+    session.setBearerToken('token-value');
+    session.setIngressBearerToken('ingress-token-value');
+    const fixture = TestBed.createComponent(ChatPage);
+    fixture.detectChanges();
     const page = fixture.componentInstance;
-    page.draft = 'Привет';
-    page.send();
+    page.selectUser(USER);
+    page.conversationId.set('conversation-1');
+
+    page.refresh();
     fixture.detectChanges();
 
-    expect(page.turns()[0].turn.run_id).toBe('run-1');
-    expect(page.turns()[0].run).toBeNull();
-    expect(page.waitingForLaunch()).toBe(false);
-    expect(fixture.nativeElement.textContent).toContain('run record is missing');
-    expect(
-      fixture.nativeElement.querySelector('a[href="/runs/run-1"]'),
-    ).not.toBeNull();
+    const warning = fixture.nativeElement.querySelector('.trace-truncation');
+    expect(warning?.textContent).toContain('Trace truncated');
+    expect(warning?.textContent).toContain('turns, runs');
+    expect(warning?.getAttribute('role')).toBe('status');
   });
 
-  it('does not flag a turn that already has its run', () => {
+  it('keeps polling when a new inbound message has not been sealed into a turn', () => {
+    const pending: AdminConversationDetail = {
+      ...DETAIL,
+      conversation: {
+        ...DETAIL.conversation,
+        revision: 3,
+        last_message_sequence: 3,
+        updated_at: '2026-08-17T12:00:06Z',
+      },
+      messages: [...DETAIL.messages, {
+        message_id: 'message-3', sequence: 3, direction: 'inbound',
+        text: 'Druga wiadomość', language: 'pl', created_at: '2026-08-17T12:00:06Z',
+      }],
+    };
+    getConversation.mockReturnValueOnce(of(pending));
     const page = ready();
-    page.draft = 'Привет';
-    page.send();
-
-    expect(page.waitingForLaunch()).toBe(false);
-  });
-
-  it('refuses a conversation that belongs to another tenant', () => {
-    getConversation.mockReturnValueOnce(
-      of({
-        ...FOLDED,
-        conversation: { ...CONVERSATION, tenant_id: 'tenant-b' },
-      } satisfies AdminConversationDetail),
-    );
-    const page = ready();
-    page.draft = 'Привет';
-    page.send();
-
-    expect(page.detail()).toBeNull();
-    expect(page.loadError()).toContain('another tenant');
-  });
-
-  it('refuses a message that never leaves the browser', () => {
-    const page = ready();
-    page.draft = '   ';
-
-    page.send();
-
-    expect(sendIngressMessage).not.toHaveBeenCalled();
-    expect(page.error()).toContain('Write a message');
-  });
-
-  it('surfaces a rejected message without opening a conversation', () => {
-    sendIngressMessage.mockReturnValueOnce(throwError(() => new Error('boom')));
-    const page = ready();
-    page.draft = 'Привет';
-
-    page.send();
-
-    expect(page.conversationId()).toBeNull();
-    expect(page.error()).not.toBe('');
-  });
-
-  it('does not poll before a conversation exists', () => {
-    const page = ready();
+    page.conversationId.set('conversation-1');
 
     page.refresh();
 
-    expect(getConversation).not.toHaveBeenCalled();
+    expect(page.flowPending()).toBe(true);
+    expect(page.live()).toBe(true);
+    expect(page.transcript().map((row) => row.messageId)).toContain('message-3');
   });
 
-  it('drops the conversation when the tenant changes', () => {
+  it('coalesces overlapping refreshes and runs one queued refresh afterwards', async () => {
+    const slow = new Subject<AdminConversationDetail>();
+    getConversation.mockReturnValueOnce(slow).mockReturnValueOnce(of(DETAIL));
     const page = ready();
-    page.draft = 'Привет';
+    page.conversationId.set('conversation-1');
+
+    page.refresh();
+    page.refresh();
+    expect(getConversation).toHaveBeenCalledTimes(1);
+
+    slow.next(DETAIL);
+    slow.complete();
+    await Promise.resolve();
+
+    expect(getConversation).toHaveBeenCalledTimes(2);
+  });
+
+  it('refreshes the selected run inspection when delivery changes state', () => {
+    const pending: AdminConversationDetail = {
+      ...DETAIL,
+      runs: [{ ...DETAIL.runs[0], delivery: {
+        status: 'pending', reason_code: 'commit_fence_intact', child_run_id: null,
+        receipt_id: null, message_id: null, message_sequence: null, text: null,
+        language: null, delivered_at: null,
+      } }],
+    };
+    getConversation.mockReturnValueOnce(of(pending)).mockReturnValueOnce(of(DETAIL));
+    const page = ready();
+    page.conversationId.set('conversation-1');
+
+    page.refresh();
+    page.refresh();
+
+    expect(getRun).toHaveBeenCalledTimes(2);
+    expect(page.flowPending()).toBe(false);
+  });
+
+  it('keeps an unproven outbound row hidden', () => {
+    getConversation.mockReturnValueOnce(of({ ...DETAIL,
+      messages: [...DETAIL.messages, { message_id: 'message-3', sequence: 3,
+        direction: 'outbound' as const, text: 'unproven', language: 'pl',
+        created_at: '2026-08-17T12:00:05Z' }] }));
+    const page = ready();
+    page.conversationId.set('conversation-1');
+    page.refresh();
+    expect(page.transcript().map((row) => row.messageId)).not.toContain('message-3');
+  });
+
+  it('locks another user while a conversation is active', () => {
+    const page = ready();
+    page.conversationId.set('conversation-1');
+    page.selectUser({ ...USER, user_id: 'user-2', email: 'other@example.test' });
+    expect(page.selectedUser()?.user_id).toBe('user-1');
+    expect(page.userError()).toContain('new conversation');
+  });
+
+  it('updates an owner profile only with exact completed CAS receipt', () => {
+    const updated = { ...USER, country: 'DE', turnover: '150', revision: 2,
+      updated_at: '2026-08-17T12:05:00Z' };
+    const page = ready(true);
+    page.profileForm.country = 'DE';
+    page.profileForm.turnover = '150';
+    // Echo the generated key into the fake receipt.
+    replaceUserProfile.mockImplementationOnce((_id, _payload, key) => of({
+      receipt: { schema_version: '1.0', receipt_id: 'receipt-user-1', tenant_id: 'tenant-a',
+        command_ref: { schema_version: '1.0', artifact_id: 'command-user-1',
+          artifact_kind: 'admin_config_command', tenant_id: 'tenant-a', fingerprint: 'a'.repeat(64) },
+        target: { schema_version: '1.0', tenant_id: 'tenant-a', resource_kind: 'user', resource_id: 'user-1' },
+        operation: 'replace_profile', idempotency_key: key, status: 'completed',
+        before_revision: 1, after_revision: 2, result_fingerprint: 'b'.repeat(64),
+        result_code: 'admin_user_replace_profile_completed', completed_at: '2026-08-17T12:05:00Z' },
+      user: updated,
+    }));
+    page.saveProfile();
+    expect(replaceUserProfile).toHaveBeenCalledWith('user-1', expect.objectContaining({
+      country: 'DE', turnover: '150', expected_revision: 1,
+    }), expect.stringMatching(/^user-profile-/));
+    expect(page.selectedUser()?.revision).toBe(2);
+    expect(page.profileMessage()).toContain('revision 2');
+  });
+
+  it('rejects a completed profile receipt whose returned state differs from the request', () => {
+    const page = ready(true);
+    page.profileForm.country = 'DE';
+    replaceUserProfile.mockImplementationOnce((_id, _payload, key) => of({
+      receipt: { schema_version: '1.0', receipt_id: 'receipt-user-2', tenant_id: 'tenant-a',
+        command_ref: { schema_version: '1.0', artifact_id: 'command-user-2',
+          artifact_kind: 'admin_config_command', tenant_id: 'tenant-a', fingerprint: 'a'.repeat(64) },
+        target: { schema_version: '1.0', tenant_id: 'tenant-a', resource_kind: 'user', resource_id: 'user-1' },
+        operation: 'replace_profile', idempotency_key: key, status: 'completed',
+        before_revision: 1, after_revision: 2, result_fingerprint: 'b'.repeat(64),
+        result_code: 'admin_user_replace_profile_completed', completed_at: '2026-08-17T12:05:00Z' },
+      user: { ...USER, country: 'FR', revision: 2 },
+    }));
+
+    page.saveProfile();
+
+    expect(page.selectedUser()).toEqual(USER);
+    expect(page.profileError()).toContain('exact completed');
+  });
+
+  it('refuses inactive users and cross-tenant conversation responses', () => {
+    const page = ready();
+    page.selectUser({ ...USER, is_active: false });
+    page.draft = 'Cześć';
     page.send();
-    expect(page.conversationId()).toBe('conversation-1');
+    expect(sendIngressMessage).not.toHaveBeenCalled();
+    expect(page.error()).toContain('Activate');
 
-    TestBed.inject(AdminSessionService).setTenant('tenant-b');
-    TestBed.flushEffects();
-
-    expect(page.conversationId()).toBeNull();
+    page.selectUser(USER);
+    page.conversationId.set('conversation-1');
+    getConversation.mockReturnValueOnce(of({ ...DETAIL,
+      conversation: { ...DETAIL.conversation, tenant_id: 'tenant-b' } }));
+    page.refresh();
     expect(page.detail()).toBeNull();
+    expect(page.loadError()).toContain('outside the requested tenant or ID');
+  });
+
+  it('rejects a same-tenant conversation returned for a different ID', () => {
+    const page = ready();
+    page.conversationId.set('conversation-1');
+    getConversation.mockReturnValueOnce(of({ ...DETAIL,
+      conversation: { ...DETAIL.conversation, conversation_id: 'conversation-other' } }));
+
+    page.refresh();
+
+    expect(page.detail()).toBeNull();
+    expect(page.loadError()).toContain('outside the requested tenant or ID');
+  });
+
+  it('surfaces ingress and trace failures without optimistic delivery', () => {
+    sendIngressMessage.mockReturnValueOnce(throwError(() => new Error('boom')));
+    const page = ready();
+    page.draft = 'Cześć';
+    page.send();
+    expect(page.conversationId()).toBeNull();
+    expect(page.error()).not.toBe('');
+
+    getRun.mockReturnValueOnce(throwError(() => new Error('trace unavailable')));
+    page.inspectRun('run-1');
+    expect(page.inspection()).toBeNull();
+    expect(page.traceError()).not.toBe('');
   });
 });

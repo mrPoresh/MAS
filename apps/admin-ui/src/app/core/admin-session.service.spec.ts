@@ -16,12 +16,16 @@ describe('AdminSessionService', () => {
     service = TestBed.inject(AdminSessionService);
   });
 
-  it('keeps bearer and tenant scope only in the injected tab session', () => {
-    service.setBearerToken('secret-token');
+  it('keeps separate Admin and ingress credentials only in the injected tab session', () => {
+    service.setBearerToken('admin-secret-token');
+    service.setIngressBearerToken('ingress-secret-token');
     service.setTenant('tenant-a');
 
     expect(service.configured()).toBe(true);
-    expect(storage.getItem('mas.admin.bearer')).toBe('secret-token');
+    expect(service.ingressConfigured()).toBe(true);
+    expect(service.liveChatConfigured()).toBe(true);
+    expect(storage.getItem('mas.admin.bearer')).toBe('admin-secret-token');
+    expect(storage.getItem('mas.ingress.bearer')).toBe('ingress-secret-token');
     expect(storage.getItem('mas.admin.tenant')).toBe('tenant-a');
     expect(service.adminRole()).toBe('tester');
   });
@@ -41,11 +45,13 @@ describe('AdminSessionService', () => {
 
   it('clears all session material', () => {
     service.setBearerToken('secret-token');
+    service.setIngressBearerToken('ingress-secret-token');
     service.setTenant('tenant-a');
     service.clear();
 
     expect(service.configured()).toBe(false);
     expect(service.bearerToken()).toBe('');
+    expect(service.ingressBearerToken()).toBe('');
     expect(service.adminRole()).toBe('tester');
     expect(storage.length).toBe(0);
   });

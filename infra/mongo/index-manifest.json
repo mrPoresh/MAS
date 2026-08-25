@@ -57,8 +57,47 @@
       "options": { "name": "uq_conversations_tenant_conversation_id", "unique": true }
     },
     {
-      "key": { "tenant_id": 1, "user_id": 1, "updated_at": -1 },
-      "options": { "name": "ix_conversations_tenant_user_updated" }
+      "key": {
+        "tenant_id": 1,
+        "user_id": 1,
+        "updated_at": -1,
+        "conversation_id": -1
+      },
+      "options": { "name": "ix_conversations_tenant_user_updated_order" }
+    },
+    {
+      "key": { "tenant_id": 1, "updated_at": -1, "conversation_id": -1 },
+      "options": { "name": "ix_conversations_tenant_updated_order" }
+    },
+    {
+      "key": { "tenant_id": 1, "user_id": 1, "conversation_id": 1 },
+      "options": { "name": "ix_conversations_tenant_user_id_order" }
+    },
+    {
+      "key": {
+        "tenant_id": 1,
+        "requires_operator": 1,
+        "updated_at": -1,
+        "conversation_id": -1
+      },
+      "options": { "name": "ix_conversations_tenant_operator_updated_order" }
+    },
+    {
+      "key": { "tenant_id": 1, "requires_operator": 1, "conversation_id": 1 },
+      "options": { "name": "ix_conversations_tenant_operator_id_order" }
+    },
+    {
+      "key": {
+        "tenant_id": 1,
+        "preferred_language": 1,
+        "updated_at": -1,
+        "conversation_id": -1
+      },
+      "options": { "name": "ix_conversations_tenant_language_updated_order" }
+    },
+    {
+      "key": { "tenant_id": 1, "preferred_language": 1, "conversation_id": 1 },
+      "options": { "name": "ix_conversations_tenant_language_id_order" }
     }
   ],
   "messages": [
@@ -127,6 +166,18 @@
     {
       "key": { "tenant_id": 1, "conversation_id": 1, "high_watermark": 1, "status": 1 },
       "options": { "name": "ix_assembly_events_tenant_conversation_order" }
+    },
+    {
+      "key": { "tenant_id": 1, "status": 1, "updated_at": -1, "event_id": 1 },
+      "options": { "name": "ix_assembly_events_tenant_status_updated" }
+    },
+    {
+      "key": { "tenant_id": 1, "created_at": -1, "event_id": 1 },
+      "options": { "name": "ix_assembly_events_tenant_created" }
+    },
+    {
+      "key": { "tenant_id": 1, "status": 1, "due_at": 1, "event_id": 1 },
+      "options": { "name": "ix_assembly_events_tenant_operations_due" }
     }
   ],
   "turn_candidates": [
@@ -145,6 +196,10 @@
     {
       "key": { "tenant_id": 1, "snapshot_id": 1, "available_at": 1, "lease_until": 1 },
       "options": { "name": "ix_turn_candidates_tenant_due_lease" }
+    },
+    {
+      "key": { "tenant_id": 1, "snapshot_id": 1, "available_at": 1, "turn_id": 1 },
+      "options": { "name": "ix_turn_candidates_tenant_operations_due" }
     }
   ],
   "turn_snapshots": [
@@ -171,6 +226,25 @@
       "options": {
         "name": "ix_turn_snapshots_tenant_launch_queue"
       }
+    },
+    {
+      "key": { "tenant_id": 1, "closed_at": -1, "turn_id": 1 },
+      "options": { "name": "ix_turn_snapshots_tenant_closed" }
+    },
+    {
+      "key": {
+        "tenant_id": 1,
+        "run_id": 1,
+        "dead_lettered_at": 1,
+        "available_at": 1,
+        "closed_at": 1,
+        "turn_id": 1
+      },
+      "options": { "name": "ix_turn_snapshots_tenant_operations_due" }
+    },
+    {
+      "key": { "tenant_id": 1, "run_id": 1, "dead_lettered_at": -1, "turn_id": 1 },
+      "options": { "name": "ix_turn_snapshots_tenant_operations_dead" }
     }
   ],
   "payouts": [
@@ -217,6 +291,10 @@
     {
       "key": { "tenant_id": 1, "turn_id": 1 },
       "options": { "name": "uq_runs_tenant_turn_id", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "created_at": -1, "run_id": 1 },
+      "options": { "name": "ix_runs_tenant_created" }
     }
   ],
   "action_commands": [
@@ -235,6 +313,14 @@
     {
       "key": { "tenant_id": 1, "run_id": 1 },
       "options": { "name": "ix_commands_tenant_run" }
+    },
+    {
+      "key": { "tenant_id": 1, "status": 1, "updated_at": -1, "command_id": 1 },
+      "options": { "name": "ix_commands_tenant_status_updated" }
+    },
+    {
+      "key": { "tenant_id": 1, "status": 1, "available_at": 1, "command_id": 1 },
+      "options": { "name": "ix_commands_tenant_operations_due" }
     }
   ],
   "action_mutations": [
@@ -259,6 +345,10 @@
     {
       "key": { "tenant_id": 1, "idempotency_key": 1 },
       "options": { "name": "uq_receipts_tenant_idempotency", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "created_at": -1, "receipt_id": 1 },
+      "options": { "name": "ix_receipts_tenant_created" }
     }
   ],
   "scenario_versions": [
@@ -330,6 +420,20 @@
         "completed_at": -1
       },
       "options": { "name": "ix_admin_config_tenant_resource_target_completed" }
+    }
+  ],
+  "worker_runtime_states": [
+    {
+      "key": { "tenant_id": 1, "worker_id": 1, "instance_id": 1 },
+      "options": { "name": "uq_worker_runtime_tenant_worker_instance", "unique": true }
+    },
+    {
+      "key": { "tenant_id": 1, "updated_at": -1, "worker_id": 1, "instance_id": 1 },
+      "options": { "name": "ix_worker_runtime_tenant_updated" }
+    },
+    {
+      "key": { "expires_at": 1 },
+      "options": { "name": "ttl_worker_runtime_expiry", "expireAfterSeconds": 0 }
     }
   ],
   "idempotency_records": [

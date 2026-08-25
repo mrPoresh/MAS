@@ -65,6 +65,9 @@ from intent_platform.application.simulator import (
     SimulatorUnavailableError,
 )
 from intent_platform.application.understanding_runtime import UnderstandingRuntime
+from intent_platform.application.worker_operations import (
+    WorkerOperationsApplicationService,
+)
 from intent_platform.domain.context import DependencyLock, RunContext
 from intent_platform.domain.scenario_authoring import (
     ScenarioCompilation,
@@ -97,6 +100,9 @@ from intent_platform.storage.mongo_run_budget import (
     RunBudgetScopeMismatch,
 )
 from intent_platform.storage.mongo_scenarios import MongoScenarioVersionRepository
+from intent_platform.storage.mongo_worker_operations import (
+    MongoWorkerOperationsRepository,
+)
 
 from .app import create_app
 from .settings import AppSettings
@@ -411,6 +417,12 @@ def create_runtime_app(
             tenant_id=tenant_id,
         ),
     )
+    worker_operations_service = WorkerOperationsApplicationService(
+        repository_factory=lambda tenant_id: MongoWorkerOperationsRepository(
+            cast(Any, database),
+            tenant_id=tenant_id,
+        ),
+    )
     admin_audit_replay_service = AuditReplayApplicationService(
         inspection_service=admin_inspection_service,
     )
@@ -458,6 +470,7 @@ def create_runtime_app(
             admin_audit_replay_service=admin_audit_replay_service,
             admin_scenario_editor_service=admin_scenario_editor_service,
             admin_scenario_lifecycle_service=admin_scenario_lifecycle_service,
+            worker_operations_service=worker_operations_service,
             lifespan=lifespan,
             flow_recorder=flow_recorder,
         )

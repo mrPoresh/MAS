@@ -11,8 +11,12 @@ from intent_platform.application.action_executors import reply_content_fingerpri
 from intent_platform.application.run_inspection import (
     CommandSummary,
     ConversationDetail,
+    ConversationListCursor,
+    ConversationListSpec,
     ConversationMessage,
     ConversationPage,
+    ConversationSortDirection,
+    ConversationSortField,
     ConversationSummary,
     ReceiptSummary,
     ReplyDeliveryStatus,
@@ -20,6 +24,7 @@ from intent_platform.application.run_inspection import (
     RunInspection,
     RunSummary,
     TurnSummary,
+    encode_conversation_cursor,
 )
 from intent_platform.domain.base import fingerprint_text
 from intent_platform.domain.decisions import StoreReplyArgs
@@ -29,12 +34,17 @@ from intent_platform.storage.business_codec import (
     conversation_from_document,
     message_from_document,
 )
-from intent_platform.storage.business_models import BusinessMessageRecord, MessageDirection
+from intent_platform.storage.business_models import (
+    BusinessMessageRecord,
+    ConversationRecord,
+    MessageDirection,
+)
 from intent_platform.storage.errors import (
     IdentityRepositoryError,
     InvalidLookupKey,
     RepositoryContractError,
 )
+from intent_platform.storage.identity import normalize_email
 from intent_platform.storage.outbox_codec import (
     outbox_entry_from_document,
     receipt_record_from_document,
@@ -51,6 +61,7 @@ from intent_platform.storage.tenant import (
 )
 
 _CONVERSATIONS = "conversations"
+_USERS = "users"
 _MESSAGES = "messages"
 _RUNS = "runs"
 _SNAPSHOTS = "turn_snapshots"
@@ -63,7 +74,12 @@ _MAX_TURNS = 50
 _MAX_COMMANDS = 8
 
 class _Collection(Protocol):
-    def find_one(self, query: Mapping[str, Any]) -> dict[str, Any] | None: ...
+    def find_one(
+        self,
+        query: Mapping[str, Any],
+        *args: object,
+        **kwargs: object,
+    ) -> dict[str, Any] | None: ...
 
     def find(self, query: Mapping[str, Any], **kwargs: object) -> Any: ...
 
@@ -123,38 +139,98 @@ class MongoRunInspectionRepository:
     def list_conversations(
         self,
         *,
-        after_conversation_id: str | None,
+        spec: ConversationListSpec,
+        cursor: ConversationListCursor | None,
         limit: int,
     ) -> ConversationPage:
+        if not isinstance(spec, ConversationListSpec):
+            raise InvalidLookupKey("conversation_list_spec")
         if type(limit) is not int or not 1 <= limit <= 100:
             raise InvalidLookupKey("limit")
-        query = tenant_filter(self._tenant_id)
-        if after_conversation_id is not None:
-            safe_cursor = require_opaque_lookup_id(
-                after_conversation_id,
-                field_name="after_conversation_id",
-            )
-            # The caller supplies only a validated scalar. The adapter owns the
-            # Mongo operator and retains the mandatory tenant fence.
-            query["conversation_id"] = {"$gt": safe_cursor}
+        if cursor is not None and (
+            not isinstance(cursor, ConversationListCursor)
+            or cursor.tenant_id != self._tenant_id
+            or cursor.query_fingerprint != spec.canonical_fingerprint()
+            or cursor.sort_by != spec.sort_by
+            or cursor.sort_direction != spec.sort_direction
+        ):
+            raise InvalidLookupKey("cursor")
+
+        known_users: dict[str, str] = {}
+        resolved_user_id = spec.user_id
+        if spec.email is not None:
+            identity = self._identity_for_email(spec.email)
+            if identity is None:
+                return self._empty_page(spec)
+            email_user_id, normalized_email = identity
+            if resolved_user_id is not None and resolved_user_id != email_user_id:
+                return self._empty_page(spec)
+            resolved_user_id = email_user_id
+            known_users[email_user_id] = normalized_email
+
+        criteria: dict[str, object] = {}
+        if resolved_user_id is not None:
+            criteria["user_id"] = resolved_user_id
+        if spec.conversation_id is not None:
+            criteria["conversation_id"] = spec.conversation_id
+        if spec.requires_operator is not None:
+            criteria["requires_operator"] = spec.requires_operator
+        if spec.preferred_language is not None:
+            criteria["preferred_language"] = spec.preferred_language
+        query = tenant_filter(self._tenant_id, criteria)
+        sort = self._conversation_sort(spec)
+        if cursor is not None:
+            self._apply_cursor(query, cursor)
 
         documents = list(
             islice(
                 self._database[_CONVERSATIONS].find(
                     query,
-                    sort=[("conversation_id", 1)],
+                    sort=sort,
                     limit=limit + 1,
                 ),
                 limit + 1,
             )
         )
-        summaries = tuple(self._conversation(document) for document in documents)
-        has_more = len(summaries) > limit
-        items = summaries[:limit]
+        records = tuple(self._conversation_record(document) for document in documents)
+        has_more = len(records) > limit
+        page_records = records[:limit]
+        page_user_ids = {record.user_id for record in page_records}
+        user_emails = self._user_emails(
+            page_user_ids,
+            known={
+                user_id: email
+                for user_id, email in known_users.items()
+                if user_id in page_user_ids
+            },
+        )
+        items = tuple(
+            self._conversation_summary(record, user_email=user_emails[record.user_id])
+            for record in page_records
+        )
+        next_cursor = None
+        if has_more:
+            final = items[-1]
+            next_cursor = encode_conversation_cursor(
+                ConversationListCursor(
+                    tenant_id=self._tenant_id,
+                    query_fingerprint=spec.canonical_fingerprint(),
+                    sort_by=spec.sort_by,
+                    sort_direction=spec.sort_direction,
+                    conversation_id=final.conversation_id,
+                    updated_at=(
+                        final.updated_at
+                        if spec.sort_by == ConversationSortField.UPDATED_AT
+                        else None
+                    ),
+                )
+            )
         return ConversationPage(
             tenant_id=self._tenant_id,
             items=items,
-            next_after_conversation_id=items[-1].conversation_id if has_more else None,
+            sort_by=spec.sort_by,
+            sort_direction=spec.sort_direction,
+            next_cursor=next_cursor,
         )
 
     @_translate_provider_failures
@@ -168,12 +244,166 @@ class MongoRunInspectionRepository:
         )
         if document is None:
             return None
+        record = self._conversation_record(document)
+        user_email = self._user_emails({record.user_id})[record.user_id]
+        messages, messages_has_more = self._messages(safe_conversation_id)
+        turns, turns_has_more = self._turns(safe_conversation_id)
+        runs, runs_has_more = self._runs(safe_conversation_id)
         return ConversationDetail(
-            conversation=self._conversation(document),
-            messages=self._messages(safe_conversation_id),
-            turns=self._turns(safe_conversation_id),
-            runs=self._runs(safe_conversation_id),
+            conversation=self._conversation_summary(record, user_email=user_email),
+            messages=messages,
+            turns=turns,
+            runs=runs,
+            messages_has_more=messages_has_more,
+            turns_has_more=turns_has_more,
+            runs_has_more=runs_has_more,
         )
+
+    def _empty_page(self, spec: ConversationListSpec) -> ConversationPage:
+        return ConversationPage(
+            tenant_id=self._tenant_id,
+            items=(),
+            sort_by=spec.sort_by,
+            sort_direction=spec.sort_direction,
+        )
+
+    @staticmethod
+    def _conversation_sort(spec: ConversationListSpec) -> list[tuple[str, int]]:
+        direction = 1 if spec.sort_direction == ConversationSortDirection.ASC else -1
+        if spec.sort_by == ConversationSortField.UPDATED_AT:
+            return [("updated_at", direction), ("conversation_id", direction)]
+        return [("conversation_id", direction)]
+
+    @staticmethod
+    def _apply_cursor(
+        query: dict[str, Any],
+        cursor: ConversationListCursor,
+    ) -> None:
+        operator = (
+            "$gt"
+            if cursor.sort_direction == ConversationSortDirection.ASC
+            else "$lt"
+        )
+        if cursor.sort_by == ConversationSortField.UPDATED_AT:
+            assert cursor.updated_at is not None
+            query["$or"] = [
+                {"updated_at": {operator: cursor.updated_at}},
+                {
+                    "updated_at": cursor.updated_at,
+                    "conversation_id": {operator: cursor.conversation_id},
+                },
+            ]
+            return
+
+        position = {"conversation_id": {operator: cursor.conversation_id}}
+        exact_conversation_id = query.pop("conversation_id", None)
+        if exact_conversation_id is None:
+            query.update(position)
+        else:
+            query["$and"] = [
+                {"conversation_id": exact_conversation_id},
+                position,
+            ]
+
+    def _identity_for_email(self, email: str) -> tuple[str, str] | None:
+        try:
+            normalized_email = normalize_email(email)
+        except ValueError as exc:
+            raise InvalidLookupKey("email") from exc
+        documents = list(
+            islice(
+                self._database[_USERS].find(
+                    tenant_filter(
+                        self._tenant_id,
+                        {"email_normalized": normalized_email},
+                    ),
+                    projection={
+                        "_id": 0,
+                        "tenant_id": 1,
+                        "user_id": 1,
+                        "email_normalized": 1,
+                    },
+                    limit=2,
+                ),
+                2,
+            )
+        )
+        if not documents:
+            return None
+        if len(documents) != 1:
+            raise RepositoryContractError("stored email identity is not unique")
+        identity = self._identity_from_document(documents[0])
+        if identity[1] != normalized_email:
+            raise RepositoryContractError("stored email identity contradicts its lookup")
+        return identity
+
+    def _user_emails(
+        self,
+        user_ids: set[str],
+        *,
+        known: Mapping[str, str] | None = None,
+    ) -> dict[str, str]:
+        identities: dict[str, str] = {}
+        for user_id, email in (known or {}).items():
+            safe_user_id = require_opaque_lookup_id(user_id, field_name="user_id")
+            try:
+                identities[safe_user_id] = normalize_email(email)
+            except ValueError as exc:
+                raise RepositoryContractError("known user email is invalid") from exc
+        requested = {
+            require_opaque_lookup_id(user_id, field_name="user_id")
+            for user_id in user_ids
+        }
+        if not set(identities).issubset(requested):
+            raise RepositoryContractError("known identity is outside the requested page")
+        missing = requested.difference(identities)
+        if missing:
+            documents = list(
+                islice(
+                    self._database[_USERS].find(
+                        tenant_filter(
+                            self._tenant_id,
+                            {"user_id": {"$in": tuple(sorted(missing))}},
+                        ),
+                        projection={
+                            "_id": 0,
+                            "tenant_id": 1,
+                            "user_id": 1,
+                            "email_normalized": 1,
+                        },
+                        limit=len(missing) + 1,
+                    ),
+                    len(missing) + 1,
+                )
+            )
+            if len(documents) > len(missing):
+                raise RepositoryContractError("stored user identity is duplicated")
+            for document in documents:
+                user_id, email = self._identity_from_document(document)
+                if user_id not in missing or user_id in identities:
+                    raise RepositoryContractError(
+                        "stored user identity contradicts the requested page"
+                    )
+                identities[user_id] = email
+        if set(identities) != requested:
+            raise RepositoryContractError("conversation references a missing user identity")
+        return identities
+
+    def _identity_from_document(self, document: Mapping[str, Any]) -> tuple[str, str]:
+        tenant_id = document.get("tenant_id")
+        if tenant_id != self._tenant_id:
+            raise RepositoryContractError("stored user identity crossed tenant scope")
+        try:
+            user_id = require_opaque_lookup_id(
+                document.get("user_id"),
+                field_name="user_id",
+            )
+            email = normalize_email(document.get("email_normalized"))
+        except (InvalidLookupKey, ValueError) as exc:
+            raise RepositoryContractError("stored user identity is invalid") from exc
+        if document.get("email_normalized") != email:
+            raise RepositoryContractError("stored user email is not normalized")
+        return user_id, email
 
     @_translate_provider_failures
     def get_run(self, *, run_id: str) -> RunInspection | None:
@@ -215,15 +445,18 @@ class MongoRunInspectionRepository:
         )
         return document is not None
 
-    def _messages(self, conversation_id: str) -> tuple[ConversationMessage, ...]:
+    def _messages(
+        self,
+        conversation_id: str,
+    ) -> tuple[tuple[ConversationMessage, ...], bool]:
         documents = list(
             islice(
                 self._database[_MESSAGES].find(
                     tenant_filter(self._tenant_id, {"conversation_id": conversation_id}),
                     sort=[("sequence", 1)],
-                    limit=_MAX_MESSAGES,
+                    limit=_MAX_MESSAGES + 1,
                 ),
-                _MAX_MESSAGES,
+                _MAX_MESSAGES + 1,
             )
         )
         try:
@@ -233,7 +466,8 @@ class MongoRunInspectionRepository:
         for record in records:
             if record.tenant_id != self._tenant_id:
                 raise RepositoryContractError("stored message crossed tenant scope")
-        return tuple(
+        has_more = len(records) > _MAX_MESSAGES
+        items = tuple(
             ConversationMessage(
                 message_id=record.message_id,
                 sequence=record.sequence,
@@ -242,10 +476,14 @@ class MongoRunInspectionRepository:
                 language=record.language,
                 created_at=record.created_at,
             )
-            for record in records
+            for record in records[:_MAX_MESSAGES]
         )
+        return items, has_more
 
-    def _turns(self, conversation_id: str) -> tuple[TurnSummary, ...]:
+    def _turns(
+        self,
+        conversation_id: str,
+    ) -> tuple[tuple[TurnSummary, ...], bool]:
         """Read the assembler's own record of which messages became one turn.
 
         The fold is not re-derived from timestamps here. Whether two fragments
@@ -259,9 +497,9 @@ class MongoRunInspectionRepository:
                 self._database[_SNAPSHOTS].find(
                     tenant_filter(self._tenant_id, {"conversation_id": conversation_id}),
                     sort=[("closed_at", 1), ("turn_id", 1)],
-                    limit=_MAX_TURNS,
+                    limit=_MAX_TURNS + 1,
                 ),
-                _MAX_TURNS,
+                _MAX_TURNS + 1,
             )
         )
         try:
@@ -271,7 +509,8 @@ class MongoRunInspectionRepository:
         for record in records:
             if record.tenant_id != self._tenant_id:
                 raise RepositoryContractError("stored sealed turn crossed tenant scope")
-        return tuple(
+        has_more = len(records) > _MAX_TURNS
+        items = tuple(
             TurnSummary(
                 turn_id=record.turn_id,
                 message_ids=record.snapshot.message_ids,
@@ -280,26 +519,46 @@ class MongoRunInspectionRepository:
                 run_id=record.run_id,
                 dead_lettered=record.dead_lettered_at is not None,
             )
-            for record in records
+            for record in records[:_MAX_TURNS]
         )
+        return items, has_more
 
-    def _runs(self, conversation_id: str) -> tuple[RunSummary, ...]:
+    def _runs(
+        self,
+        conversation_id: str,
+    ) -> tuple[tuple[RunSummary, ...], bool]:
         documents = list(
             islice(
                 self._database[_RUNS].find(
                     tenant_filter(self._tenant_id, {"conversation_id": conversation_id}),
                     sort=[("created_at", -1), ("run_id", 1)],
-                    limit=_MAX_RUNS,
+                    limit=_MAX_RUNS + 1,
                 ),
-                _MAX_RUNS,
+                _MAX_RUNS + 1,
             )
         )
-        records = tuple(self._run_record(document) for document in documents)
+        bounded_records = tuple(self._run_record(document) for document in documents)
+        has_more = len(bounded_records) > _MAX_RUNS
+        records = bounded_records[:_MAX_RUNS]
         children = self._delivery_children(records)
-        messages = self._delivery_messages(children)
+        direct = {
+            record.run_id: record
+            for record in records
+            if record.command is not None
+            and record.command.action == ActionName.STORE_REPLY
+            and record.verified_delivery is not None
+        }
+        messages = self._delivery_messages({**children, **direct})
         summaries: list[RunSummary] = []
         for record in records:
             child = children.get(record.run_id)
+            delivery_run = (
+                record
+                if record.command is not None
+                and record.command.action == ActionName.STORE_REPLY
+                and record.verified_delivery is not None
+                else child
+            )
             summaries.append(
                 RunSummary(
                     run_id=record.run_id,
@@ -312,13 +571,17 @@ class MongoRunInspectionRepository:
                     ),
                     delivery=self._delivery_summary(
                         record,
-                        child=child,
-                        message=(messages.get(child.run_id) if child is not None else None),
+                        child=delivery_run,
+                        message=(
+                            messages.get(delivery_run.run_id)
+                            if delivery_run is not None
+                            else None
+                        ),
                     ),
                     created_at=record.created_at,
                 )
             )
-        return tuple(summaries)
+        return tuple(summaries), has_more
 
     def _delivery_children(
         self,
@@ -470,7 +733,11 @@ class MongoRunInspectionRepository:
         """
 
         command = record.command
-        if command is not None and command.action == ActionName.STORE_REPLY:
+        if (
+            command is not None
+            and command.action == ActionName.STORE_REPLY
+            and record.verified_delivery is None
+        ):
             return ReplyDeliverySummary(
                 status=ReplyDeliveryStatus.MISSING,
                 reason_code="delivery_child_is_not_a_parent_reply",
@@ -679,17 +946,26 @@ class MongoRunInspectionRepository:
             )
         return tuple(summaries)
 
-    def _conversation(self, document: Mapping[str, Any]) -> ConversationSummary:
+    def _conversation_record(self, document: Mapping[str, Any]) -> ConversationRecord:
         try:
             record = conversation_from_document(document)
         except (ValidationError, TypeError, ValueError) as exc:
             raise MalformedRunStorage("stored conversation is invalid") from exc
         if record.tenant_id != self._tenant_id:
             raise RepositoryContractError("stored conversation crossed tenant scope")
+        return record
+
+    @staticmethod
+    def _conversation_summary(
+        record: ConversationRecord,
+        *,
+        user_email: str,
+    ) -> ConversationSummary:
         return ConversationSummary(
             tenant_id=record.tenant_id,
             conversation_id=record.conversation_id,
             user_id=record.user_id,
+            user_email=user_email,
             preferred_language=record.preferred_language,
             revision=record.revision,
             last_message_sequence=record.last_message_sequence,

@@ -204,7 +204,7 @@
     {
       "name": "identity-read-models",
       "version": "1.0.0",
-      "fingerprint": "d47366721b98ce587ddf23970c0deb43619b301f2ea9671bd0c1e9be299aaf40"
+      "fingerprint": "8c43a13a115c5711a3949de45486d053c96b316ef33f7c77c22d7b4842f0a495"
     },
     {
       "name": "outbox-entry-contract",

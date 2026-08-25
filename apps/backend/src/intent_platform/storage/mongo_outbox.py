@@ -39,7 +39,12 @@ from intent_platform.storage.outbox_models import (
     OutboxLeaseConflict,
     OutboxReceiptConflict,
 )
-from intent_platform.storage.run_codec import run_document_payload, run_record_from_document
+from intent_platform.storage.run_codec import (
+    delivery_mirror_is_bson_stable,
+    is_bson_projection_of,
+    run_document_payload,
+    run_record_from_document,
+)
 from intent_platform.storage.run_models import RunRecord
 from intent_platform.storage.tenant import (
     require_opaque_lookup_id,
@@ -181,12 +186,8 @@ class MongoActionOutboxRepository:
                 session=session,
             )
             return None
-        if (
-            run is None
-            or run.schema_version == "1.0"
-            or run.command is None
-            or run.command != entry.command
-        ):
+        reconciled = self._entry_with_exact_run_command(entry, run)
+        if run is None or run.schema_version == "1.0" or reconciled is None:
             # Version-1 action commits did not persist their command bundle.  The
             # run stays immutable and inspectable; only its orphan command is
             # terminally quarantined so it cannot poison the dispatcher loop.
@@ -197,6 +198,7 @@ class MongoActionOutboxRepository:
                 session=session,
             )
             return None
+        entry = reconciled
         executing = mark_run_executing(run.fence, entry.command)
         if executing != run.fence:
             self._persist_run(
@@ -366,8 +368,7 @@ class MongoActionOutboxRepository:
         )
         if document is None:
             raise OutboxLeaseConflict(self._tenant_id, command_id)
-        entry = self._decode(document)
-        run = self._run_for_entry(entry, session=session)
+        entry, run = self._run_for_entry(self._decode(document), session=session)
         settled_fence = settle_run_from_receipt(run.fence, entry.command, receipt)
         settled_run = run.model_copy(
             update={
@@ -508,8 +509,7 @@ class MongoActionOutboxRepository:
         )
         if document is None:
             raise OutboxLeaseConflict(self._tenant_id, command_id)
-        entry = self._decode(document)
-        run = self._run_for_entry(entry, session=session)
+        entry, run = self._run_for_entry(self._decode(document), session=session)
         dead_fence = dead_letter_run(run.fence, entry.command)
         dead_run = run.model_copy(update={"fence": dead_fence, "reason_code": reason_code})
         self._persist_run(dead_run, expected=run, session=session)
@@ -686,13 +686,33 @@ class MongoActionOutboxRepository:
         entry: ActionOutboxEntry,
         *,
         session: object,
-    ) -> RunRecord:
+    ) -> tuple[ActionOutboxEntry, RunRecord]:
         run = self._load_run(entry.run_id, session=session)
         if run is None:
             raise MalformedOutboxStorage("outbox command has no durable run")
-        if run.command != entry.command:
+        reconciled = self._entry_with_exact_run_command(entry, run)
+        if reconciled is None:
             raise MalformedOutboxStorage("outbox command differs from its durable run command")
-        return run
+        return reconciled, run
+
+    @staticmethod
+    def _entry_with_exact_run_command(
+        entry: ActionOutboxEntry,
+        run: RunRecord | None,
+    ) -> ActionOutboxEntry | None:
+        """Use strict JSON provenance only for an exact BSON command projection."""
+
+        if run is None or run.command is None:
+            return None
+        if entry.command == run.command:
+            return entry
+        if not is_bson_projection_of(entry.command, run.command):
+            return None
+        values = entry.model_dump(mode="python")
+        if entry.trace_context is not None:
+            values["trace_context"] = entry.trace_context
+        values["command"] = run.command
+        return ActionOutboxEntry.model_validate(values, strict=True)
 
     def _load_run(
         self,
@@ -738,7 +758,16 @@ class MongoActionOutboxRepository:
         expected: RunRecord,
         session: object,
     ) -> RunRecord:
-        payload = run_document_payload(updated)
+        payload = run_document_payload(
+            updated,
+            # Only a record decoded from the exact legacy BSON projection can
+            # reach this private update path with a non-millisecond JSON mirror.
+            # Keep it operational without allowing new launch writes to bypass
+            # the codec's millisecond fence.
+            _allow_legacy_mixed_precision=(
+                not delivery_mirror_is_bson_stable(expected)
+            ),
+        )
         document = self._database[_RUNS].find_one_and_update(
             tenant_filter(
                 self._tenant_id,
