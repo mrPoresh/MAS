@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, cast
 
 from intent_platform.application.action_commit import ActionCommitGate
@@ -48,6 +49,10 @@ from intent_platform.application.read_only_runtime import ReadOnlyIntentRuntime
 from intent_platform.application.read_only_verifier import DeterministicReadOnlyVerifier
 from intent_platform.application.read_planner import ReadPlanner, ScenarioResolver
 from intent_platform.application.run_launch_worker import RunLaunchWorker
+from intent_platform.application.run_timing import (
+    ACTION_RUN_DEADLINE,
+    MIN_ACTION_RUN_LEASE,
+)
 from intent_platform.application.scenario_versions import ACTION_RUNTIME_ASSIGNMENT
 from intent_platform.application.turn_run_launcher import RunLaunchError, TurnRunLauncher
 from intent_platform.application.understanding_runtime import UnderstandingRuntime
@@ -76,6 +81,11 @@ from intent_platform.storage.mongo_scenarios import MongoScenarioVersionReposito
 # No live emergency deny source exists yet. The policy engine and the commit
 # boundary must agree on the epoch, so both read this one constant.
 EMERGENCY_DENY_EPOCH = 0
+Clock = Callable[[], datetime]
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 _READ_OPERATIONS = (
     (ACCOUNT_PROFILE_TOOL_REF, EvidenceToolOperation.ACCOUNT_PROFILE),
@@ -106,6 +116,7 @@ class ActingRuntimeFactory:
         scenarios: MongoScenarioVersionRepository,
         model_name: str,
         max_output_tokens: int = 2_048,
+        clock: Clock = _utc_now,
     ) -> None:
         self._database = database
         self._shared_client = shared_client
@@ -113,6 +124,7 @@ class ActingRuntimeFactory:
         self._scenarios = scenarios
         self._model_name = model_name
         self._max_output_tokens = max_output_tokens
+        self._clock = clock
 
     def create(self, *, tenant_id: str, language: str) -> ReadOnlyIntentRuntime:
         identity = MongoUserIdentityRepository(
@@ -144,6 +156,7 @@ class ActingRuntimeFactory:
                         ),
                         operation=operation,
                         language=language,
+                        clock=self._clock,
                     ),
                 )
                 for tool_ref, operation in _READ_OPERATIONS
@@ -154,7 +167,11 @@ class ActingRuntimeFactory:
             tenant_id=tenant_id,
         )
         return ReadOnlyIntentRuntime(
-            understanding=UnderstandingRuntime(gateway=self._gateway, reservations=budget),
+            understanding=UnderstandingRuntime(
+                gateway=self._gateway,
+                reservations=budget,
+                clock=self._clock,
+            ),
             resolver=ScenarioResolver(
                 self._scenarios
             ),
@@ -164,6 +181,7 @@ class ActingRuntimeFactory:
                 verifier_ref=DEFAULT_VERIFIER_REF,
                 policy_refs=(DEFAULT_POLICY_REF,),
             ),
+            clock=self._clock,
             expected_language=language,
         )
 
@@ -238,8 +256,15 @@ def build_run_launch_worker(
     model_name: str,
     lease_duration: timedelta,
     retry_delay: timedelta,
+    clock: Clock = _utc_now,
 ) -> RunLaunchWorker:
     """Compose the sealed-turn launcher and the action path behind it."""
+
+    if lease_duration < MIN_ACTION_RUN_LEASE:
+        raise ValueError(
+            "action run lease must be at least "
+            f"{MIN_ACTION_RUN_LEASE.total_seconds():g} seconds"
+        )
 
     scenarios = MongoScenarioVersionRepository(
         cast(Any, database),
@@ -254,6 +279,7 @@ def build_run_launch_worker(
             gateway=gateway,
             scenarios=scenarios,
             model_name=model_name,
+            clock=clock,
         ),
         dependency_lock_factory=lambda *, tenant_id: _active_dependency_lock(
             scenarios,
@@ -263,6 +289,7 @@ def build_run_launch_worker(
             cast(Any, database),
             tenant_id=tenant_id,
         ),
+        deadline=ACTION_RUN_DEADLINE,
     )
     pipeline = ActionPipeline(
         proposer=ActionProposer(catalog=default_action_policy_catalog(tenant_id)),
@@ -295,6 +322,7 @@ def build_run_launch_worker(
         worker_id=worker_id,
         lease_duration=lease_duration,
         base_retry_delay=retry_delay,
+        clock=clock,
     )
 
 

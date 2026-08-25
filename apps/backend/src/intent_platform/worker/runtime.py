@@ -268,6 +268,7 @@ def create_worker_runtime(
                         database=database,
                         client=client,
                         tenant_id=tenant_id,
+                        clock=clock,
                     )
                 )
         return WorkerRuntime(
@@ -294,6 +295,7 @@ def _build_action_path_processors(
     database: object,
     client: _SharedMongoClient,
     tenant_id: str,
+    clock: Clock,
 ) -> list[tuple[str, TurnProcessor]]:
     """Add the launch and dispatch ticks that turn a sealed turn into an action."""
 
@@ -339,6 +341,7 @@ def _build_action_path_processors(
                     model_name=settings.openai_model,
                     lease_duration=lease_duration,
                     retry_delay=retry_delay,
+                    clock=clock,
                 ),
             ),
         ),

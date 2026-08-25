@@ -16,6 +16,7 @@ import os
 import unittest
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from threading import Lock
 from typing import Any
 from uuid import uuid4
 
@@ -30,6 +31,7 @@ from intent_platform.application.outbox import (
     OutboxTickDisposition,
 )
 from intent_platform.application.run_launch_worker import RunLaunchTickDisposition
+from intent_platform.application.run_timing import MIN_ACTION_RUN_LEASE
 from intent_platform.application.scenario_lifecycle import (
     ScenarioLifecycleApplicationService,
 )
@@ -83,6 +85,39 @@ TOUCHED_COLLECTIONS = (
     "scenario_assignments",
     "scenario_lifecycle_receipts",
 )
+
+
+class _AdvancingUtcClock:
+    """Return a strictly increasing UTC instant for every runtime stage."""
+
+    def __init__(
+        self,
+        *,
+        after: datetime,
+        step: timedelta = timedelta(milliseconds=100),
+    ) -> None:
+        if after.tzinfo is None or after.utcoffset() is None:
+            raise ValueError("advancing clock requires a timezone-aware start")
+        if step <= timedelta(0):
+            raise ValueError("advancing clock requires a positive step")
+        self._current = after.astimezone(UTC)
+        self._step = step
+        self._observations: list[datetime] = []
+        self._lock = Lock()
+
+    def __call__(self) -> datetime:
+        # Evidence readers may execute on a pool thread. Serializing the counter
+        # keeps the test deterministic without pretending those stages share the
+        # launch tick's timestamp.
+        with self._lock:
+            self._current += self._step
+            self._observations.append(self._current)
+            return self._current
+
+    @property
+    def observations(self) -> tuple[datetime, ...]:
+        with self._lock:
+            return tuple(self._observations)
 
 
 def _intent_response(intent_id: str) -> StructuredModelResponse:
@@ -165,9 +200,7 @@ class LiveActionPathEndToEndTests(unittest.TestCase):
             tenant_id=self.tenant_id,
             assignment_key=ACTION_RUNTIME_ASSIGNMENT,
         )
-        service = ScenarioLifecycleApplicationService(
-            store_factory=lambda tenant_id: repository
-        )
+        service = ScenarioLifecycleApplicationService(store_factory=lambda tenant_id: repository)
         principal = ScenarioAdminPrincipal(
             tenant_id=self.tenant_id,
             actor_id="live-e2e-owner",
@@ -229,9 +262,9 @@ class LiveActionPathEndToEndTests(unittest.TestCase):
         conversation_key: str,
         expected_action: str,
     ) -> None:
-        now = datetime.now(UTC).replace(microsecond=0)
-        self._seed_subject(now)
-        self._seed_action_scenario(now)
+        received_at = datetime.now(UTC).replace(microsecond=0)
+        self._seed_subject(received_at)
+        self._seed_action_scenario(received_at)
 
         ingress = MongoIngressRepository(
             self.database,
@@ -250,25 +283,29 @@ class LiveActionPathEndToEndTests(unittest.TestCase):
                 ),
                 source_language="ru",
                 message_text=message_text,
-                received_at=now,
+                received_at=received_at,
                 idempotency_key=f"idempotency-{uuid4().hex}",
             )
         )
 
-        # Tick 1: the quiet window has to have passed, so the turn is assembled
-        # against a clock that is already beyond it rather than by sleeping.
-        sealed_at = now + timedelta(seconds=10)
+        # Tick 1: advance only to the real quiet-window boundary. The launch tick
+        # then starts after sealing, while every runtime observation advances
+        # independently from that tick rather than borrowing one frozen future
+        # timestamp for the whole run.
+        assembled_at = received_at + timedelta(seconds=2)
         assembly = TurnAssemblyWorker(ingress, worker_id="e2e-assembly")
         self.assertEqual(
             TurnAssemblyTickDisposition.EVENT_APPLIED,
-            assembly.process_once(sealed_at).disposition,
+            assembly.process_once(assembled_at).disposition,
         )
         self.assertEqual(
             TurnAssemblyTickDisposition.TURN_COMPLETED,
-            assembly.process_once(sealed_at).disposition,
+            assembly.process_once(assembled_at).disposition,
         )
 
         # Tick 2: understanding, verification, policy, commit and the outbox row.
+        launch_tick_at = assembled_at + timedelta(milliseconds=100)
+        runtime_clock = _AdvancingUtcClock(after=launch_tick_at)
         launch = build_run_launch_worker(
             database=self.database,
             shared_client=self.client,
@@ -276,12 +313,34 @@ class LiveActionPathEndToEndTests(unittest.TestCase):
             tenant_id=self.tenant_id,
             worker_id="e2e-launch",
             model_name="gpt-5.6-luna",
-            lease_duration=timedelta(seconds=60),
+            lease_duration=MIN_ACTION_RUN_LEASE,
             retry_delay=timedelta(seconds=5),
+            clock=runtime_clock,
         )
-        launched = launch.process_once(sealed_at)
+        launched = launch.process_once(launch_tick_at)
         self.assertEqual(RunLaunchTickDisposition.RUN_COMPLETED, launched.disposition)
         self.assertIsNotNone(launched.run_id)
+
+        observations = runtime_clock.observations
+        self.assertGreaterEqual(
+            len(observations),
+            7,
+            "the live path did not observe runtime, Evidence, verification, and decision clocks",
+        )
+        self.assertTrue(
+            all(left < right for left, right in zip(observations, observations[1:], strict=False)),
+            "the injected UTC clock must advance strictly between stages",
+        )
+        decision_at = observations[-1]
+        self.assertTrue(
+            all(launch_tick_at < item < decision_at for item in observations[:-1]),
+            "runtime, Evidence, and verification must precede the action decision",
+        )
+        self.assertLess(
+            decision_at,
+            launch_tick_at + timedelta(seconds=60),
+            "the scripted decision must remain inside the immutable run deadline",
+        )
 
         # Ticks 3-4: business command, then its receipt-backed StoreReply child.
         outbox = build_outbox_worker(
@@ -292,15 +351,24 @@ class LiveActionPathEndToEndTests(unittest.TestCase):
             lease_duration=timedelta(seconds=60),
             retry_delay=timedelta(seconds=5),
         )
-        business = outbox.process_once(sealed_at)
-        delivery = outbox.process_once(sealed_at)
+        dispatched_at = decision_at + timedelta(seconds=1)
+        business = outbox.process_once(dispatched_at)
+        delivery = outbox.process_once(dispatched_at)
+        drained = outbox.process_once(dispatched_at)
         self.assertEqual(OutboxTickDisposition.COMMAND_EXECUTED, business.disposition)
         self.assertEqual(OutboxTickDisposition.COMMAND_EXECUTED, delivery.disposition)
+        self.assertEqual(
+            OutboxTickDisposition.IDLE,
+            drained.disposition,
+            "the business and StoreReply commands must leave no duplicate work",
+        )
 
         self._assert_the_chain_completed(
             receipt.conversation_id,
             launched.run_id,
             expected_action=expected_action,
+            launch_tick_at=launch_tick_at,
+            decision_at=decision_at,
         )
 
     def _assert_the_chain_completed(
@@ -309,6 +377,8 @@ class LiveActionPathEndToEndTests(unittest.TestCase):
         run_id: str | None,
         *,
         expected_action: str,
+        launch_tick_at: datetime,
+        decision_at: datetime,
     ) -> None:
         scope = {"tenant_id": self.tenant_id}
 
@@ -321,15 +391,23 @@ class LiveActionPathEndToEndTests(unittest.TestCase):
         assert isinstance(fence, dict)
         self.assertEqual("completed", fence.get("status"))
         self.assertIsNotNone(run.get("receipt"))
+        self.assertGreater(decision_at, launch_tick_at)
+        self.assertEqual(decision_at, run["created_at"])
+        self.assertEqual(decision_at, run["reply_plan"]["meta"]["created_at"])
+        self.assertLess(decision_at, context["deadline_at"])
 
         command = self.database["action_commands"].find_one({**scope, "run_id": run_id})
-        self.assertIsNotNone(command, "no command was enqueued for an approved bonus request")
+        self.assertIsNotNone(command, "no command was enqueued for the approved action request")
         assert command is not None
         self.assertEqual("completed", command["status"])
         self.assertEqual(expected_action, command["command"]["action"])
+        self.assertEqual(decision_at, command["created_at"])
+        self.assertEqual(decision_at, command["command"]["meta"]["created_at"])
 
         execution = self.database["execution_receipts"].find_one({**scope, "run_id": run_id})
         self.assertIsNotNone(execution, "the command completed without leaving a receipt")
+        assert execution is not None
+        self.assertEqual("completed", execution["receipt"]["status"])
 
         user = self.database["users"].find_one({**scope, "user_id": USER_ID})
         assert user is not None
@@ -364,27 +442,49 @@ class LiveActionPathEndToEndTests(unittest.TestCase):
             "an understood turn must leave the clarification episode closed",
         )
 
-        child_run = self.database["runs"].find_one(
-            {
-                **scope,
-                "run_id": {"$ne": run_id},
-                "command.action": "store_reply",
-            }
+        child_runs = list(
+            self.database["runs"].find(
+                {
+                    **scope,
+                    "run_id": {"$ne": run_id},
+                    "command.action": "store_reply",
+                }
+            )
         )
-        self.assertIsNotNone(child_run, "completed business action created no delivery child")
-        assert child_run is not None
+        self.assertEqual(
+            1,
+            len(child_runs),
+            "one completed business action must create exactly one delivery child",
+        )
+        child_run = child_runs[0]
         self.assertEqual("completed", child_run["fence"]["status"])
         child_run_id = child_run["run_id"]
-        child_command = self.database["action_commands"].find_one(
-            {**scope, "run_id": child_run_id}
-        )
+        child_command = self.database["action_commands"].find_one({**scope, "run_id": child_run_id})
         self.assertIsNotNone(child_command)
         assert child_command is not None
         self.assertEqual("store_reply", child_command["command"]["action"])
         self.assertEqual("completed", child_command["status"])
+        child_execution = self.database["execution_receipts"].find_one(
+            {**scope, "run_id": child_run_id}
+        )
+        self.assertIsNotNone(child_execution, "StoreReply completed without a receipt")
+        assert child_execution is not None
+        self.assertEqual("completed", child_execution["receipt"]["status"])
+        self.assertEqual(2, self.database["runs"].count_documents(scope))
+        self.assertEqual(2, self.database["action_commands"].count_documents(scope))
         self.assertEqual(
             2,
             self.database["execution_receipts"].count_documents(scope),
+        )
+        mutations = list(self.database["action_mutations"].find(scope))
+        expected_mutation = (
+            "subject_role_grant" if expected_action == "request_bonus" else "operator_handoff"
+        )
+        self.assertEqual(2, len(mutations))
+        self.assertEqual(
+            {expected_mutation, "store_reply"},
+            {item["mutation_kind"] for item in mutations},
+            "the business action and delivery must each mutate exactly once",
         )
         outbound = list(
             self.database["messages"].find(

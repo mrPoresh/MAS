@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, Protocol
@@ -20,6 +21,7 @@ from intent_platform.application.read_only_runtime import (
 )
 from intent_platform.application.reply_delivery import build_reply_plan
 from intent_platform.application.run_audit import RunAudit, build_run_audit
+from intent_platform.application.run_timing import RUN_COMMIT_LEASE_MARGIN
 from intent_platform.application.turn_run_launcher import (
     RunLaunchDisposition,
     RunLaunchError,
@@ -55,6 +57,7 @@ from intent_platform.observability import (
 
 _OPAQUE_ID_ADAPTER = TypeAdapter(OpaqueId)
 _UTC_DATETIME_ADAPTER = TypeAdapter(UtcDateTime)
+Clock = Callable[[], datetime]
 
 # A sealed turn that has produced a verification has walked this far already;
 # the launcher records the fence at CREATED, so the worker replays the states
@@ -274,6 +277,7 @@ class RunLaunchWorker:
         launcher: TurnRunLauncher,
         conversations: RunConversationLookup,
         budgets: RunBudgetOpener,
+        clock: Clock,
         pipeline: ActionPipeline | None = None,
         worker_id: str,
         lease_duration: timedelta = timedelta(seconds=60),
@@ -285,6 +289,7 @@ class RunLaunchWorker:
         self._launcher = launcher
         self._conversations = conversations
         self._budgets = budgets
+        self._clock = clock
         self._pipeline = pipeline
         self._tenant_id = _validate_opaque_id(repository.tenant_id, field_name="tenant_id")
         self._worker_id = _validate_opaque_id(worker_id, field_name="worker_id")
@@ -347,6 +352,7 @@ class RunLaunchWorker:
                 event="run.launch.outcome",
                 stage="launch",
                 status=outcome.disposition.value,
+                reason_code=outcome.reason_code,
                 trace=active,
                 tenant_id=self._tenant_id,
                 conversation_id=outcome.conversation_id,
@@ -421,6 +427,42 @@ class RunLaunchWorker:
 
         verified = _advance(prepared.fence, *_READ_ONLY_PROGRESSION)
         verification = runtime.outcome.verification
+        decision_at, decision_failure = self._decision_time(
+            prepared.context,
+            runtime,
+            tick_at=observed_at,
+        )
+        lease_until = sealed.lease_until
+        if lease_until is None:
+            raise RunLaunchWorkerContractError("claimed turn lost its lease deadline")
+        lease_until = _validate_datetime(lease_until, field_name="sealed.lease_until")
+        if decision_failure is not None:
+            if decision_at >= lease_until:
+                return self._lease_race(sealed, retry_at=lease_until)
+            failed_action = ActionPipelineOutcome(
+                disposition=ActionPipelineDisposition.NO_ACTION,
+                reason_code=decision_failure,
+                tenant_id=prepared.context.tenant_id,
+                run_id=prepared.context.run_id,
+                run_fence=verified,
+            )
+            return self._record(
+                sealed,
+                prepared.context,
+                verified,
+                disposition=RunLaunchTickDisposition.RUN_COMPLETED,
+                reason=decision_failure,
+                observed_at=decision_at,
+                action=failed_action.disposition,
+                audit=build_run_audit(
+                    raw_input=sealed.snapshot.text,
+                    reason_code=decision_failure,
+                    runtime=runtime,
+                    action=failed_action,
+                ),
+            )
+        if decision_at + RUN_COMMIT_LEASE_MARGIN > lease_until:
+            return self._lease_race(sealed, retry_at=lease_until)
         if not _turn_was_understood(verification):
             if (
                 conversation.clarification_episode.status
@@ -433,7 +475,7 @@ class RunLaunchWorker:
                     _advance(verified, RunStatus.HANDOFF),
                     disposition=RunLaunchTickDisposition.RUN_COMPLETED,
                     reason=reason,
-                    observed_at=observed_at,
+                    observed_at=decision_at,
                     audit=build_run_audit(
                         raw_input=sealed.snapshot.text,
                         reason_code=reason,
@@ -446,7 +488,7 @@ class RunLaunchWorker:
                 turn_id=prepared.context.turn_id,
                 counted_revision=prepared.context.conversation_revision,
                 current=conversation.clarification_episode,
-                started_at=observed_at,
+                started_at=decision_at,
             )
             reason = clarification_decision.reason_code
             if (
@@ -456,14 +498,14 @@ class RunLaunchWorker:
                 material = build_clarification_handoff_material(
                     prepared.context,
                     clarification,
-                    observed_at,
+                    decision_at,
                 )
                 handoff_action = self._pipeline.run(
                     prepared.context,
                     material.verification,
                     (material.evidence,),
                     active_run=verified,
-                    now=observed_at,
+                    now=decision_at,
                 )
                 command = handoff_action.command
                 if (
@@ -473,14 +515,14 @@ class RunLaunchWorker:
                 ):
                     return self._retry(
                         sealed,
-                        observed_at=observed_at,
+                        observed_at=decision_at,
                         reason="clarification_handoff_action_unavailable",
                     )
                 handoff_reply_plan = build_reply_plan(
                     prepared.context,
                     runtime.outcome.response,
                     command.action,
-                    observed_at,
+                    decision_at,
                 )
                 return self._record(
                     sealed,
@@ -488,7 +530,7 @@ class RunLaunchWorker:
                     handoff_action.run_fence,
                     disposition=RunLaunchTickDisposition.RUN_COMPLETED,
                     reason=reason,
-                    observed_at=observed_at,
+                    observed_at=decision_at,
                     clarification=clarification,
                     action=handoff_action.disposition,
                     command=command,
@@ -506,7 +548,7 @@ class RunLaunchWorker:
                 _advance(verified, clarification_decision.target_status),
                 disposition=RunLaunchTickDisposition.RUN_COMPLETED,
                 reason=reason,
-                observed_at=observed_at,
+                observed_at=decision_at,
                 clarification=clarification,
                 audit=build_run_audit(
                     raw_input=sealed.snapshot.text,
@@ -533,7 +575,7 @@ class RunLaunchWorker:
                     else ()
                 ),
                 active_run=verified,
-                now=observed_at,
+                now=decision_at,
             )
         command = action.command if action is not None else None
         reply_plan: ReplyPlan | None = None
@@ -546,7 +588,7 @@ class RunLaunchWorker:
                 prepared.context,
                 runtime.outcome.response,
                 command.action,
-                observed_at,
+                decision_at,
             )
         reason = action.reason_code if action is not None else "read_only_run_completed"
         return self._record(
@@ -555,7 +597,7 @@ class RunLaunchWorker:
             action.run_fence if action is not None else verified,
             disposition=RunLaunchTickDisposition.RUN_COMPLETED,
             reason=reason,
-            observed_at=observed_at,
+            observed_at=decision_at,
             clarification=clarification,
             action=action.disposition if action is not None else None,
             command=command,
@@ -567,6 +609,47 @@ class RunLaunchWorker:
                 action=action,
             ),
         )
+
+    def _decision_time(
+        self,
+        context: RunContext,
+        runtime: ReadOnlyRuntimeCompleted,
+        *,
+        tick_at: datetime,
+    ) -> tuple[datetime, ReasonCode | None]:
+        """Capture one trusted timestamp for the complete post-runtime decision.
+
+        The outer tick time remains the stable claim/deadline anchor. Runtime
+        artifacts are created later, so proposal, authorization, command,
+        reply-plan, and run persistence must share a fresh logical time that
+        cannot precede any input they consume. A broken clock fails closed and
+        records the latest already-trusted artifact time without preparing a
+        command.
+        """
+
+        evidence_items = (
+            runtime.read_execution.evidence_items if runtime.read_execution is not None else ()
+        )
+        runtime_floor = max(
+            tick_at,
+            runtime.outcome.verification.meta.created_at,
+            runtime.outcome.response.meta.created_at,
+            *(item.observed_at for item in evidence_items),
+        )
+        try:
+            decision_at = _validate_datetime(
+                self._clock(),
+                field_name="decision clock",
+            )
+        except (TypeError, ValueError):
+            return runtime_floor, "action_decision_clock_invalid"
+        if decision_at < tick_at:
+            return runtime_floor, "action_decision_clock_regressed"
+        if decision_at < runtime_floor:
+            return runtime_floor, "action_decision_clock_precedes_runtime_artifact"
+        if decision_at >= context.deadline_at:
+            return decision_at, "run_deadline_expired"
+        return decision_at, None
 
     def _record(
         self,
@@ -659,6 +742,30 @@ class RunLaunchWorker:
             attempt_count=sealed.attempt_count,
             retry_at=retry_at,
             reason_code=retry_reason,
+        )
+
+    def _lease_race(
+        self,
+        sealed: SealedTurnView,
+        *,
+        retry_at: datetime,
+    ) -> RunLaunchTickOutcome:
+        """Yield a retry without writing through a lease that is no longer safe.
+
+        Runtime calls are blocking. Production composition keeps their deadline
+        inside the claim lease, but this final fence prevents a delayed or
+        misconfigured runtime from preparing a command or pretending it could
+        still commit atomically.
+        """
+
+        return RunLaunchTickOutcome(
+            disposition=RunLaunchTickDisposition.RETRY_SCHEDULED,
+            tenant_id=self._tenant_id,
+            conversation_id=sealed.conversation_id,
+            turn_id=sealed.turn_id,
+            attempt_count=sealed.attempt_count,
+            retry_at=retry_at,
+            reason_code="lease_race",
         )
 
     def _dead_letter(

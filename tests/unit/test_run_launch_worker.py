@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import json
 import unittest
+from collections.abc import Callable
 from datetime import datetime, timedelta
+from typing import cast
 
 from intent_platform.application.action_commit import ActionCommitGate
 from intent_platform.application.action_pipeline import (
@@ -15,11 +18,35 @@ from intent_platform.application.default_action_policies import (
     default_action_dependency_lock,
     default_action_policy_catalog,
 )
+from intent_platform.application.default_read_only_scenario import (
+    ACCOUNT_PROFILE_TOOL_REF,
+    DEFAULT_POLICY_REF,
+    DEFAULT_VERIFIER_REF,
+    default_tool_definitions,
+)
+from intent_platform.application.evidence_tool_handlers import (
+    EvidenceReaderPort,
+    EvidenceReadToolHandler,
+    EvidenceToolOperation,
+)
+from intent_platform.application.model_gateway import (
+    DeterministicFakeModelGateway,
+    InMemoryModelCallReservations,
+    ModelUsageMetadata,
+    StructuredModelResponse,
+)
 from intent_platform.application.policy_engine import (
     DenyByDefaultPolicyEngine,
     StaticEmergencyDeny,
 )
+from intent_platform.application.read_executor import (
+    ReadExecutor,
+    ReadToolRegistry,
+    RegisteredReadTool,
+)
 from intent_platform.application.read_only_runtime import ReadOnlyIntentRuntime
+from intent_platform.application.read_only_verifier import DeterministicReadOnlyVerifier
+from intent_platform.application.read_planner import ReadPlanner, ScenarioResolver
 from intent_platform.application.run_audit import RunAudit
 from intent_platform.application.run_launch_worker import (
     RunConversation,
@@ -36,6 +63,7 @@ from intent_platform.application.turn_run_launcher import (
     RunSubject,
     TurnRunLauncher,
 )
+from intent_platform.application.understanding_runtime import UnderstandingRuntime
 from intent_platform.domain.assembly import (
     ActiveRunFence,
     ClarificationEpisodeState,
@@ -52,6 +80,8 @@ from intent_platform.domain.enums import (
     VerificationDecision,
 )
 from intent_platform.domain.execution import ActionCommand
+from intent_platform.storage.evidence_readers import ScopedEvidenceReader
+from intent_platform.storage.identity import UserRecord
 from pydantic import ValidationError
 
 from tests.unit.test_action_pipeline import (
@@ -61,6 +91,10 @@ from tests.unit.test_action_pipeline import (
     _evidence,
     _verification,
 )
+from tests.unit.test_evidence_readers import (
+    FakeBusinessReadPort,
+    FakeIdentityRepository,
+)
 from tests.unit.test_read_only_runtime import (
     _response as _read_only_response,
 )
@@ -69,12 +103,13 @@ from tests.unit.test_read_only_runtime import (
 )
 from tests.unit.test_turn_run_launcher import (
     NOW,
+    _ReadReservations,
     _RuntimeFactory,
     _ScriptedRevisions,
     _snapshot,
 )
 
-LEASE = timedelta(seconds=60)
+LEASE = timedelta(seconds=65)
 CONVERSATION = "conversation-1"
 
 
@@ -113,6 +148,7 @@ class _Repository:
         self.runs: list[tuple[RunContext, ActiveRunFence, str]] = []
         self.commands: list[ActionCommand | None] = []
         self.reply_plans: list[ReplyPlan | None] = []
+        self.record_times: list[datetime] = []
         self.audits: list[RunAudit | None] = []
         self.clarifications: list[ClarificationEpisodeTransition | None] = []
         self.releases: list[str] = []
@@ -152,6 +188,7 @@ class _Repository:
         self.runs.append((context, fence, reason_code))
         self.commands.append(command)
         self.reply_plans.append(reply_plan)
+        self.record_times.append(now)
         self.audits.append(audit)
         self.clarifications.append(clarification)
         return _Sealed(context_snapshot(context))
@@ -226,6 +263,105 @@ class _LanguageRecordingFactory(_RuntimeFactory):
         return super().create(tenant_id=tenant_id, language=language)
 
 
+class _ScriptedClock:
+    """Expose every worker clock read and fail if it reads beyond the script."""
+
+    def __init__(self, *values: datetime) -> None:
+        self._values = values
+        self.calls: list[datetime] = []
+
+    def __call__(self) -> datetime:
+        try:
+            value = self._values[len(self.calls)]
+        except IndexError as exc:
+            raise AssertionError("worker read its decision clock too many times") from exc
+        self.calls.append(value)
+        return value
+
+
+def _action_response(intent_id: IntentId) -> StructuredModelResponse:
+    return StructuredModelResponse(
+        output_json=json.dumps(
+            {
+                "language": "ru",
+                "semantic_status": "complete",
+                "intents": [
+                    {
+                        "intent_id": intent_id.value,
+                        "confidence": 0.99,
+                        "explicit_action_requested": True,
+                        "entities": [],
+                        "missing_fields": [],
+                    }
+                ],
+            }
+        ),
+        usage=ModelUsageMetadata(
+            input_tokens=1,
+            output_tokens=1,
+            total_tokens=2,
+            latency_ms=1,
+            cost_microunits=0,
+        ),
+    )
+
+
+class _BonusRuntimeFactory:
+    """Build a real bonus read so its Evidence carries the post-tick clock."""
+
+    def create(self, *, tenant_id: str, language: str) -> ReadOnlyIntentRuntime:
+        user = UserRecord(
+            tenant_id=tenant_id,
+            user_id="user-1",
+            email="user@example.test",
+            country="PL",
+            roles=("player",),
+            revision=7,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        reader = ScopedEvidenceReader(
+            FakeIdentityRepository(user),
+            FakeBusinessReadPort(tenant_id=tenant_id),
+            source_ref=ACCOUNT_PROFILE_TOOL_REF,
+        )
+        definition = next(
+            item
+            for item in default_tool_definitions(tenant_id)
+            if item.tool_ref == ACCOUNT_PROFILE_TOOL_REF
+        )
+        registry = ReadToolRegistry(
+            (
+                RegisteredReadTool(
+                    definition=definition,
+                    handler=EvidenceReadToolHandler(
+                        cast(EvidenceReaderPort, reader),
+                        operation=EvidenceToolOperation.ACCOUNT_PROFILE,
+                        language=language,
+                        clock=lambda: NOW,
+                    ),
+                ),
+            )
+        )
+        return ReadOnlyIntentRuntime(
+            understanding=UnderstandingRuntime(
+                gateway=DeterministicFakeModelGateway(
+                    (_action_response(IntentId.BONUS_REQUEST),)
+                ),
+                reservations=InMemoryModelCallReservations(),
+                clock=lambda: NOW,
+            ),
+            resolver=ScenarioResolver(DefaultActingScenarioRepository()),
+            planner=ReadPlanner(registry),
+            executor=ReadExecutor(registry, _ReadReservations()),
+            verifier=DeterministicReadOnlyVerifier(
+                verifier_ref=DEFAULT_VERIFIER_REF,
+                policy_refs=(DEFAULT_POLICY_REF,),
+            ),
+            clock=lambda: NOW,
+        )
+
+
 def _launcher(
     revisions: _ScriptedRevisions,
     *,
@@ -290,6 +426,8 @@ def _worker(
     conversations: _Conversations | None = None,
     runtimes: ReadOnlyRuntimeFactory | None = None,
     worker_id: str = "worker-1",
+    clock: Callable[[], datetime] = lambda: NOW,
+    lease_duration: timedelta = LEASE,
 ) -> RunLaunchWorker:
     return RunLaunchWorker(
         repository,
@@ -301,7 +439,8 @@ def _worker(
         budgets=_Budgets(),
         pipeline=pipeline,
         worker_id=worker_id,
-        lease_duration=LEASE,
+        clock=clock,
+        lease_duration=lease_duration,
     )
 
 
@@ -333,6 +472,7 @@ def _failing_worker(
     repository: _Repository,
     *,
     pipeline: ActionPipeline | None = None,
+    clock: Callable[[], datetime] = lambda: NOW,
     **kwargs: object,
 ) -> RunLaunchWorker:
     return RunLaunchWorker(
@@ -342,6 +482,7 @@ def _failing_worker(
         budgets=_Budgets(),
         pipeline=pipeline,
         worker_id="worker-1",
+        clock=clock,
         lease_duration=LEASE,
         **kwargs,  # type: ignore[arg-type]
     )
@@ -596,6 +737,208 @@ class RunLaunchWorkerTests(unittest.TestCase):
             {RunStatus.VERIFIED, RunStatus.PROPOSED, RunStatus.COMMAND_READY},
         )
 
+    def test_a_fresh_post_runtime_clock_enqueues_bonus_and_operator_actions(self) -> None:
+        tick_at = NOW - timedelta(seconds=3)
+        decision_at = NOW + timedelta(seconds=1)
+        cases: tuple[tuple[str, ReadOnlyRuntimeFactory, ActionName], ...] = (
+            (
+                "bonus",
+                _BonusRuntimeFactory(),
+                ActionName.REQUEST_BONUS,
+            ),
+            (
+                "operator",
+                _RuntimeFactory(DefaultActingScenarioRepository()),
+                ActionName.MARK_OPERATOR_REQUIRED,
+            ),
+        )
+
+        for label, runtimes, expected_action in cases:
+            with self.subTest(action=label):
+                repository = _Repository(
+                    _Sealed(_snapshot(), available_at=tick_at)
+                )
+                clock = _ScriptedClock(decision_at)
+
+                outcome = _worker(
+                    repository,
+                    pipeline=_pipeline(),
+                    runtimes=runtimes,
+                    clock=clock,
+                ).process_once(tick_at)
+
+                self.assertEqual(
+                    ActionPipelineDisposition.ENQUEUED,
+                    outcome.action,
+                )
+                self.assertEqual([decision_at], clock.calls)
+                self.assertEqual([decision_at], repository.record_times)
+                _, fence, _ = repository.runs[0]
+                command = repository.commands[0]
+                plan = repository.reply_plans[0]
+                assert command is not None and plan is not None
+                assert fence.action_commit is not None
+                self.assertEqual(expected_action, command.action)
+                self.assertEqual(decision_at, command.meta.created_at)
+                self.assertEqual(decision_at, fence.action_commit.committed_at)
+                self.assertEqual(decision_at, plan.meta.created_at)
+
+    def test_regressed_or_pre_artifact_decision_clock_fails_closed(self) -> None:
+        cases = (
+            (
+                "invalid",
+                NOW,
+                NOW.replace(tzinfo=None),
+                "action_decision_clock_invalid",
+                NOW,
+            ),
+            (
+                "regressed",
+                NOW,
+                NOW - timedelta(seconds=1),
+                "action_decision_clock_regressed",
+                NOW,
+            ),
+            (
+                "pre_artifact",
+                NOW - timedelta(seconds=3),
+                NOW - timedelta(seconds=1),
+                "action_decision_clock_precedes_runtime_artifact",
+                NOW,
+            ),
+        )
+
+        for label, tick_at, decision_at, reason, recorded_at in cases:
+            with self.subTest(clock=label):
+                repository = _Repository(
+                    _Sealed(_snapshot(), available_at=tick_at)
+                )
+                clock = _ScriptedClock(decision_at)
+
+                outcome = _worker(
+                    repository,
+                    pipeline=_pipeline(),
+                    runtimes=_RuntimeFactory(DefaultActingScenarioRepository()),
+                    clock=clock,
+                ).process_once(tick_at)
+
+                self.assertEqual(RunLaunchTickDisposition.RUN_COMPLETED, outcome.disposition)
+                self.assertEqual(ActionPipelineDisposition.NO_ACTION, outcome.action)
+                self.assertEqual(reason, outcome.reason_code)
+                self.assertEqual([None], repository.commands)
+                self.assertEqual([None], repository.reply_plans)
+                self.assertEqual([recorded_at], repository.record_times)
+                _, fence, recorded_reason = repository.runs[0]
+                self.assertEqual(RunStatus.VERIFIED, fence.status)
+                self.assertEqual(reason, recorded_reason)
+                audit = repository.audits[0]
+                assert audit is not None
+                self.assertEqual(reason, audit.reason_code)
+
+    def test_a_decision_at_the_run_deadline_prepares_no_command(self) -> None:
+        decision_at = NOW + timedelta(seconds=60)
+        repository = _Repository(_Sealed(_snapshot()))
+
+        outcome = _worker(
+            repository,
+            pipeline=_pipeline(),
+            runtimes=_RuntimeFactory(DefaultActingScenarioRepository()),
+            clock=_ScriptedClock(decision_at),
+        ).process_once(NOW)
+
+        self.assertEqual(RunLaunchTickDisposition.RUN_COMPLETED, outcome.disposition)
+        self.assertEqual(ActionPipelineDisposition.NO_ACTION, outcome.action)
+        self.assertEqual("run_deadline_expired", outcome.reason_code)
+        self.assertEqual([None], repository.commands)
+        self.assertEqual([None], repository.reply_plans)
+        self.assertEqual([decision_at], repository.record_times)
+        _, fence, reason = repository.runs[0]
+        self.assertEqual(RunStatus.VERIFIED, fence.status)
+        self.assertEqual("run_deadline_expired", reason)
+
+    def test_a_decision_inside_the_commit_margin_never_reaches_the_pipeline(self) -> None:
+        class _ForbiddenPipeline:
+            def run(self, *args: object, **kwargs: object) -> None:
+                del args, kwargs
+                raise AssertionError("an expired claim reached the action pipeline")
+
+        lease_duration = timedelta(seconds=20)
+        decision_at = NOW + timedelta(seconds=15, microseconds=1)
+        repository = _Repository(_Sealed(_snapshot()))
+
+        outcome = _worker(
+            repository,
+            pipeline=cast(ActionPipeline, _ForbiddenPipeline()),
+            runtimes=_RuntimeFactory(DefaultActingScenarioRepository()),
+            clock=_ScriptedClock(decision_at),
+            lease_duration=lease_duration,
+        ).process_once(NOW)
+
+        self.assertEqual(RunLaunchTickDisposition.RETRY_SCHEDULED, outcome.disposition)
+        self.assertEqual("lease_race", outcome.reason_code)
+        self.assertEqual(NOW + lease_duration, outcome.retry_at)
+        self.assertEqual([], repository.runs)
+        self.assertEqual([], repository.commands)
+        self.assertEqual([], repository.reply_plans)
+        self.assertEqual([], repository.releases)
+
+    def test_a_decision_at_the_commit_margin_boundary_can_enqueue(self) -> None:
+        lease_duration = timedelta(seconds=20)
+        decision_at = NOW + timedelta(seconds=15)
+        repository = _Repository(_Sealed(_snapshot()))
+
+        outcome = _worker(
+            repository,
+            pipeline=_pipeline(),
+            runtimes=_RuntimeFactory(DefaultActingScenarioRepository()),
+            clock=_ScriptedClock(decision_at),
+            lease_duration=lease_duration,
+        ).process_once(NOW)
+
+        self.assertEqual(RunLaunchTickDisposition.RUN_COMPLETED, outcome.disposition)
+        self.assertEqual(ActionPipelineDisposition.ENQUEUED, outcome.action)
+        self.assertEqual([decision_at], repository.record_times)
+        self.assertIsNotNone(repository.commands[0])
+        self.assertIsNotNone(repository.reply_plans[0])
+
+    def test_fresh_decision_time_does_not_change_action_idempotency_identity(self) -> None:
+        recorded: list[tuple[ActionCommand, ReplyPlan, ActiveRunFence]] = []
+        for decision_at in (
+            NOW + timedelta(seconds=1),
+            NOW + timedelta(seconds=2),
+        ):
+            repository = _Repository(_Sealed(_snapshot()))
+
+            outcome = _worker(
+                repository,
+                pipeline=_pipeline(),
+                runtimes=_RuntimeFactory(DefaultActingScenarioRepository()),
+                clock=_ScriptedClock(decision_at),
+            ).process_once(NOW)
+
+            self.assertEqual(ActionPipelineDisposition.ENQUEUED, outcome.action)
+            command = repository.commands[0]
+            plan = repository.reply_plans[0]
+            _, fence, _ = repository.runs[0]
+            assert command is not None and plan is not None
+            assert fence.action_commit is not None
+            recorded.append((command, plan, fence))
+
+        first_command, first_plan, first_fence = recorded[0]
+        second_command, second_plan, second_fence = recorded[1]
+        self.assertEqual(first_command.command_id, second_command.command_id)
+        self.assertEqual(
+            first_command.idempotency_key,
+            second_command.idempotency_key,
+        )
+        self.assertEqual(first_plan.plan_id, second_plan.plan_id)
+        assert first_fence.action_commit is not None
+        assert second_fence.action_commit is not None
+        self.assertEqual(
+            first_fence.action_commit.action_commit_id,
+            second_fence.action_commit.action_commit_id,
+        )
+
     def test_a_subject_lookup_uses_the_sealed_conversation(self) -> None:
         conversations = _Conversations()
         worker = RunLaunchWorker(
@@ -604,6 +947,7 @@ class RunLaunchWorkerTests(unittest.TestCase):
             conversations=conversations,
             budgets=_Budgets(),
             worker_id="worker-1",
+            clock=lambda: NOW,
             lease_duration=LEASE,
         )
 
@@ -628,6 +972,7 @@ class RunLaunchWorkerTests(unittest.TestCase):
                     conversations=_Conversations(language=language),
                     budgets=_Budgets(),
                     worker_id="worker-1",
+                    clock=lambda: NOW,
                     lease_duration=LEASE,
                 )
 
@@ -646,6 +991,7 @@ class RunLaunchWorkerTests(unittest.TestCase):
             conversations=_Conversations(),
             budgets=budgets,
             worker_id="worker-1",
+            clock=lambda: NOW,
             lease_duration=LEASE,
         )
 
@@ -662,6 +1008,7 @@ class RunLaunchWorkerTests(unittest.TestCase):
             conversations=_Conversations(),
             budgets=_Budgets(error=RunLaunchError("run budget is unavailable")),
             worker_id="worker-1",
+            clock=lambda: NOW,
             lease_duration=LEASE,
         )
 
@@ -938,6 +1285,7 @@ class RunLaunchContractTests(unittest.TestCase):
                     conversations=_Conversations(),
                     budgets=_Budgets(),
                     worker_id="worker-1",
+                    clock=lambda: NOW,
                     **kwargs,
                 )
 

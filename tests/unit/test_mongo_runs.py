@@ -1336,6 +1336,7 @@ class WorkerOverMongoTests(unittest.TestCase):
             ),
             conversations=_Conversations(),
             budgets=_Budgets(),
+            clock=lambda: NOW,
             worker_id="worker-1",
             lease_duration=LEASE,
         )

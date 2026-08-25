@@ -7,14 +7,24 @@ from typing import Any
 from intent_platform.application.default_action_policies import (
     default_action_dependency_lock,
 )
+from intent_platform.application.evidence_tool_handlers import EvidenceReadToolHandler
+from intent_platform.application.model_gateway import (
+    StructuredModelRequest,
+    StructuredModelResponse,
+)
 from intent_platform.application.outbox import OutboxPermanentError
 from intent_platform.application.run_launch_worker import RunLaunchWorker
+from intent_platform.application.run_timing import (
+    ACTION_RUN_DEADLINE,
+    MIN_ACTION_RUN_LEASE,
+)
 from intent_platform.application.turn_run_launcher import RunLaunchError
 from intent_platform.domain.context import ActionBindingLock
 from intent_platform.domain.enums import ActionName
 from intent_platform.domain.execution import ActionCommand, ExecutionReceipt
 from intent_platform.worker.action_path import (
     EMERGENCY_DENY_EPOCH,
+    ActingRuntimeFactory,
     RoutingActionExecutor,
     build_outbox_worker,
     build_run_launch_worker,
@@ -47,7 +57,8 @@ class _Client:
 
 
 class _Gateway:
-    def invoke(self, request: object) -> object:
+    def invoke(self, request: StructuredModelRequest) -> StructuredModelResponse:
+        del request
         raise AssertionError("composition must not call the model")
 
 
@@ -213,11 +224,68 @@ class CompositionTests(unittest.TestCase):
             tenant_id="tenant-a",
             worker_id="worker-1",
             model_name="gpt-5.6-luna",
-            lease_duration=timedelta(seconds=60),
+            lease_duration=MIN_ACTION_RUN_LEASE,
             retry_delay=timedelta(seconds=5),
         )
 
         self.assertIsInstance(worker, RunLaunchWorker)
+        self.assertEqual(
+            ACTION_RUN_DEADLINE,
+            worker._launcher._deadline,  # noqa: SLF001 - production timing contract
+        )
+
+    def test_the_run_launch_builder_rejects_a_short_commit_lease(self) -> None:
+        with self.assertRaisesRegex(ValueError, "at least 65 seconds"):
+            build_run_launch_worker(
+                database=_Database(),
+                shared_client=_Client(),
+                gateway=_Gateway(),
+                tenant_id="tenant-a",
+                worker_id="worker-1",
+                model_name="gpt-5.6-luna",
+                lease_duration=MIN_ACTION_RUN_LEASE - timedelta(microseconds=1),
+                retry_delay=timedelta(seconds=5),
+            )
+
+    def test_one_injected_clock_reaches_every_live_decision_component(self) -> None:
+        def clock() -> datetime:
+            return NOW
+
+        worker = build_run_launch_worker(
+            database=_Database(),
+            shared_client=_Client(),
+            gateway=_Gateway(),
+            tenant_id="tenant-a",
+            worker_id="worker-1",
+            model_name="gpt-5.6-luna",
+            lease_duration=MIN_ACTION_RUN_LEASE,
+            retry_delay=timedelta(seconds=5),
+            clock=clock,
+        )
+
+        self.assertIs(worker._clock, clock)  # noqa: SLF001 - composition contract
+        runtimes = worker._launcher._runtimes  # noqa: SLF001 - composition contract
+        self.assertIsInstance(runtimes, ActingRuntimeFactory)
+        assert isinstance(runtimes, ActingRuntimeFactory)
+        self.assertIs(runtimes._clock, clock)  # noqa: SLF001 - composition contract
+
+        runtime = runtimes.create(tenant_id="tenant-a", language="pl")
+
+        self.assertIs(runtime._clock, clock)  # noqa: SLF001 - composition contract
+        self.assertIs(
+            runtime._understanding._clock,  # noqa: SLF001 - composition contract
+            clock,
+        )
+        registry = runtime._executor._registry  # noqa: SLF001 - composition contract
+        handlers = tuple(
+            registration.handler
+            for registration in registry._by_ref.values()  # noqa: SLF001
+        )
+        self.assertEqual(len(handlers), 5)
+        for handler in handlers:
+            self.assertIsInstance(handler, EvidenceReadToolHandler)
+            assert isinstance(handler, EvidenceReadToolHandler)
+            self.assertIs(handler._clock, clock)  # noqa: SLF001
 
     def test_the_run_launch_worker_has_no_in_memory_scenario_fallback(self) -> None:
         worker = build_run_launch_worker(
@@ -227,7 +295,7 @@ class CompositionTests(unittest.TestCase):
             tenant_id="tenant-a",
             worker_id="worker-1",
             model_name="gpt-5.6-luna",
-            lease_duration=timedelta(seconds=60),
+            lease_duration=MIN_ACTION_RUN_LEASE,
             retry_delay=timedelta(seconds=5),
         )
 

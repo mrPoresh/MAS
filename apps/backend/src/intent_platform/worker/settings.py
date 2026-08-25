@@ -6,6 +6,8 @@ from typing import Annotated, Literal
 from pydantic import Field, SecretStr, StringConstraints, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from intent_platform.application.run_timing import MIN_ACTION_RUN_LEASE
+
 WorkerId = Annotated[
     str,
     StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$"),
@@ -95,5 +97,14 @@ class WorkerSettings(BaseSettings):
         if self.worker_action_path_enabled and self.openai_api_key is None:
             raise ValueError(
                 "MAS_OPENAI_API_KEY is required when the action path is enabled"
+            )
+        if (
+            self.worker_action_path_enabled
+            and self.worker_lease_seconds < MIN_ACTION_RUN_LEASE.total_seconds()
+        ):
+            raise ValueError(
+                "worker lease must be at least "
+                f"{MIN_ACTION_RUN_LEASE.total_seconds():g} seconds when the action "
+                "path is enabled"
             )
         return self

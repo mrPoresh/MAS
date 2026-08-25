@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Never, cast
 from unittest.mock import patch
 
+from intent_platform.application.run_timing import MIN_ACTION_RUN_LEASE
 from intent_platform.application.turn_worker import (
     TurnAssemblyRepository,
     TurnAssemblyTickDisposition,
@@ -216,6 +217,33 @@ class WorkerSettingsTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             _settings(worker_poll_seconds=10.0, worker_lease_seconds=10.0)
 
+    def test_action_path_requires_the_run_and_commit_lease_window(self) -> None:
+        short_read_only = _settings(
+            worker_lease_seconds=(
+                MIN_ACTION_RUN_LEASE - timedelta(microseconds=1)
+            ).total_seconds()
+        )
+        self.assertFalse(short_read_only.worker_action_path_enabled)
+
+        with self.assertRaisesRegex(ValidationError, "at least 65 seconds"):
+            _settings(
+                worker_lease_seconds=(
+                    MIN_ACTION_RUN_LEASE - timedelta(microseconds=1)
+                ).total_seconds(),
+                worker_action_path_enabled=True,
+                openai_api_key=SecretStr("sk-test-key"),
+            )
+
+        settings = _settings(
+            worker_lease_seconds=MIN_ACTION_RUN_LEASE.total_seconds(),
+            worker_action_path_enabled=True,
+            openai_api_key=SecretStr("sk-test-key"),
+        )
+        self.assertEqual(
+            MIN_ACTION_RUN_LEASE.total_seconds(),
+            settings.worker_lease_seconds,
+        )
+
 
 class WorkerRuntimeTests(unittest.TestCase):
     def test_valid_colon_ids_cannot_make_optional_telemetry_fail_a_tick(self) -> None:
@@ -315,6 +343,7 @@ class WorkerRuntimeTests(unittest.TestCase):
                     settings=_settings(
                         worker_action_path_enabled=enabled,
                         openai_api_key=SecretStr("sk-test-credential"),
+                        worker_lease_seconds=MIN_ACTION_RUN_LEASE.total_seconds(),
                     ),
                     client=_FakeClient(),
                     processors=processors,
@@ -487,6 +516,7 @@ class ActionPathCompositionTests(unittest.TestCase):
                 mongo_uri=SecretStr(SECRET_URI),
                 worker_action_path_enabled=True,
                 openai_api_key=None,
+                worker_lease_seconds=MIN_ACTION_RUN_LEASE.total_seconds(),
             )
 
     def test_a_read_only_worker_composes_one_tick_per_tenant(self) -> None:
@@ -501,6 +531,7 @@ class ActionPathCompositionTests(unittest.TestCase):
             tenants=("tenant-a",),
             worker_action_path_enabled=True,
             openai_api_key=SecretStr("sk-test-key"),
+            worker_lease_seconds=MIN_ACTION_RUN_LEASE.total_seconds(),
         )
         composition = _ComposedRuntime()
         launch = _RecordingProcessor("tenant-a")
@@ -510,10 +541,14 @@ class ActionPathCompositionTests(unittest.TestCase):
             worker_runtime,
             "_build_action_path_processors",
             return_value=[("tenant-a", launch), ("tenant-a", dispatch)],
-        ):
+        ) as build_action_path:
             runtime = composition.create(settings=settings)
 
         self.assertEqual(3, len(runtime._processors))  # noqa: SLF001
+        self.assertIs(
+            runtime._clock,  # noqa: SLF001 - assert one composition clock
+            build_action_path.call_args.kwargs["clock"],
+        )
         runtime.process_cycle()
         self.assertEqual([NOW], launch.calls)
         self.assertEqual([NOW], dispatch.calls)
@@ -523,6 +558,7 @@ class ActionPathCompositionTests(unittest.TestCase):
             tenants=("tenant-a",),
             worker_action_path_enabled=True,
             openai_api_key=SecretStr("sk-test-key"),
+            worker_lease_seconds=MIN_ACTION_RUN_LEASE.total_seconds(),
         )
         composition = _ComposedRuntime()
 
