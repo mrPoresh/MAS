@@ -66,6 +66,7 @@ from intent_platform.storage.ingress_models import (
     TrustedIdentityPin,
 )
 from intent_platform.storage.mongo_ingress import MongoIngressRepository
+from intent_platform.storage.mongo_inspection import MongoRunInspectionRepository
 from intent_platform.storage.mongo_mutations import (
     MongoOperatorHandoff,
     MongoReplyStore,
@@ -73,7 +74,10 @@ from intent_platform.storage.mongo_mutations import (
 )
 from intent_platform.storage.mongo_outbox import MongoActionOutboxRepository
 from intent_platform.storage.mongo_scenarios import MongoScenarioVersionRepository
-from intent_platform.storage.outbox_codec import outbox_entry_from_document
+from intent_platform.storage.outbox_codec import (
+    outbox_entry_from_document,
+    receipt_record_from_document,
+)
 from intent_platform.storage.run_codec import run_record_from_document
 from intent_platform.worker.action_path import (
     RoutingActionExecutor,
@@ -477,6 +481,7 @@ class LiveActionPathEndToEndTests(unittest.TestCase):
                     cast(Any, self.client),
                     cast(Any, self.database),
                     tenant_id=self.tenant_id,
+                    clock=role_clock,
                 ),
                 binding=bindings[ActionName.STORE_REPLY],
             ),
@@ -695,6 +700,14 @@ class LiveActionPathEndToEndTests(unittest.TestCase):
         self.assertIsNotNone(child_execution, "StoreReply completed without a receipt")
         assert child_execution is not None
         self.assertEqual("completed", child_execution["receipt"]["status"])
+        decoded_child = run_record_from_document(child_run)
+        decoded_child_receipt = receipt_record_from_document(child_execution).receipt
+        self.assertEqual(
+            decoded_child_receipt,
+            decoded_child.receipt,
+            "StoreReply run JSON and execution_receipts BSON must retain one exact Receipt",
+        )
+        self.assertEqual(0, decoded_child_receipt.meta.created_at.microsecond % 1_000)
         self.assertEqual(2, self.database["runs"].count_documents(scope))
         self.assertEqual(2, self.database["action_commands"].count_documents(scope))
         self.assertEqual(
@@ -711,13 +724,32 @@ class LiveActionPathEndToEndTests(unittest.TestCase):
             {item["mutation_kind"] for item in mutations},
             "the business action and delivery must each mutate exactly once",
         )
+        delivery_mutation = next(
+            item for item in mutations if item["mutation_kind"] == "store_reply"
+        )
+        self.assertEqual(
+            decoded_child_receipt.meta.created_at,
+            delivery_mutation["committed_at"],
+        )
         outbound = list(
             self.database["messages"].find(
                 {**scope, "conversation_id": conversation_id, "direction": "outbound"}
             )
         )
         self.assertEqual(1, len(outbound))
+        self.assertEqual(decoded_child_receipt.meta.created_at, outbound[0]["created_at"])
         self.assertIn("зарегистрирован", outbound[0]["text"])
+
+        detail = MongoRunInspectionRepository(
+            cast(Any, self.database),
+            tenant_id=self.tenant_id,
+        ).get_conversation(conversation_id=conversation_id)
+        self.assertIsNotNone(detail)
+        assert detail is not None
+        parent = next(item for item in detail.runs if item.run_id == run_id)
+        self.assertEqual("delivered", parent.delivery.status)
+        self.assertEqual(decoded_child_receipt.receipt_id, parent.delivery.receipt_id)
+        self.assertEqual(outbound[0]["message_id"], parent.delivery.message_id)
 
 
 if __name__ == "__main__":

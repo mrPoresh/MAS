@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, cast
 
 from intent_platform.application.action_executors import (
@@ -1170,7 +1170,17 @@ def _authoritative_now(
         not_before,
         field_name="authoritative mutation clock floor",
     ).astimezone(UTC)
-    return max(observed, floor)
+    authoritative = max(observed, floor)
+    # MongoDB persists BSON datetimes at millisecond precision.  The same
+    # authoritative instant also becomes the Receipt timestamp and is stored
+    # as canonical JSON on the run, so letting the driver truncate it would
+    # make those two durable representations contradict each other.  Round
+    # forward before the mutation is written: the persisted instant can never
+    # predate either the worker observation or the mutation clock.
+    remainder = authoritative.microsecond % 1_000
+    if remainder == 0:
+        return authoritative
+    return authoritative + timedelta(microseconds=1_000 - remainder)
 
 
 def _raise_if_transient(exc: Exception, *, operation: str) -> None:

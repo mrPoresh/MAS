@@ -421,6 +421,20 @@ class SubjectRoleGrantTests(unittest.TestCase):
             database["action_mutations"].documents[0]["committed_at"],
         )
 
+    def test_a_non_millisecond_clock_is_rounded_forward_before_persistence(self) -> None:
+        database = _database()
+        observed = NOW + timedelta(microseconds=54)
+        persisted = NOW + timedelta(milliseconds=1)
+
+        result = _grant(database, now=NOW, clock=lambda: observed)
+
+        self.assertEqual(persisted, result.committed_at)
+        self.assertEqual(
+            persisted,
+            database["action_mutations"].documents[0]["committed_at"],
+        )
+        self.assertEqual(persisted, database["users"].documents[0]["updated_at"])
+
     def test_malformed_role_grant_provenance_fails_closed(self) -> None:
         for corruption in (
             "extra",
@@ -608,6 +622,22 @@ class OperatorHandoffTests(unittest.TestCase):
         self.assertEqual(first, replayed)
         self.assertEqual(1, len(database["action_mutations"].documents))
 
+    def test_handoff_uses_one_bson_safe_authoritative_clock(self) -> None:
+        database = _database()
+        observed = NOW + timedelta(microseconds=1_234)
+        persisted = NOW + timedelta(milliseconds=2)
+
+        result = self._require(database, clock=lambda: observed)
+
+        self.assertEqual(persisted, result.committed_at)
+        self.assertEqual(
+            persisted,
+            database["action_mutations"].documents[0]["committed_at"],
+        )
+        conversation = database["conversations"].documents[0]
+        self.assertEqual(persisted, conversation["updated_at"])
+        self.assertEqual(persisted, conversation["operator_required_at"])
+
     def test_concurrent_exact_handoff_replay_absorbs_the_winner(self) -> None:
         database = _database()
         winner = self._require(database)
@@ -769,6 +799,47 @@ class ReplyStoreTests(unittest.TestCase):
             message["delivery_provenance"],
         )
         self.assertEqual(64, len(message["delivery_provenance"]["content_fingerprint"]))
+
+    def test_reply_receipt_clock_matches_every_bson_backed_write(self) -> None:
+        database = _database()
+        observed = NOW + timedelta(microseconds=542)
+        persisted = NOW + timedelta(milliseconds=1)
+
+        result = self._reply(database, clock=lambda: observed)
+
+        self.assertEqual(persisted, result.committed_at)
+        self.assertEqual(
+            persisted,
+            database["action_mutations"].documents[0]["committed_at"],
+        )
+        self.assertEqual(persisted, database["messages"].documents[0]["created_at"])
+        self.assertEqual(
+            persisted,
+            database["conversations"].documents[0]["updated_at"],
+        )
+        replayed = self._reply(
+            database,
+            now=NOW + timedelta(minutes=5),
+            clock=lambda: DEADLINE + timedelta(minutes=1),
+        )
+        self.assertEqual(result, replayed)
+
+    def test_reply_rounding_past_the_deadline_rolls_back(self) -> None:
+        database = _database()
+        deadline = DEADLINE + timedelta(microseconds=500)
+
+        with self.assertRaises(MutationDeadlineExpired):
+            self._reply(
+                database,
+                deadline_at=deadline,
+                clock=lambda: deadline,
+            )
+
+        conversation = database["conversations"].documents[0]
+        self.assertEqual(4, conversation["revision"])
+        self.assertEqual(3, conversation["last_message_sequence"])
+        self.assertEqual([], database["messages"].documents)
+        self.assertEqual([], database["action_mutations"].documents)
 
     def test_exact_replay_returns_the_original_success_without_a_second_write(self) -> None:
         database = _database()
