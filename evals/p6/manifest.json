@@ -134,7 +134,7 @@
     {
       "name": "action-outbox",
       "version": "1.0.0",
-      "fingerprint": "54e43e8aadf73582e8222e0869bd2ab027fd7f500728eb7522dc02efdacb2e84"
+      "fingerprint": "7b23b5c835d85c5a934683200bddbc6ff88815ecbbcf212c79f4bc38df9dbd19"
     },
     {
       "name": "domain-assembly",

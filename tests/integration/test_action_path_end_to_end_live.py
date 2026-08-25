@@ -14,21 +14,32 @@ from __future__ import annotations
 import json
 import os
 import unittest
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from threading import Lock
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 from bson import Decimal128
-from intent_platform.application.default_action_policies import default_action_scenario
+from intent_platform.application.action_executors import (
+    MarkOperatorRequiredExecutor,
+    RequestBonusExecutor,
+    StoreReplyExecutor,
+)
+from intent_platform.application.default_action_policies import (
+    default_action_dependency_lock,
+    default_action_scenario,
+)
 from intent_platform.application.model_gateway import (
     DeterministicFakeModelGateway,
     ModelUsageMetadata,
     StructuredModelResponse,
 )
 from intent_platform.application.outbox import (
+    ActionOutboxWorker,
     OutboxTickDisposition,
+    OutboxTickOutcome,
 )
 from intent_platform.application.run_launch_worker import RunLaunchTickDisposition
 from intent_platform.application.run_timing import MIN_ACTION_RUN_LEASE
@@ -44,7 +55,7 @@ from intent_platform.application.turn_worker import (
     TurnAssemblyWorker,
 )
 from intent_platform.domain.base import VersionedRef, fingerprint_text
-from intent_platform.domain.enums import ReceiptStatus
+from intent_platform.domain.enums import ActionName, ReceiptStatus
 from intent_platform.domain.scenario_lifecycle import (
     ScenarioAdminPrincipal,
     ScenarioAdminRole,
@@ -55,8 +66,17 @@ from intent_platform.storage.ingress_models import (
     TrustedIdentityPin,
 )
 from intent_platform.storage.mongo_ingress import MongoIngressRepository
+from intent_platform.storage.mongo_mutations import (
+    MongoOperatorHandoff,
+    MongoReplyStore,
+    MongoSubjectRoles,
+)
+from intent_platform.storage.mongo_outbox import MongoActionOutboxRepository
 from intent_platform.storage.mongo_scenarios import MongoScenarioVersionRepository
+from intent_platform.storage.outbox_codec import outbox_entry_from_document
+from intent_platform.storage.run_codec import run_record_from_document
 from intent_platform.worker.action_path import (
+    RoutingActionExecutor,
     build_outbox_worker,
     build_run_launch_worker,
 )
@@ -195,8 +215,8 @@ class LiveActionPathEndToEndTests(unittest.TestCase):
 
     def _seed_action_scenario(self, now: datetime) -> None:
         repository = MongoScenarioVersionRepository(
-            self.database,
-            self.client,
+            cast(Any, self.database),
+            cast(Any, self.client),
             tenant_id=self.tenant_id,
             assignment_key=ACTION_RUNTIME_ASSIGNMENT,
         )
@@ -246,6 +266,15 @@ class LiveActionPathEndToEndTests(unittest.TestCase):
             expected_action="request_bonus",
         )
 
+    def test_bonus_recovery_round_trips_non_millisecond_projection_time(self) -> None:
+        self._drive_action(
+            message_text="Хочу получить бонус",
+            intent_id="bonus_request",
+            conversation_key="bonus-expired-lease-recovery",
+            expected_action="request_bonus",
+            recover_after_mutation_crash=True,
+        )
+
     def test_operator_request_reaches_one_truthful_outbound_reply(self) -> None:
         self._drive_action(
             message_text="Соедините меня с оператором",
@@ -261,14 +290,17 @@ class LiveActionPathEndToEndTests(unittest.TestCase):
         intent_id: str,
         conversation_key: str,
         expected_action: str,
+        recover_after_mutation_crash: bool = False,
     ) -> None:
+        if recover_after_mutation_crash and expected_action != "request_bonus":
+            raise ValueError("the mutation-crash recovery case is bonus-specific")
         received_at = datetime.now(UTC).replace(microsecond=0)
         self._seed_subject(received_at)
         self._seed_action_scenario(received_at)
 
         ingress = MongoIngressRepository(
-            self.database,
-            client=self.client,
+            cast(Any, self.database),
+            client=cast(Any, self.client),
             tenant_id=self.tenant_id,
             owns_client=False,
         )
@@ -343,18 +375,62 @@ class LiveActionPathEndToEndTests(unittest.TestCase):
         )
 
         # Ticks 3-4: business command, then its receipt-backed StoreReply child.
-        outbox = build_outbox_worker(
-            database=self.database,
-            shared_client=self.client,
-            tenant_id=self.tenant_id,
-            worker_id="e2e-outbox",
-            lease_duration=timedelta(seconds=60),
-            retry_delay=timedelta(seconds=5),
-        )
+        # The bonus adapter deliberately observes a commit after the outbox tick.
+        # A synthetic future dispatch used to hide that real-clock ordering and
+        # allowed delivery projection to be stamped before its source Receipt.
         dispatched_at = decision_at + timedelta(seconds=1)
-        business = outbox.process_once(dispatched_at)
-        delivery = outbox.process_once(dispatched_at)
-        drained = outbox.process_once(dispatched_at)
+        mutation_clock: _AdvancingUtcClock | None = None
+        if expected_action == "request_bonus":
+            mutation_clock = _AdvancingUtcClock(
+                after=dispatched_at,
+                step=(
+                    timedelta(microseconds=100_123)
+                    if recover_after_mutation_crash
+                    else timedelta(milliseconds=100)
+                ),
+            )
+            repository, executor = self._clocked_outbox_parts(role_clock=mutation_clock)
+            if recover_after_mutation_crash:
+                business, delivery, drained = self._recover_after_mutation_crash(
+                    repository=repository,
+                    executor=executor,
+                    dispatched_at=dispatched_at,
+                    run_id=launched.run_id,
+                    mutation_clock=mutation_clock,
+                )
+            else:
+                outbox = ActionOutboxWorker(
+                    repository,
+                    executor,
+                    worker_id="e2e-outbox",
+                    lease_duration=timedelta(seconds=60),
+                    base_retry_delay=timedelta(seconds=5),
+                )
+                business = outbox.process_once(dispatched_at)
+                observations = mutation_clock.observations
+                self.assertGreaterEqual(len(observations), 2)
+                self.assertGreater(observations[0], dispatched_at)
+                execution = self.database["execution_receipts"].find_one(
+                    {"tenant_id": self.tenant_id, "run_id": launched.run_id}
+                )
+                self.assertIsNotNone(execution)
+                assert execution is not None
+                receipt_created_at = execution["receipt"]["meta"]["created_at"]
+                self.assertGreater(receipt_created_at, dispatched_at)
+                delivery = outbox.process_once(receipt_created_at)
+                drained = outbox.process_once(receipt_created_at)
+        else:
+            outbox = build_outbox_worker(
+                database=self.database,
+                shared_client=self.client,
+                tenant_id=self.tenant_id,
+                worker_id="e2e-outbox",
+                lease_duration=timedelta(seconds=60),
+                retry_delay=timedelta(seconds=5),
+            )
+            business = outbox.process_once(dispatched_at)
+            delivery = outbox.process_once(dispatched_at)
+            drained = outbox.process_once(dispatched_at)
         self.assertEqual(OutboxTickDisposition.COMMAND_EXECUTED, business.disposition)
         self.assertEqual(OutboxTickDisposition.COMMAND_EXECUTED, delivery.disposition)
         self.assertEqual(
@@ -370,6 +446,155 @@ class LiveActionPathEndToEndTests(unittest.TestCase):
             launch_tick_at=launch_tick_at,
             decision_at=decision_at,
         )
+
+    def _clocked_outbox_parts(
+        self,
+        *,
+        role_clock: Callable[[], datetime],
+    ) -> tuple[MongoActionOutboxRepository, RoutingActionExecutor]:
+        lock = default_action_dependency_lock()
+        bindings = {binding.action: binding for binding in lock.action_bindings}
+        executors = (
+            RequestBonusExecutor(
+                roles=MongoSubjectRoles(
+                    cast(Any, self.database),
+                    tenant_id=self.tenant_id,
+                    client=cast(Any, self.client),
+                    clock=role_clock,
+                ),
+                binding=bindings[ActionName.REQUEST_BONUS],
+            ),
+            MarkOperatorRequiredExecutor(
+                handoff=MongoOperatorHandoff(
+                    cast(Any, self.database),
+                    tenant_id=self.tenant_id,
+                    client=cast(Any, self.client),
+                ),
+                binding=bindings[ActionName.MARK_OPERATOR_REQUIRED],
+            ),
+            StoreReplyExecutor(
+                replies=MongoReplyStore(
+                    cast(Any, self.client),
+                    cast(Any, self.database),
+                    tenant_id=self.tenant_id,
+                ),
+                binding=bindings[ActionName.STORE_REPLY],
+            ),
+        )
+        repository = MongoActionOutboxRepository(
+            cast(Any, self.database),
+            cast(Any, self.client),
+            tenant_id=self.tenant_id,
+        )
+        executor = RoutingActionExecutor({item.binding.binding_ref: item for item in executors})
+        return repository, executor
+
+    def _recover_after_mutation_crash(
+        self,
+        *,
+        repository: MongoActionOutboxRepository,
+        executor: RoutingActionExecutor,
+        dispatched_at: datetime,
+        run_id: str | None,
+        mutation_clock: _AdvancingUtcClock,
+    ) -> tuple[OutboxTickOutcome, OutboxTickOutcome, OutboxTickOutcome]:
+        self.assertIsNotNone(run_id)
+        lease_duration = timedelta(seconds=2)
+        lease_until = dispatched_at + lease_duration
+        leased = repository.claim_due_command(
+            worker_id="e2e-crashed-outbox",
+            now=dispatched_at,
+            lease_until=lease_until,
+        )
+        self.assertIsNotNone(leased)
+        assert leased is not None
+
+        # Simulate a process death after the business transaction committed but
+        # before execution_receipts/run/command completion could be persisted.
+        orphan_receipt = executor.execute(leased.command, now=dispatched_at)
+        self.assertGreater(orphan_receipt.meta.created_at, dispatched_at)
+        self.assertEqual(
+            1, self.database["action_mutations"].count_documents({"tenant_id": self.tenant_id})
+        )
+        self.assertEqual(
+            0, self.database["execution_receipts"].count_documents({"tenant_id": self.tenant_id})
+        )
+        user = self.database["users"].find_one({"tenant_id": self.tenant_id, "user_id": USER_ID})
+        assert user is not None
+        self.assertEqual(2, user["revision"])
+        self.assertEqual(1, user["roles"].count("bonus_req"))
+
+        recovered_at = lease_until + timedelta(microseconds=1_001)
+        self.assertNotEqual(0, recovered_at.microsecond % 1_000)
+        self.assertLess(recovered_at, leased.command.deadline_at)
+        replay_clock = _AdvancingUtcClock(after=recovered_at)
+        recovered_repository, recovered_executor = self._clocked_outbox_parts(
+            role_clock=replay_clock
+        )
+        recovered = ActionOutboxWorker(
+            recovered_repository,
+            recovered_executor,
+            worker_id="e2e-recovered-outbox",
+            lease_duration=lease_duration,
+            base_retry_delay=timedelta(seconds=1),
+        )
+        business = recovered.process_once(recovered_at)
+        self.assertEqual(2, business.attempt_count)
+        self.assertEqual(
+            (),
+            replay_clock.observations,
+            "exact mutation replay must not request another authoritative write time",
+        )
+        persisted = self.database["execution_receipts"].find_one(
+            {"tenant_id": self.tenant_id, "run_id": run_id}
+        )
+        self.assertIsNotNone(persisted)
+        assert persisted is not None
+        self.assertEqual(orphan_receipt.receipt_id, persisted["receipt_id"])
+        bson_receipt_created_at = orphan_receipt.meta.created_at.replace(
+            microsecond=(orphan_receipt.meta.created_at.microsecond // 1_000) * 1_000
+        )
+        self.assertEqual(
+            bson_receipt_created_at,
+            persisted["receipt"]["meta"]["created_at"],
+        )
+
+        child_command_document = self.database["action_commands"].find_one(
+            {
+                "tenant_id": self.tenant_id,
+                "run_id": {"$ne": run_id},
+                "command.action": "store_reply",
+            }
+        )
+        child_run_document = self.database["runs"].find_one(
+            {
+                "tenant_id": self.tenant_id,
+                "run_id": {"$ne": run_id},
+                "command.action": "store_reply",
+            }
+        )
+        self.assertIsNotNone(child_command_document)
+        self.assertIsNotNone(child_run_document)
+        assert child_command_document is not None
+        assert child_run_document is not None
+        child_entry = outbox_entry_from_document(child_command_document)
+        child_run = run_record_from_document(child_run_document)
+        self.assertEqual(child_run.command, child_entry.command)
+        self.assertEqual(child_run.created_at, child_entry.created_at)
+        self.assertEqual(0, child_run.created_at.microsecond % 1_000)
+
+        delivery_at = child_entry.available_at
+        delivery = recovered.process_once(delivery_at)
+        drained = recovered.process_once(delivery_at)
+        recovered_user = self.database["users"].find_one(
+            {"tenant_id": self.tenant_id, "user_id": USER_ID}
+        )
+        assert recovered_user is not None
+        self.assertEqual(1, recovered_user["roles"].count("bonus_req"))
+        self.assertEqual(
+            2, self.database["action_mutations"].count_documents({"tenant_id": self.tenant_id})
+        )
+        return business, delivery, drained
 
     def _assert_the_chain_completed(
         self,

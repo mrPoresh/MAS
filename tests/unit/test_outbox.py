@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 
 from intent_platform.application.outbox import (
     ActionOutboxWorker,
+    OutboxCompletionProjectionError,
     OutboxContractError,
     OutboxEntryStatus,
     OutboxExecutionError,
@@ -64,6 +65,8 @@ class _InMemoryOutbox:
         self.claim_conflicts = 0
         self.receipt_lookup_conflicts = 0
         self.completion_conflicts = 0
+        self.completion_projection_failures = 0
+        self.completion_programmer_failures = 0
         self.release_conflicts = 0
         self.dead_letter_conflicts = 0
 
@@ -112,10 +115,19 @@ class _InMemoryOutbox:
         receipt: ExecutionReceipt,
         completed_at: datetime,
     ) -> ActionOutboxEntry:
-        self.receipts.setdefault(receipt.idempotency_key, receipt)
         if self.completion_conflicts:
             self.completion_conflicts -= 1
+            self.receipts.setdefault(receipt.idempotency_key, receipt)
             raise OutboxRetryableError("injected completion conflict")
+        if self.completion_projection_failures:
+            self.completion_projection_failures -= 1
+            raise OutboxCompletionProjectionError(
+                "injected completion projection failure"
+            )
+        if self.completion_programmer_failures:
+            self.completion_programmer_failures -= 1
+            raise AssertionError("injected programmer failure")
+        self.receipts.setdefault(receipt.idempotency_key, receipt)
         self._assert_lease(worker_id, completed_at)
         self.entry = self.entry.model_copy(
             update={
@@ -366,6 +378,79 @@ class OutboxAtLeastOnceTests(unittest.TestCase):
         self.assertEqual(4, second.attempt_count)
         self.assertEqual(OutboxEntryStatus.COMPLETED, repository.entry.status)
         self.assertEqual(1, executor.calls)
+
+    def test_a_rejected_completion_projection_is_released_without_false_completion(self) -> None:
+        repository = _InMemoryOutbox()
+        repository.completion_projection_failures = 1
+        executor = _Executor(receipt=_receipt())
+
+        first = _worker(repository, executor).process_once(NOW)
+
+        self.assertEqual(OutboxTickDisposition.RETRY_SCHEDULED, first.disposition)
+        self.assertEqual("completion_projection_failed", first.reason_code)
+        self.assertEqual(NOW + timedelta(seconds=1), first.retry_at)
+        self.assertEqual(OutboxEntryStatus.PENDING, repository.entry.status)
+        self.assertIsNone(repository.entry.receipt_id)
+
+        second = _worker(repository, executor).process_once(first.retry_at or NOW)
+
+        self.assertEqual(OutboxTickDisposition.COMMAND_EXECUTED, second.disposition)
+        self.assertEqual(OutboxEntryStatus.COMPLETED, repository.entry.status)
+        self.assertEqual(2, executor.calls)
+
+    def test_completion_uses_authoritative_receipt_clock(self) -> None:
+        repository = _InMemoryOutbox()
+        receipt_at = NOW + timedelta(milliseconds=54)
+        receipt = _receipt().model_copy(
+            update={
+                "meta": _receipt().meta.model_copy(update={"created_at": receipt_at})
+            }
+        )
+
+        outcome = _worker(repository, _Executor(receipt=receipt)).process_once(NOW)
+
+        self.assertEqual(OutboxTickDisposition.COMMAND_EXECUTED, outcome.disposition)
+        self.assertEqual(OutboxEntryStatus.COMPLETED, repository.entry.status)
+        self.assertEqual(receipt_at, repository.entry.updated_at)
+
+    def test_receipt_at_lease_expiry_cannot_complete_or_release_from_stale_tick(self) -> None:
+        repository = _InMemoryOutbox()
+        receipt_at = NOW + LEASE
+        receipt = _receipt().model_copy(
+            update={
+                "meta": _receipt().meta.model_copy(update={"created_at": receipt_at})
+            }
+        )
+
+        outcome = _worker(repository, _Executor(receipt=receipt)).process_once(NOW)
+
+        self.assertEqual(OutboxTickDisposition.RETRY_SCHEDULED, outcome.disposition)
+        self.assertEqual("lease_race", outcome.reason_code)
+        self.assertEqual(receipt_at, outcome.retry_at)
+        self.assertEqual(OutboxEntryStatus.LEASED, repository.entry.status)
+        self.assertIsNone(repository.entry.receipt_id)
+
+    def test_completion_projection_recovery_continues_past_execution_retry_limit(self) -> None:
+        repository = _InMemoryOutbox(_entry(attempt_count=2))
+        repository.completion_projection_failures = 1
+
+        outcome = _worker(
+            repository,
+            _Executor(receipt=_receipt()),
+            max_attempts=3,
+        ).process_once(NOW)
+
+        self.assertEqual(OutboxTickDisposition.RETRY_SCHEDULED, outcome.disposition)
+        self.assertEqual("completion_projection_failed", outcome.reason_code)
+        self.assertEqual(OutboxEntryStatus.PENDING, repository.entry.status)
+        self.assertIsNone(repository.entry.receipt_id)
+
+    def test_an_unexpected_completion_programmer_error_is_not_swallowed(self) -> None:
+        repository = _InMemoryOutbox()
+        repository.completion_programmer_failures = 1
+
+        with self.assertRaisesRegex(AssertionError, "injected programmer failure"):
+            _worker(repository, _Executor(receipt=_receipt())).process_once(NOW)
 
     def test_an_ambiguous_receipt_completes_and_asks_for_reconciliation(self) -> None:
         repository = _InMemoryOutbox()

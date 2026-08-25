@@ -24,6 +24,10 @@ class OutboxRetryableError(RuntimeError):
     """Provider-neutral lease or write conflict which is safe to retry."""
 
 
+class OutboxCompletionProjectionError(RuntimeError):
+    """Post-mutation completion projection was rejected before it became durable."""
+
+
 class OutboxExecutionError(RuntimeError):
     """The executor failed in a way that may be retried under the same command id."""
 
@@ -349,20 +353,38 @@ class ActionOutboxWorker:
         observed_at: datetime,
         disposition: OutboxTickDisposition,
     ) -> OutboxTickOutcome:
+        # Executor adapters may obtain a fresh authoritative timestamp after the
+        # worker captured its tick clock. Completion, lease fencing, and retry
+        # bookkeeping must never be evaluated before the resulting Receipt.
+        completion_at = max(observed_at, receipt.meta.created_at)
         try:
             completed = self._repository.complete_with_receipt(
                 command_id=entry.command_id,
                 worker_id=self._worker_id,
                 receipt=receipt,
-                completed_at=observed_at,
+                completed_at=completion_at,
             )
         except OutboxRetryableError:
             # The mutation is already durable; only the bookkeeping write lost its
             # race. Re-claiming replays the receipt rather than mutating again.
             return self._schedule_retry(
                 entry,
-                observed_at=observed_at,
+                observed_at=completion_at,
                 reason="completion_write_conflict",
+                enforce_execution_attempt_limit=False,
+            )
+        except OutboxCompletionProjectionError:
+            # Completion may build strict receipt-backed delivery projections.
+            # A rejected projection must fail closed without taking down the
+            # worker process or claiming that the command completed. The action
+            # may already be durable, so recovery must keep replaying the stable
+            # idempotency key rather than dead-lettering on the execution budget.
+            # This dedicated exception also leaves unrelated programmer and
+            # storage-contract errors visible to process supervision.
+            return self._schedule_retry(
+                entry,
+                observed_at=completion_at,
+                reason="completion_projection_failed",
                 enforce_execution_attempt_limit=False,
             )
         if completed.status != OutboxEntryStatus.COMPLETED:

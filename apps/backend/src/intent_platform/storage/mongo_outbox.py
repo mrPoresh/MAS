@@ -2,13 +2,18 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Protocol, TypeVar
 
 from pydantic import ValidationError
 
-from intent_platform.application.outbox import OutboxEntryStatus, OutboxRetryableError
+from intent_platform.application.outbox import (
+    OutboxCompletionProjectionError,
+    OutboxEntryStatus,
+    OutboxRetryableError,
+)
 from intent_platform.application.reply_delivery import (
+    DeliveryProjectionNotReadyError,
     PreparedDeliveryRun,
     prepare_receipt_backed_delivery,
 )
@@ -49,6 +54,13 @@ _LEGACY_RECONCILIATION_REASON = "legacy_command_requires_reconciliation"
 _MALFORMED_RECONCILIATION_REASON = "malformed_command_requires_reconciliation"
 
 _T = TypeVar("_T")
+
+
+def _ceil_to_bson_millisecond(value: datetime) -> datetime:
+    remainder = value.microsecond % 1_000
+    if remainder == 0:
+        return value
+    return value + timedelta(microseconds=1_000 - remainder)
 
 
 class _Collection(Protocol):
@@ -325,6 +337,7 @@ class MongoActionOutboxRepository:
             raise RepositoryContractError("outbox completion requires a strict receipt")
         if receipt.meta.tenant_id != self._tenant_id:
             raise RepositoryContractError("receipt crossed the repository tenant scope")
+        completion_at = max(observed_at, receipt.meta.created_at)
 
         return self._run_transaction(
             lambda session: self._complete_with_run(
@@ -332,6 +345,7 @@ class MongoActionOutboxRepository:
                 worker_id=safe_worker_id,
                 receipt=receipt,
                 observed_at=observed_at,
+                completion_at=completion_at,
                 session=session,
             )
         )
@@ -343,6 +357,7 @@ class MongoActionOutboxRepository:
         worker_id: str,
         receipt: ExecutionReceipt,
         observed_at: datetime,
+        completion_at: datetime,
         session: object,
     ) -> ActionOutboxEntry:
         document = self._database[_COMMANDS].find_one(
@@ -375,24 +390,37 @@ class MongoActionOutboxRepository:
         ):
             if run.reply_plan is None:
                 raise MalformedOutboxStorage("completed business run has no durable reply plan")
-            prepared = prepare_receipt_backed_delivery(
-                run.context,
-                run.reply_plan,
-                entry.command,
-                receipt,
-                observed_at,
-            )
+            # MongoDB stores BSON datetimes at millisecond precision, while the
+            # prepared delivery bundle is also persisted as canonical JSON.
+            # Ceiling the one newly-minted clock keeps both representations
+            # byte-for-byte reconstructible without ever preceding the Receipt.
+            projection_at = _ceil_to_bson_millisecond(completion_at)
+            try:
+                prepared = prepare_receipt_backed_delivery(
+                    run.context,
+                    run.reply_plan,
+                    entry.command,
+                    receipt,
+                    projection_at,
+                )
+            except DeliveryProjectionNotReadyError:
+                # The business executor may already have committed its mutation.
+                # Retry only the recoverable clock-ordering rejection. Other
+                # invariant and validation failures remain visible to supervision.
+                raise OutboxCompletionProjectionError(
+                    "receipt-backed delivery projection must be retried"
+                ) from None
             self._insert_delivery_child(prepared, session=session)
 
         self._persist_run(settled_run, expected=run, session=session)
         completed = self._database[_COMMANDS].find_one_and_update(
-            self._leased_filter(command_id, worker_id, observed_at),
+            self._leased_filter(command_id, worker_id, completion_at),
             {
                 "$set": {
                     "status": OutboxEntryStatus.COMPLETED.value,
                     "receipt_id": receipt.receipt_id,
                     "last_reason_code": receipt.result_code,
-                    "updated_at": observed_at,
+                    "updated_at": completion_at,
                 },
                 "$unset": {"lease_owner": "", "lease_until": ""},
             },

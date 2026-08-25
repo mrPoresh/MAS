@@ -2,14 +2,22 @@ from __future__ import annotations
 
 import unittest
 from datetime import timedelta
+from unittest.mock import patch
 
-from intent_platform.application.outbox import OutboxEntryStatus
-from intent_platform.application.reply_delivery import DELIVERY_DEADLINE_SECONDS
+from intent_platform.application.outbox import (
+    OutboxCompletionProjectionError,
+    OutboxEntryStatus,
+)
+from intent_platform.application.reply_delivery import (
+    DELIVERY_DEADLINE_SECONDS,
+    DeliveryProjectionNotReadyError,
+)
 from intent_platform.domain.base import ArtifactMeta, fingerprint_text
 from intent_platform.domain.enums import ActionName, ReceiptStatus, RunStatus
 from intent_platform.domain.execution import ActionCommand, ExecutionReceipt
 from intent_platform.storage.mongo_outbox import MongoActionOutboxRepository
 from intent_platform.storage.mongo_runs import MongoSealedTurnRepository
+from intent_platform.storage.outbox_models import OutboxLeaseConflict
 
 from tests.unit.test_mongo_ingress import _UNIQUE_KEYS, _FakeClient, _FakeDatabase
 from tests.unit.test_mongo_runs import LEASE, NOW, _prepared_action, _seed
@@ -154,6 +162,77 @@ class MongoDeliveryOutcomeTests(unittest.TestCase):
         self.assertEqual(1, child.prepared_delivery.lineage.depth)  # type: ignore[union-attr]
         self.assertIsNone(child.receipt)
 
+    def test_receipt_newer_than_completion_tick_sets_delivery_projection_clock(self) -> None:
+        database, _, runs, outbox, source = _launched()
+        self.assertEqual(source, _claim(outbox, worker_id="business-worker"))
+        receipt_created_at = NOW + timedelta(microseconds=54_321)
+        projection_at = NOW + timedelta(milliseconds=55)
+        source_receipt = _receipt(source, ReceiptStatus.COMPLETED).model_copy(
+            update={
+                "meta": _receipt(source, ReceiptStatus.COMPLETED).meta.model_copy(
+                    update={"created_at": receipt_created_at}
+                )
+            }
+        )
+
+        completed = outbox.complete_with_receipt(
+            command_id=source.command_id,
+            worker_id="business-worker",
+            receipt=source_receipt,
+            completed_at=NOW,
+        )
+
+        self.assertEqual(OutboxEntryStatus.COMPLETED, completed.status)
+        self.assertEqual(receipt_created_at, completed.updated_at)
+        parent = runs.get_run(run_id=source.meta.run_id)
+        assert parent is not None
+        self.assertEqual(RunStatus.COMPLETED, parent.fence.status)
+        self.assertEqual(source_receipt, parent.receipt)
+        child_document = next(
+            item for item in database["runs"].documents if item["run_id"] != source.meta.run_id
+        )
+        child = runs.get_run(run_id=child_document["run_id"])
+        assert child is not None and child.command is not None
+        self.assertEqual(projection_at, child.created_at)
+        self.assertEqual(projection_at, child.command.meta.created_at)
+        self.assertEqual(
+            projection_at + timedelta(seconds=DELIVERY_DEADLINE_SECONDS),
+            child.command.deadline_at,
+        )
+        self.assertEqual(2, len(database["runs"].documents))
+        self.assertEqual(2, len(database["action_commands"].documents))
+        self.assertEqual(1, len(database["execution_receipts"].documents))
+
+    def test_receipt_at_expired_lease_cannot_complete_from_a_stale_tick(self) -> None:
+        database, _, _, outbox, source = _launched()
+        lease_until = NOW + timedelta(milliseconds=50)
+        claimed = outbox.claim_due_command(
+            worker_id="business-worker",
+            now=NOW,
+            lease_until=lease_until,
+        )
+        assert claimed is not None
+        self.assertEqual(source, claimed.command)
+        source_receipt = _receipt(source, ReceiptStatus.COMPLETED).model_copy(
+            update={
+                "meta": _receipt(source, ReceiptStatus.COMPLETED).meta.model_copy(
+                    update={"created_at": lease_until + timedelta(milliseconds=4)}
+                )
+            }
+        )
+        database["execution_receipts"]
+        before = database.snapshot()
+
+        with self.assertRaises(OutboxLeaseConflict):
+            outbox.complete_with_receipt(
+                command_id=source.command_id,
+                worker_id="business-worker",
+                receipt=source_receipt,
+                completed_at=NOW,
+            )
+
+        self.assertEqual(before, database.snapshot())
+
     def test_recovered_business_receipt_gives_delivery_a_fresh_bounded_deadline(self) -> None:
         database, _, runs, outbox, source = _launched()
         self.assertEqual(source, _claim(outbox, worker_id="crashed-worker"))
@@ -195,6 +274,60 @@ class MongoDeliveryOutcomeTests(unittest.TestCase):
             item for item in database["runs"].documents if item["run_id"] == delivery.run_id
         )
         self.assertEqual(recovered_at, child_document["created_at"])
+
+    def test_rejected_delivery_projection_rolls_back_and_surfaces_retry_signal(self) -> None:
+        database, _, runs, outbox, source = _launched()
+        _claim(outbox, worker_id="business-worker")
+        database["execution_receipts"]
+        before = database.snapshot()
+
+        with (
+            patch(
+                "intent_platform.storage.mongo_outbox.prepare_receipt_backed_delivery",
+                side_effect=DeliveryProjectionNotReadyError(
+                    "injected recoverable projection clock rejection"
+                ),
+            ),
+            self.assertRaises(OutboxCompletionProjectionError),
+        ):
+            outbox.complete_with_receipt(
+                command_id=source.command_id,
+                worker_id="business-worker",
+                receipt=_receipt(source, ReceiptStatus.COMPLETED),
+                completed_at=NOW,
+            )
+
+        self.assertEqual(before, database.snapshot())
+        parent = runs.get_run(run_id=source.meta.run_id)
+        assert parent is not None
+        self.assertEqual(RunStatus.EXECUTING, parent.fence.status)
+        self.assertIsNone(parent.receipt)
+
+    def test_unexpected_delivery_invariant_error_is_not_mapped_to_retry(self) -> None:
+        database, _, runs, outbox, source = _launched()
+        _claim(outbox, worker_id="business-worker")
+        database["execution_receipts"]
+        before = database.snapshot()
+
+        with (
+            patch(
+                "intent_platform.storage.mongo_outbox.prepare_receipt_backed_delivery",
+                side_effect=ValueError("injected irreparable invariant failure"),
+            ),
+            self.assertRaisesRegex(ValueError, "irreparable invariant failure"),
+        ):
+            outbox.complete_with_receipt(
+                command_id=source.command_id,
+                worker_id="business-worker",
+                receipt=_receipt(source, ReceiptStatus.COMPLETED),
+                completed_at=NOW,
+            )
+
+        self.assertEqual(before, database.snapshot())
+        parent = runs.get_run(run_id=source.meta.run_id)
+        assert parent is not None
+        self.assertEqual(RunStatus.EXECUTING, parent.fence.status)
+        self.assertIsNone(parent.receipt)
 
     def test_store_reply_receipt_completes_child_without_a_grandchild(self) -> None:
         database, _, runs, outbox, source = _launched()

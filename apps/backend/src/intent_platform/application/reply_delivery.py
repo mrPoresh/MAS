@@ -63,6 +63,10 @@ DELIVERY_DEADLINE_SECONDS = 30
 DELIVERY_AUTHORIZATION_REASON = "completed_business_receipt_verified"
 
 
+class DeliveryProjectionNotReadyError(ValueError):
+    """The supplied projection clock has not reached its source receipt yet."""
+
+
 class SuccessReplyTemplate(ContractModel):
     """One immutable, versioned entry in the final-success reply allowlist."""
 
@@ -594,7 +598,9 @@ def _prepare_receipt_backed_delivery(
     if source_receipt.status != ReceiptStatus.COMPLETED:
         raise ValueError("delivery preparation requires a completed source receipt")
     if prepared_at < source_receipt.meta.created_at:
-        raise ValueError("delivery preparation cannot precede its source receipt")
+        raise DeliveryProjectionNotReadyError(
+            "delivery preparation cannot precede its source receipt"
+        )
     binding = _delivery_binding(parent_context)
     policy = _delivery_policy(parent_context)
 
